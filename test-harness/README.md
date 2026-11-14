@@ -1,0 +1,92 @@
+# Nexus Air Defense — Failover & Resilience Test Harness
+
+Automation for the **Nexus Air Defense Failover & Resilience Test Plan**: the 35 Section 4 cases, the 16 gap-analysis cases and the 8 Section 3.4 scalability cases (59 in total).
+
+## How tests run
+
+| Mode | Count | What happens |
+| --- | --- | --- |
+| Auto | 33 | The harness injects the fault, measures the response and decides pass/fail. |
+| Hybrid | 21 | The harness injects and measures; a tester confirms on consoles or hardware and signs off. |
+| Manual | 5 | A tester runs the case from its run sheet. The harness only prints the sheet. |
+
+Every case runs **3 times** and the **worst** result is reported (plan exit criteria). All load runs use the **5,000-track US standard baseline** from blueprint Section 3.4.
+
+## Quick start
+
+Run everything from the `test-harness/` folder. CI runs the simulator suite on every push and pull request that touches it (`.github/workflows/failover-tests.yml`).
+
+```bash
+cd test-harness
+pip install -r requirements.txt
+pytest                      # whole suite against the simulator (~3 s)
+pytest -m auto              # only automated cases
+pytest -m "not slow"        # skip the 72 h buffer and 8 h soak runs
+pytest -k "4_4"             # one section
+python -m nexus_harness.runsheets --mode manual --out runsheets   # printable manual run sheets
+```
+
+### Running against staging
+
+```bash
+cp config/staging.example.yaml config/staging.yaml   # fill in hosts, BMCs, event collector, hooks
+export NEXUS_SSH_KEY=~/.ssh/nexus-test
+pytest --target=staging --site=config/staging.yaml
+```
+
+The same tests run on both targets. On staging, faults are sent over SSH (the same commands as the manual run sheets) and results are read from the event collector's health and audit records. A test that needs something staging cannot do yet (for example the HSM fault hook) is reported as **skipped, with the missing capability named**, never as a pass.
+
+Each run writes one evidence file per case to `evidence/<run-id>/<test-id>.json`: measurements, all three run values, the fault command used, and any tester sign-off still required.
+
+## Layout
+
+```
+config/targets.yaml          every pass/fail number from the blueprint (one place to change)
+config/staging.example.yaml  staging site template: hosts, BMCs, event collector, site hooks
+catalog/test_catalog.yaml    all 59 cases: mode, flow, pass check, TBD/blocked flags
+nexus_harness/
+  target.py                  the one interface every test uses (sim and staging implement it)
+  staging.py                 staging adapter: SSH fault injection + event-stream reader
+  sim/simulator.py           reference simulator (virtual clock): 4.1, 4.2, 4.3, 3.4, gaps
+  sim/security.py            zero-trust model for 4.4: mTLS, tokens, binaries, containment, WORM log
+  schemas/                   JSON Schemas for telemetry.track.v1, system.health.v1, security.audit.v1
+  faults/                    exact tc/netem, ip, ipmitool, clock and disk commands
+  evidence.py                3x repetition, worst-case reporting, evidence files, sign-offs
+  runsheets.py               manual run sheets generated from the catalog
+tests/                       one file per plan section; test_zz_plan_status.py keeps all 59 in view
+```
+
+## Status
+
+| Section | Automated | Not yet automated |
+| --- | --- | --- |
+| 4.1 Islanding | 9 of 10 | TC-4.1-07 (needs staging disk access for the encryption scan) |
+| 4.2 N+1 failover | 8 of 8 | — |
+| 4.3 Core failover | 6 of 8 | TC-4.3-05 blocked on the degradation threshold; TC-4.3-06 manual |
+| 4.4 Breach containment | 8 of 9 | TC-4.4-06 manual |
+| Gap analysis | 9 of 16 | G-02, G-03, G-05, G-06, G-15; G-13 and G-16 manual |
+| Scalability 3.4 | 3 of 8 | S-03, S-04, S-05, S-06; S-07 manual |
+| **Total** | **43 of 59** | 11 to build (1 blocked), 5 manual |
+
+Against the simulator: **50 plan and harness checks pass**, 4 TBD cases are recorded as `xfail` with what was observed, and the 16 cases not yet automated are listed as skips with the reason. `test_zz_plan_status.py` fails if the catalog stops matching the plan's 59 cases and 33/21/5 split.
+
+What the TBD cases observed on the simulator (for the design decisions):
+
+| Case | Observed |
+| --- | --- |
+| TC-G-01 | An isolated edge **accepts** a credential that was revoked at the core |
+| TC-G-07 | A false 0.9 failure score **triggers failover on its own** |
+| TC-G-09 | 2 s latency at 0 % loss **does not** trigger islanding |
+| TC-G-10 | Losing both edge nodes raises a P1, but **nothing covers the sensors** |
+
+## The simulator, and what comes next
+
+Staging does not exist yet, so the tests run against `nexus_harness/sim`, a model of the blueprint behavior on a virtual millisecond clock (a 72-hour buffer run takes about a second). Where the blueprint is silent the simulator states its assumption in `ASSUMPTIONS`. Passing against the simulator proves the tests and the harness, **not the real system**.
+
+Next steps:
+
+1. **Staging hooks** — fill in `config/staging.yaml` and the site hooks (HSM fault, core outage, predictor override, telemetry sequence audit) as staging comes up.
+2. **Remaining gap and capacity cases** — G-02 staged rollout, G-03 clock drift, G-05 CA expiry, G-06 spoofed tracks, G-15 alert storm, S-03 to S-06.
+3. **Hybrid sign-off** — a short form that turns "awaiting tester sign-off" into passed or failed in the evidence file.
+
+TBD cases record observed behavior and report `xfail` until the team decides the intended behavior; they never count as passed.

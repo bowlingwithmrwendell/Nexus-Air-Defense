@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "security.audit.v1",
+  "title": "Security & Zero-Trust Audit Event (blueprint 3.3)",
+  "type": "object",
+  "required": ["schema_version", "audit_id", "timestamp_utc", "actor", "action", "resource",
+               "decision", "threat_indicators", "automated_response_taken"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": "1.0.0"},
+    "audit_id": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
+    "timestamp_utc": {"type": "string", "format": "date-time"},
+    "actor": {
+      "type": "object",
+      "required": ["principal_id", "role", "device_fingerprint", "source_ip"],
+      "additionalProperties": false,
+      "properties": {
+        "principal_id": {"type": "string"},
+        "role": {"type": "string"},
+        "device_fingerprint": {"type": "string"},
+        "source_ip": {"type": "string"}
+      }
+    },
+    "action": {"type": "string", "minLength": 1},
+    "resource": {"type": "string"},
+    "decision": {"enum": ["ALLOW", "DENY", "QUARANTINE"]},
+    "threat_indicators": {"type": "array", "items": {"type": "string"}},
+    "automated_response_taken": {"type": "string"}
+  }
+}

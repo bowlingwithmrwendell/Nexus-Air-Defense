@@ -78,6 +78,8 @@ FR-4.2 Tiered Alerting & Ergonomics: Standardized visual and auditory alert hier
   "threat_indicators": ["string"],
   "automated_response_taken": "string"
 }
+3.4 System Scalability
+Concurrent track capacity is not fixed and scales dynamically based on available edge and core hardware resources, designed to support a baseline threshold of 5000 US standard concurrent tracks.
 4. Failover, High Availability & Resilience Protocols
 4.1 Edge Node Autonomous Islanding (Link-Loss Protocol)
 Trigger: Backhaul packet loss > 5% for 500 ms or complete WAN severance to Central Core.

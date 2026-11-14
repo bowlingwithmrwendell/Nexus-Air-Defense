@@ -1,0 +1,35 @@
+# Pass/fail thresholds, taken from the Nexus Air Defense Technical Architecture Blueprint.
+# This file is the single source of truth: tests read every number from here.
+# When the blueprint changes, change it here and nowhere else.
+
+baseline:                       # Section 3.4 System Scalability
+  concurrent_tracks: 5000       # US standard baseline
+  track_update_hz: 10           # FR-4.1 (>= 10 Hz)
+  overload_steps: [6000, 10000] # TC-S-05 ramp
+
+edge:
+  processing_ms_max: 50         # FR-1.2
+
+islanding:                      # Section 4.1
+  loss_pct_threshold: 5         # > 5 % ...
+  loss_window_ms: 500           # ... for 500 ms
+  transition_ms_max: 100        # ISOLATED within <= 100 ms
+  credential_cache_hours: 4
+  buffer_hours: 72
+
+n_plus_1:                       # Section 4.2
+  heartbeat_interval_ms: 50
+  missed_heartbeats: 3
+  takeover_ms_max: 150
+
+core_failover:                  # Section 4.3
+  rto_ms_max: 5000
+  rpo_writes_lost_max: 0
+  predicted_failure_threshold: 0.85   # failover only when score > threshold
+
+security:                       # FR-3.2, Section 4.4
+  token_ttl_minutes: 15
+
+run:
+  repetitions: 3                # exit criteria: every case at least 3 times
+  report: worst_case            # report worst case, not average

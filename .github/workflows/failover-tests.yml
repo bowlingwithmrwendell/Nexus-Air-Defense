@@ -1,0 +1,26 @@
+name: failover-tests
+on:
+  push:
+    branches: [main]
+    paths: ["test-harness/**", ".github/workflows/failover-tests.yml"]
+  pull_request:
+    paths: ["test-harness/**", ".github/workflows/failover-tests.yml"]
+jobs:
+  simulator:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: test-harness
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: pytest -m "not slow"
+      - run: pytest -m slow
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evidence
+          path: test-harness/evidence/

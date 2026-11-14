@@ -1,0 +1,31 @@
+# Copy to config/staging.yaml and fill in for your staging site.
+# Run with:  pytest --target=staging --site=config/staging.yaml
+#
+# Hooks are site-specific shell commands for actions that have no standard tool
+# (heartbeat suppression, HSM fault, core outage ...). Any hook left out makes the
+# tests that need it report "skipped: staging lacks <capability>" rather than fail.
+
+ssh:
+  user: nexus-test
+  identity_file_env: NEXUS_SSH_KEY     # path to the key, read from this env var
+  connect_timeout_s: 5
+
+edge:
+  primary: {name: EDGE-US-SW-04, host: edge04.stg.nexus.local, bmc: bmc-edge04.stg.nexus.local, backhaul_iface: bh0}
+  standby: {name: EDGE-US-SW-05, host: edge05.stg.nexus.local, bmc: bmc-edge05.stg.nexus.local, backhaul_iface: bh0}
+
+cores:
+  CORE-REGION-1: {host: core1.stg.nexus.local}
+  CORE-REGION-2: {host: core2.stg.nexus.local}
+
+events:
+  # Health (system.health.v1) and audit (security.audit.v1) events as JSON lines.
+  host: collector.stg.nexus.local
+  path: /var/log/nexus/events.jsonl
+
+hooks:
+  suppress_heartbeats: "systemctl stop nexus-heartbeat"
+  resume_heartbeats: "systemctl start nexus-heartbeat"
+  # fail_attestation: "..."
+  # core_outage: "..."          # run on the core's host
+  # inject_predicted_score: "nexus-ctl predictor override --score {score}"

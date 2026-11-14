@@ -1,0 +1,323 @@
+# Every test in the Nexus Air Defense Failover & Resilience Test Plan.
+# Mirrors the "Execution flows" tab. Modes:
+#   auto   - the harness injects, measures and decides pass/fail
+#   hybrid - the harness injects and measures; a tester verifies and signs off
+#   manual - a tester or technician runs and judges the test by hand
+# tbd: true  -> no defined expected result yet; record actual behavior
+# blocked    -> cannot pass or fail until the named open question is answered
+
+tests:
+  # ---------------- 4.1 Edge Node Autonomous Islanding ----------------
+  - id: TC-4.1-01
+    title: Islanding on full WAN cut
+    mode: auto
+    flow: [Mark T0 and take the backhaul link down, Read the edge node's health events, Measure T0 to status ISOLATED, Restore the link]
+    pass: ISOLATED within <= 100 ms of T0; health event present
+  - id: TC-4.1-02
+    title: Islanding on packet loss
+    mode: auto
+    flow: [Apply 6% loss with netem and mark T0, Hold it past 500 ms, Measure from the end of the 500 ms window to ISOLATED, Clear the loss]
+    pass: ISOLATED within <= 100 ms after the window closes
+  - id: TC-4.1-03
+    title: No false trigger below threshold
+    mode: auto
+    flow: [Apply 4% loss for 2 s and watch status, Clear it, Apply 6% loss for 400 ms and watch status, Clear it]
+    pass: Node stays HEALTHY in both runs
+  - id: TC-4.1-04
+    title: Tracking continues
+    mode: hybrid
+    flow: [Confirm tracks updating on the edge console, Cut the backhaul, Harness measures track update rate and Kalman output for 10 min, Tester watches the console for gaps or frozen tracks]
+    pass: No gap in updates; >= 10 Hz; tester sign-off; screen recording
+  - id: TC-4.1-05
+    title: Cached credentials valid
+    mode: auto
+    flow: [Isolate the node, "At T+3h 59m, log in an operator through the edge login API"]
+    pass: Login succeeds; audit decision ALLOW
+  - id: TC-4.1-06
+    title: Cached credentials expire
+    mode: auto
+    flow: [Keep the node isolated, "At T+4h 01m, attempt the same login"]
+    pass: Login denied; audit decision DENY
+  - id: TC-4.1-07
+    title: Encrypted ring buffer
+    mode: hybrid
+    flow: [Isolate the node and run 10 min of telemetry, Copy the buffer files from disk, Harness runs an entropy and plaintext scan, Tester tries to read known track IDs without keys]
+    pass: No readable telemetry; scan report; tester sign-off
+  - id: TC-4.1-08
+    title: 72-hour buffer capacity
+    mode: hybrid
+    flow: [Isolate at peak rate, Harness tracks buffer fill and dropped events for 72 h (or a validated time-compressed run), Push past capacity, Tester checks overflow behavior against the policy]
+    pass: No drops up to 72 h; overflow follows the defined policy and is logged
+  - id: TC-4.1-09
+    title: Chronological replay
+    mode: auto
+    flow: [Isolate for 1 h with telemetry flowing, Restore the link, Harness compares event IDs buffered at the edge with events received at the core]
+    pass: Same events, in timestamp order, no duplicates, no gaps
+  - id: TC-4.1-10
+    title: Flapping link
+    mode: auto
+    flow: [Script the link up and down every 2 s for 5 min, Harness compares sent and received events and reads status transitions]
+    pass: No data loss; every transition logged; no crash or split state
+
+  # ---------------- 4.2 Regional Edge Cluster N+1 Failover ----------------
+  - id: TC-4.2-01
+    title: Failover on missed heartbeats
+    mode: auto
+    flow: [Suppress the primary's heartbeats; mark T0 at the first miss, Record detection time at the 3rd miss, Measure detection to standby owning the VIP and ingestion]
+    pass: Detection ~150 ms; takeover <= 150 ms after detection
+  - id: TC-4.2-02
+    title: No failover on 2 misses
+    mode: auto
+    flow: [Drop exactly 2 heartbeats, Resume heartbeats, Read role and health events]
+    pass: No failover; warning event only
+  - id: TC-4.2-03
+    title: Failover on attestation failure
+    mode: auto
+    flow: [Make the primary's HSM attestation fail; mark T0, Measure T0 to standby takeover, Read the audit event]
+    pass: Takeover <= 150 ms; audit cause = attestation
+  - id: TC-4.2-04
+    title: Hard power loss
+    mode: hybrid
+    flow: [Harness powers off the primary through BMC; mark T0, Measure takeover time, Tester confirms the host is off and no one stepped in]
+    pass: Same timing as TC-4.2-01; no manual step needed
+  - id: TC-4.2-05
+    title: State continuity
+    mode: auto
+    flow: ["With 5,000 tracks live, snapshot all track IDs and states", Trigger failover, Snapshot again and diff]
+    pass: Same track IDs continue; none dropped or duplicated
+  - id: TC-4.2-06
+    title: Fencing
+    mode: hybrid
+    flow: ["After takeover, restart the failed primary's services", Harness checks who owns the VIP and whether the old primary can write state, Tester checks fence status in the BMC console]
+    pass: Old primary stays fenced; cannot reclaim the VIP or write (no split brain)
+  - id: TC-4.2-07
+    title: Controlled return
+    mode: hybrid
+    flow: [Clear the fault, Re-admit the old primary, Harness confirms it rejoins as standby only after attestation, Tester approves the re-admit step]
+    pass: Rejoins as standby; no service interruption
+  - id: TC-4.2-08
+    title: Standby also unhealthy
+    mode: hybrid
+    flow: [Put the standby into DEGRADED, Fail the primary, Tester checks which fallback ran and whether the P1 alert reached the consoles]
+    pass: Defined fallback runs; P1 alert raised
+
+  # ---------------- 4.3 Multi-Region Command Core Failover ----------------
+  - id: TC-4.3-01
+    title: Full site outage
+    mode: hybrid
+    flow: [Power off or isolate the primary regional core; mark T0, Harness times sessions and backhaul tunnels moving to the secondary, Tester watches an operator console through the switch]
+    pass: All sessions and tunnels on the secondary within <= 5 s
+  - id: TC-4.3-02
+    title: Zero data loss
+    mode: auto
+    flow: ["Write track and audit events continuously, logging each acknowledgment", Fail the core mid-write, "Compare acknowledged writes with the secondary's store and the Raft log"]
+    pass: Every acknowledged write exists on the secondary
+  - id: TC-4.3-03
+    title: Predictive trigger
+    mode: auto
+    flow: [Inject a predicted failure score of 0.86, Read failover and audit events]
+    pass: Proactive failover starts; logged with the score as cause
+  - id: TC-4.3-04
+    title: Predictive threshold boundary
+    mode: auto
+    flow: [Inject a score of 0.85 and wait, Inject 0.84 and wait]
+    pass: No failover in either run
+  - id: TC-4.3-05
+    title: Degradation trigger
+    mode: auto
+    blocked: What metric and threshold define regional core degradation in 4.3?
+    flow: [Raise core latency and packet loss to the degradation threshold, Read failover events]
+    pass: Failover runs at the documented threshold
+  - id: TC-4.3-06
+    title: Operator experience
+    mode: manual
+    flow: ["Operators work live consoles: acknowledge alerts, update tracks", Fail the core without warning them, "Each operator notes any re-login, display gap or lost acknowledgment"]
+    pass: No re-login; display gap <= 5 s; no lost acknowledgments; operator sign-off
+  - id: TC-4.3-07
+    title: Raft quorum loss
+    mode: auto
+    flow: [Remove a majority of core state-store members, Attempt writes, Read state and alerts]
+    pass: Writes stop safely with no divergent state; P1 alert
+  - id: TC-4.3-08
+    title: Failback
+    mode: hybrid
+    flow: [Restore the primary core, Harness confirms it resyncs before taking traffic, Tester approves and watches the controlled failback]
+    pass: Primary resyncs first; failback controlled and logged
+
+  # ---------------- 4.4 Security Breach Containment ----------------
+  - id: TC-4.4-01
+    title: Invalid mTLS certificate
+    mode: auto
+    flow: [Connect a test node with an expired certificate, Repeat with a self-signed one, Read connection result and audit events]
+    pass: Connection refused; containment runs; audit decision DENY or QUARANTINE
+  - id: TC-4.4-02
+    title: Failed continuous verification
+    mode: auto
+    flow: [Send a request with a token past its 15-min TTL, Send one from a device with bad posture]
+    pass: Both denied; session quarantined
+  - id: TC-4.4-03
+    title: Unauthorized binary
+    mode: auto
+    flow: [Copy an unsigned test binary to an edge host, Try to run it, Read host status and audit events]
+    pass: Execution blocked or detected; host quarantined
+  - id: TC-4.4-04
+    title: Token revocation
+    mode: auto
+    flow: [Trigger containment for a test principal, "Replay that principal's tokens against every service"]
+    pass: All tokens revoked; every reuse fails
+  - id: TC-4.4-05
+    title: Micro-segmentation
+    mode: auto
+    flow: [Quarantine a host, "Probe to and from it, and between its neighbors"]
+    pass: Only the offending host or port is cut off; neighbors keep working
+  - id: TC-4.4-06
+    title: Forensic snapshot
+    mode: manual
+    flow: [Security analyst retrieves the volatile memory snapshot, Checks its hash and completeness]
+    pass: Snapshot complete and integrity-protected; analyst sign-off
+  - id: TC-4.4-07
+    title: Alert routing
+    mode: hybrid
+    flow: [Harness triggers a breach and marks T0, SecOps and ATC shift supervisors each confirm the P1 alert and its time]
+    pass: Both groups receive it; trigger-to-alert time recorded
+  - id: TC-4.4-08
+    title: Audit trail
+    mode: auto
+    flow: [Export the WORM log after each 4.4 case, Validate events against security.audit.v1, Try to edit a log entry]
+    pass: Valid event with actor, action, decision and response; edit rejected
+  - id: TC-4.4-09
+    title: Breach on primary edge host
+    mode: hybrid
+    flow: [Run TC-4.4-03 on a primary edge node, Harness confirms containment and N+1 takeover, Tester watches tracking on the console]
+    pass: Containment and failover both run; tracking continues
+
+  # ---------------- Gap analysis ----------------
+  - id: TC-G-01
+    title: Breach during islanding
+    mode: hybrid
+    tbd: true
+    flow: [Isolate an edge node, "Revoke a test operator's credentials at the core", Tester logs in at the isolated node with them and tries a high-risk action]
+    pass: Record whether login and the action succeed
+  - id: TC-G-02
+    title: Common-mode bad release
+    mode: auto
+    flow: [Push a deliberately faulty build through CI/CD to a staging region, "Harness watches rollout, health checks and standby versions"]
+    pass: Rollout halts after the first failed node; automatic rollback; standbys not updated together
+  - id: TC-G-03
+    title: Clock sync loss
+    mode: auto
+    flow: [Stop PTP/NTP on an edge node and drift its clock 2 s, "Island it, then restore the link", Check alarms and replay order]
+    pass: Drift alarm raised; replay ordered by sequence number
+  - id: TC-G-04
+    title: Directory outage
+    mode: hybrid
+    flow: [Take the LDAP/OIDC service offline, Harness checks existing sessions, Tester tries a new login]
+    pass: Active sessions continue; new logins use the fallback; P1 alert
+  - id: TC-G-05
+    title: CA down / mass expiry
+    mode: auto
+    flow: [Block the certificate authority, Separately issue a batch of certificates that expire the same day, Read warnings and renewal attempts]
+    pass: Warnings well ahead of expiry; renewal retried; no mass lockout
+  - id: TC-G-06
+    title: Spoofed or faulty sensor data
+    mode: hybrid
+    flow: [Replay a spoofed ADS-B track and a radar feed with injected errors, Harness reads confidence scores, Operator watches the console]
+    pass: Data flagged; confidence drops; operator alerted; no automatic action on it alone
+  - id: TC-G-07
+    title: Predictor false positive
+    mode: auto
+    tbd: true
+    flow: [Inject a failure score of 0.9 on a healthy core, Read failover and audit events]
+    pass: Record whether failover runs and how it is logged
+  - id: TC-G-08
+    title: Predictor false negative
+    mode: auto
+    flow: [Hold the predicted score at 0, Fail the core, Time the reactive failover]
+    pass: Failover <= 5 s (as TC-4.3-01)
+  - id: TC-G-09
+    title: High latency, no packet loss
+    mode: auto
+    tbd: true
+    flow: [Add 2 s latency at 0% loss on the backhaul, Watch edge status for 5 min]
+    pass: Record whether the node islands
+  - id: TC-G-10
+    title: Both edge nodes in a region fail
+    mode: hybrid
+    tbd: true
+    flow: [Fail the primary and standby together, Harness reads coverage and alerts, Tester checks the console for a coverage-gap display]
+    pass: Record what covers the sensors
+  - id: TC-G-11
+    title: Both regional cores fail
+    mode: hybrid
+    flow: [Take down both cores, Harness confirms edges island and keep tracking, Tester runs the documented recovery procedure]
+    pass: Edges keep tracking; recovery procedure works as written
+  - id: TC-G-12
+    title: Disk full on edge node
+    mode: auto
+    flow: [Fill the edge node's storage with filler files, "Read alarms, tracking and buffer behavior"]
+    pass: Alarm before full; tracking continues; drop policy applied
+  - id: TC-G-13
+    title: HSM hardware failure
+    mode: manual
+    flow: [Technician removes or disables the HSM on a staging edge host, "Checks node status, failover and key handling"]
+    pass: Node treated as untrusted and fails over; keys never exposed
+  - id: TC-G-14
+    title: Alerting system failure
+    mode: hybrid
+    flow: [Stop the alert service, Trigger a P1 event, Tester checks the separate path for the failure notice]
+    pass: Alert failure surfaced by a separate path
+  - id: TC-G-15
+    title: Alert storm
+    mode: hybrid
+    flow: ["Harness fires several hundred alerts at once, including one P1", Operators judge whether the P1 stays visible and workable]
+    pass: P1 visible under the declutter rules; operator sign-off
+  - id: TC-G-16
+    title: Insider with valid credentials
+    mode: manual
+    flow: [Red-team tester with a valid role runs bulk track overrides and config pushes, Security reviews detection and audit records]
+    pass: Behavior flagged; audited; two-person rule enforced
+
+  # ---------------- System scalability (Section 3.4) ----------------
+  - id: TC-S-01
+    title: Sustained baseline
+    mode: auto
+    flow: [Replay 5,000 concurrent tracks for 8 h, "Harness samples edge latency, console update rate and track counts every minute"]
+    pass: Edge processing <= 50 ms; >= 10 Hz per track; no drops or duplicates
+  - id: TC-S-02
+    title: Failover at baseline
+    mode: auto
+    flow: ["With 5,000 tracks live, run TC-4.1-01, TC-4.2-01 and TC-4.3-01 in turn"]
+    pass: Each meets its Section 4 time at full load
+  - id: TC-S-03
+    title: Standby carries full load
+    mode: hybrid
+    tbd: true
+    flow: [Trigger N+1 takeover at baseline, Run the standby alone for 1 h, "Tester reviews latency, drops and alarms"]
+    pass: Record the load one node carries
+  - id: TC-S-04
+    title: Islanded edge capacity
+    mode: hybrid
+    tbd: true
+    flow: [Isolate an edge node carrying its share of 5,000 tracks, Harness measures latency and drops, Tester checks the console shows local capacity]
+    pass: Record local capacity
+  - id: TC-S-05
+    title: Overload
+    mode: hybrid
+    tbd: true
+    flow: [Ramp to 6,000 tracks and hold 10 min, Ramp to 10,000 and hold 10 min, Operators watch which tracks stay and which alerts fire]
+    pass: Record degradation order and alerts
+  - id: TC-S-06
+    title: Replay surge
+    mode: auto
+    flow: [Isolate an edge node for 1 h, Restore the link while 5,000 live tracks continue, Harness tracks live latency and rate during replay]
+    pass: Live tracking stays <= 50 ms and >= 10 Hz
+  - id: TC-S-07
+    title: Scale-out under load
+    mode: manual
+    flow: ["At baseline, technician adds an edge host and a core node", "Team watches capacity, restarts and track continuity"]
+    pass: Capacity grows; no restart; no track interruption
+  - id: TC-S-08
+    title: 72-hour buffer at baseline
+    mode: auto
+    flow: ["Run TC-4.1-08 at the node's share of 5,000 tracks"]
+    pass: No telemetry dropped up to 72 h

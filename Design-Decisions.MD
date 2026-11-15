@@ -25,8 +25,8 @@ All numbers marked *(proposed)* are starting values for the team to confirm or c
 2. **Replace the 4-hour cached-credential window.** This decision removes the "cached directory credentials (valid up to 4 hours)" clause from 4.1. On islanding, the edge:
    - stops accepting any new login based on cached credentials;
    - immediately ends every remote session and API/RPC token that is not from a console physically at the site;
-   - lets existing on-site console sessions run only until their current token expires (≤ 15 min, FR-3.2), with no renewal from cache.
-3. **Seeing never stops.** Radar tracking, Kalman filtering, telemetry buffering and the local track display keep running with no login required, in **read-only** mode. An expired session drops to read-only; it never blanks the air picture.
+   - immediately drops **every** on-site console session to read-only, including sessions that were already logged in. No token issued before islanding is honored for control, and nothing is renewed from cache.
+3. **Seeing never stops.** Radar tracking, Kalman filtering, telemetry buffering and the local track display keep running with no login required, in **read-only** mode. Dropping to read-only never blanks the air picture.
 4. **Controlling requires on-site two-person verification.** While isolated, any control action (track override, classification change, config push, alert acknowledgment beyond read-only) needs a fresh local authentication with **both**:
    - the operator's hardware token (smart card / PIV) checked against the edge's HSM, and
    - a co-sign from a second person with the shift-supervisor role, also on-site with a hardware token.
@@ -35,13 +35,13 @@ All numbers marked *(proposed)* are starting values for the team to confirm or c
 6. **Revoke on reconnect.** When the backhaul returns, the edge pulls the revocation list *before* it replays buffered telemetry or accepts any non-local session. Any session of a principal revoked during isolation ends within **≤ 1 s** *(proposed)*.
 7. **Audit.** Every isolated-mode login, co-sign and control action is recorded in `security.audit.v1`. Any action by a principal later found to have been revoked is flagged (`threat_indicators: ["REVOKED_WHILE_ISOLATED"]`) and raises a Priority-1 alert to Security Operations.
 
-**Remaining exposure.** A revoked person who is physically on-site, holds a valid hardware token, *and* gets a supervisor to co-sign could still act for up to 15 minutes at a time. Every such action is logged and flagged on reconnect.
+**Remaining exposure.** No login is cached and no pre-islanding session keeps control. The only path to a control action is a revoked person who is physically on-site, holds a valid hardware token, *and* gets a supervisor to co-sign, for up to 15 minutes at a time. Every such action is logged and flagged on reconnect.
 
 **Pass/fail checks.**
 
 - Revoked while connected → rejected at the edge in ≤ 1 s.
 - Edge islands → no new cached-credential login succeeds; remote sessions and API tokens end immediately.
-- On-site session token expires while isolated → session drops to read-only; track display keeps updating at ≥ 10 Hz.
+- Edge islands with operators logged in → every session is read-only within ≤ 100 ms *(proposed)*; a control action from a pre-islanding session is denied; track display keeps updating at ≥ 10 Hz.
 - Control action while isolated with one person only → denied. With hardware token + supervisor co-sign → allowed for ≤ 15 min and logged.
 - Revoked at the core while isolated → cannot log in or act without the two-person check; on reconnect, sessions end in ≤ 1 s, actions flagged, P1 raised.
 - Revocation list is applied before telemetry replay or any non-local session.

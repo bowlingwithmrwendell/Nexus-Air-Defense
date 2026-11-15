@@ -70,7 +70,7 @@ Rules it must follow without exception: **no cached logins, fail closed, seeing 
 
 | Decision | Options | Needed by |
 |---|---|---|
-| Rejoin wait after a cut or lossy link | 200 ms healthy link (current) or 10 s (same as latency islanding, more cautious) | Epic 2 |
+| Rejoin wait after a cut or lossy link | **Decided: 200 ms** of healthy link (Product Owner, 2026-11-15). Latency-triggered islanding keeps its 10 s rule. See DD-03 | Closed |
 | Languages, message bus, directory, hardware token, HSM | See F-1 to F-3 | Sprint 0 |
 | GitHub plan | **Decided: stay on GitHub Free** (budget rule: free-tier tools only). Revisit only if a second person gets write access | Closed |
 

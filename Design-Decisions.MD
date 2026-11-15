@@ -6,7 +6,7 @@ The failover test harness found four situations the blueprint does not settle. E
 
 | ID | Gap found on the simulator | Proposed decision (one line) |
 |---|---|---|
-| DD-01 / TC-G-01 | An isolated edge accepts a credential revoked at the core | Bound the exposure: priority revocation push, revoke-on-reconnect in ≤ 1 s, full audit |
+| DD-01 / TC-G-01 | An isolated edge accepts a credential revoked at the core | Fail closed: an isolated edge never accepts a login it cannot verify; control needs on-site two-person verification |
 | DD-02 / TC-G-07 | A false 0.9 failure score triggers core failover on its own | A score alone never fails over; it needs corroboration or an operator |
 | DD-03 / TC-G-09 | 2 s latency at 0 % loss does not trigger islanding | Add a latency trigger: > 250 ms for 1 s islands the edge |
 | DD-04 / TC-G-10 | Losing both edge nodes raises a P1, but nothing covers the sensors | Re-home sensors to a paired neighbor site; if that fails, declare a coverage gap |
@@ -19,21 +19,32 @@ All numbers marked *(proposed)* are starting values for the team to confirm or c
 
 **Gap.** Section 4.1 lets an isolated edge keep working on cached directory credentials for up to 4 hours. An isolated edge cannot hear about a revocation made at the core, so a revoked user can keep working there. This conflicts with FR-3.2 (continuous verification).
 
-**Decision.**
+**Decision: fail closed.** An isolated edge never accepts a login it cannot verify. Air-picture safety is kept by separating *seeing* from *controlling*: tracking and displays never depend on a login, but every control action does.
 
-1. **Revocations travel first.** The core pushes revocations to every edge ahead of telemetry on the backhaul. An edge that is still connected must reject a revoked credential within **≤ 1 s** *(proposed)* of the revocation.
-2. **Isolated edges keep working, with limits.** While ISOLATED, the edge accepts only credentials that were valid at the moment it islanded, re-checks them against the last revocation list it received, and issues local tokens no longer than the 15-minute TTL in FR-3.2. The 4-hour cached-credential limit still applies.
-3. **On-site revocation.** An on-site shift supervisor can revoke a credential at an isolated edge locally. It takes effect immediately and syncs to the core on reconnect.
-4. **Revoke on reconnect.** When the backhaul returns, the edge pulls the revocation list *before* it replays buffered telemetry. Sessions of any principal revoked during isolation end within **≤ 1 s** *(proposed)* of reconnect.
-5. **Audit.** Every action a revoked principal took while the edge was isolated is flagged in `security.audit.v1` (`threat_indicators: ["REVOKED_WHILE_ISOLATED"]`), and a Priority-1 alert goes to Security Operations.
+1. **Revocations travel first.** The core pushes revocations to every edge ahead of telemetry on the backhaul. A connected edge must reject a revoked credential within **≤ 1 s** *(proposed)*.
+2. **Replace the 4-hour cached-credential window.** This decision removes the "cached directory credentials (valid up to 4 hours)" clause from 4.1. On islanding, the edge:
+   - stops accepting any new login based on cached credentials;
+   - immediately ends every remote session and API/RPC token that is not from a console physically at the site;
+   - lets existing on-site console sessions run only until their current token expires (≤ 15 min, FR-3.2), with no renewal from cache.
+3. **Seeing never stops.** Radar tracking, Kalman filtering, telemetry buffering and the local track display keep running with no login required, in **read-only** mode. An expired session drops to read-only; it never blanks the air picture.
+4. **Controlling requires on-site two-person verification.** While isolated, any control action (track override, classification change, config push, alert acknowledgment beyond read-only) needs a fresh local authentication with **both**:
+   - the operator's hardware token (smart card / PIV) checked against the edge's HSM, and
+   - a co-sign from a second person with the shift-supervisor role, also on-site with a hardware token.
+   Each grant lasts at most **15 min** *(proposed)* and is written to the local WORM log.
+5. **On-site revocation.** An on-site supervisor can revoke a credential locally. It takes effect immediately and syncs to the core on reconnect.
+6. **Revoke on reconnect.** When the backhaul returns, the edge pulls the revocation list *before* it replays buffered telemetry or accepts any non-local session. Any session of a principal revoked during isolation ends within **≤ 1 s** *(proposed)*.
+7. **Audit.** Every isolated-mode login, co-sign and control action is recorded in `security.audit.v1`. Any action by a principal later found to have been revoked is flagged (`threat_indicators: ["REVOKED_WHILE_ISOLATED"]`) and raises a Priority-1 alert to Security Operations.
 
-**Accepted risk.** A credential revoked at the core *after* the edge islanded stays usable at that edge until reconnect or until its cached credential expires (≤ 4 h), unless revoked locally. Item 5 makes every such action traceable.
+**Remaining exposure.** A revoked person who is physically on-site, holds a valid hardware token, *and* gets a supervisor to co-sign could still act for up to 15 minutes at a time. Every such action is logged and flagged on reconnect.
 
 **Pass/fail checks.**
 
 - Revoked while connected → rejected at the edge in ≤ 1 s.
-- Revoked while isolated → accepted until reconnect; session ends ≤ 1 s after reconnect; actions flagged; P1 raised.
-- Revocation list is applied before telemetry replay begins.
+- Edge islands → no new cached-credential login succeeds; remote sessions and API tokens end immediately.
+- On-site session token expires while isolated → session drops to read-only; track display keeps updating at ≥ 10 Hz.
+- Control action while isolated with one person only → denied. With hardware token + supervisor co-sign → allowed for ≤ 15 min and logged.
+- Revoked at the core while isolated → cannot log in or act without the two-person check; on reconnect, sessions end in ≤ 1 s, actions flagged, P1 raised.
+- Revocation list is applied before telemetry replay or any non-local session.
 
 ---
 
@@ -100,6 +111,6 @@ All numbers marked *(proposed)* are starting values for the team to confirm or c
 
 ## After approval
 
-1. Fold the approved decisions into `Architecture.MD`: DD-03 into 4.1, DD-02 into 4.3, DD-01 and DD-04 as new subsections.
+1. Fold the approved decisions into `Architecture.MD`: DD-01 and DD-03 into 4.1 (replacing the 4-hour cached-credential clause), DD-02 into 4.3, DD-04 as a new subsection.
 2. Turn TC-G-01, G-07, G-09 and G-10 from `xfail` into real pass/fail tests, and put the confirmed numbers in `test-harness/config/targets.yaml`.
 3. Update the simulator so it models the new behavior.

@@ -1,0 +1,8 @@
+# Nexus Air Defense — code owners
+# On GitHub Free (private repo) this is advisory: it auto-requests the owner's
+# review on every pull request but does not block a merge.
+
+*                       @bowlingwithmrwendell
+Architecture.MD         @bowlingwithmrwendell
+Design-Decisions.MD     @bowlingwithmrwendell
+/.github/               @bowlingwithmrwendell

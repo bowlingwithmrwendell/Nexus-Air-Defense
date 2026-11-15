@@ -2,6 +2,25 @@
 
 **Status: DRAFT for review.** Phase 3 builds the real system that the 59 tests in `test-harness/` already describe. Every story links to the blueprint section it implements and the test cases that prove it. A story is done only when those tests pass against the simulator interface and, once staging exists, against staging.
 
+## Hierarchy
+
+Work is tracked in GitHub as linked sub-issues: **Epic → Feature → Sub-feature → Story**.
+
+```
+Epic: NAD — Nexus Air Defense (#36)
+├── Feature 0 — Platform Foundations (#10) ........ F-1 … F-7
+├── Feature 1 — Secure Operator Access (#11)
+│   ├── Sub-feature 1.1 — Hardware sign-in and short-lived tokens .... A-1
+│   ├── Sub-feature 1.2 — Isolated-mode access (fail closed) ......... A-2 … A-5
+│   ├── Sub-feature 1.3 — Revocation and reconnect ................... A-6 … A-8
+│   └── Sub-feature 1.4 — Audit and breach containment ............... A-9, A-10
+├── Feature 2 — Edge Sensing & Islanding (#13)
+├── Feature 3 — Command Core & Failover (#12)
+└── Feature 4 — Operator Console (#14)
+```
+
+Below, "Epic 0–4" in the build order maps to Features 0–4.
+
 ## Build order
 
 | Order | Epic | Blueprint | Why this order |
@@ -21,8 +40,8 @@
 | F-3 | Choose the directory service and hardware token type (smart card / PIV) and HSM or TPM model | Works offline, supports card + co-sign, no credential caching |
 | F-4 | Repository layout for `services/`, shared schemas and infrastructure-as-code | Schemas for `telemetry.track.v1`, `system.health.v1` and `security.audit.v1` live in one place, used by services and the harness |
 | F-5 | Connect services to the harness through the existing `target.py` interface | The same tests run against the simulator and against real services |
-| F-6 | CI builds every service and runs the harness on every pull request | Required check on `main` (enforced once the repo is in a Team org) |
-| F-7 | Move the repo to an organization on GitHub Team | Branch ruleset enforced, not just saved |
+| F-6 | CI builds every service and runs the harness on every pull request | Runs on pull requests only (keeps Actions use inside the free allowance); green CI is part of the Definition of Done |
+| F-7 | Free-tier repo safeguards: pull-request-only rule, local pre-push hook, nightly `main` audit, CODEOWNERS | All four in place and documented in `Repo-Safeguards.MD`; a test direct commit is caught by the audit |
 
 ## Epic 1 — Access & Identity Service (Sprints 1–3)
 
@@ -53,7 +72,7 @@ Rules it must follow without exception: **no cached logins, fail closed, seeing 
 |---|---|---|
 | Rejoin wait after a cut or lossy link | 200 ms healthy link (current) or 10 s (same as latency islanding, more cautious) | Epic 2 |
 | Languages, message bus, directory, hardware token, HSM | See F-1 to F-3 | Sprint 0 |
-| GitHub Team organization | Move now, or before a second person gets access | Sprint 0 |
+| GitHub plan | **Decided: stay on GitHub Free** (budget rule: free-tier tools only). Revisit only if a second person gets write access | Closed |
 
 ## Definition of done (every story)
 

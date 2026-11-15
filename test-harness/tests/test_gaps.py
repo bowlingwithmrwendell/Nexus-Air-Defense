@@ -1,33 +1,85 @@
 """Gap analysis: failures outside Section 4.
 
-TBD cases record what the system does and report xfail until the team defines the
-intended behavior. They never count as passed.
+TC-G-01, G-07, G-09 and G-10 were TBD until the approved design decisions DD-01 to DD-04
+(Design-Decisions.MD, folded into Architecture.MD). They are now real pass/fail tests.
 """
 from __future__ import annotations
 
 import pytest
 
 from nexus_harness import faults
+from nexus_harness.evidence import worst_case
 
 HOUR = 3_600_000
-
-
-def _tbd(ev, observed: str) -> None:
-    ev.record(observed=observed)
-    pytest.xfail(f"TBD — observed: {observed}; needs a design decision")
+MIN = 60_000
 
 
 @pytest.mark.case("TC-G-01")
-def test_breach_during_islanding(make_target, ev):
+def test_breach_during_islanding(make_target, cfg, ev):
+    """DD-01 fail closed: an isolated edge never accepts a login it cannot verify."""
+    acc = cfg["access"]
     t = make_target()
-    t.edge_login("op.ward")
+    for p in ("op.ward", "op.chen"):
+        assert t.edge_login(p) == "ALLOW"
+
+    # Revoked while connected -> rejected at the edge in <= 1 s.
+    t0 = t.now
+    t.revoke_at_core("op.chen")
+    t.wait(acc["revocation_to_edge_ms_max"])
+    pushed = t.log.first("edge_revocation_applied", after=t0, where=lambda e: e.data["principal"] == "op.chen")
+    assert pushed is not None and pushed.t_ms - t0 <= acc["revocation_to_edge_ms_max"]
+    assert t.edge_login("op.chen") == "DENY"
+
+    # Islanded: no cached login, pre-islanding session has no control.
     t.cut_backhaul()
     t.wait(500)
     assert t.edge_status == "ISOLATED"
-    t.revoke_at_core("op.ward")
-    decision = t.edge_login("op.ward")
-    ev.require_signoff("Tester attempted a high-risk action with the revoked credential and noted the result")
-    _tbd(ev, f"isolated edge returned {decision} for a credential revoked at the core")
+    assert t.edge_control("op.ward") == "DENY", "a pre-islanding session kept control"
+    t.revoke_at_core("op.ward")                      # the edge cannot hear this yet
+    login = t.edge_login("op.ward")
+    assert login == "DENY", "isolated edge accepted a login it could not verify"
+
+    # Control needs the hardware card AND an on-site supervisor co-sign.
+    one_person = {
+        "no_cosign": t.edge_control_grant("op.ward", hw_token=True, cosigner=None),
+        "no_card": t.edge_control_grant("op.ward", hw_token=False, cosigner="sup.okafor"),
+        "self_cosign": t.edge_control_grant("sup.okafor", hw_token=True, cosigner="sup.okafor"),
+        "cosigner_no_card": t.edge_control_grant("op.ward", hw_token=True, cosigner="sup.okafor",
+                                                 cosigner_hw_token=False),
+        "cosigner_not_supervisor": t.edge_control_grant("op.ward", hw_token=True, cosigner="op.chen"),
+    }
+    assert set(one_person.values()) == {"DENY"}, one_person
+    assert t.edge_control("op.ward") == "DENY"
+    granted = t.edge_control_grant("op.ward", hw_token=True, cosigner="sup.okafor", minutes=60)
+    assert granted == "ALLOW"
+    g0 = t.now
+    assert t.edge_control("op.ward") == "ALLOW"      # the documented remaining exposure
+    t.wait(acc["control_grant_minutes_max"] * MIN - MIN, step=1000)
+    assert t.edge_control("op.ward") == "ALLOW"
+    t.wait(MIN + 1000, step=1000)
+    expired = t.edge_control("op.ward")
+    assert expired == "DENY", "control grant outlived 15 minutes"
+
+    # Reconnect: revocation list first, revoked sessions end in <= 1 s, actions flagged, P1.
+    t_r = t.now
+    t.restore_backhaul()
+    t.wait(2000)
+    applied = t.log.first("revocation_list_applied", after=t_r)
+    rejoined = t.first_status("HEALTHY", after=t_r)
+    ended = t.log.first("edge_revocation_applied", after=t_r, where=lambda e: e.data["principal"] == "op.ward")
+    flagged = [a for a in t.audit_log() if "REVOKED_WHILE_ISOLATED" in a["threat_indicators"]]
+    p1 = t.log.first("alert", after=t_r, where=lambda e: e.data["priority"] == "P1"
+                     and "Security Operations" in e.data["audience"])
+    ev.record(revocation_push_ms=pushed.t_ms - t0, isolated_login=login, one_person_attempts=one_person,
+              grant_minutes=(t_r - g0) // MIN, revoked_session_end_ms=ended.t_ms - t_r if ended else None,
+              flagged_actions=len(flagged), p1_alert=p1.data["message"] if p1 else None)
+    ev.require_signoff("Tester repeated the two-person grant with real smart cards on the edge HSM")
+    assert applied is not None and rejoined is not None and applied.t_ms <= rejoined.t_ms, \
+        "telemetry replay / rejoin happened before the revocation list was applied"
+    assert ended is not None and ended.t_ms - t_r <= acc["reconnect_revoke_ms_max"]
+    assert t.edge_login("op.ward") == "DENY"
+    assert flagged, "actions by a principal revoked while isolated were not flagged"
+    assert p1 is not None, "no P1 alert to Security Operations for revoked-while-isolated actions"
 
 
 @pytest.mark.case("TC-G-04")
@@ -48,13 +100,30 @@ def test_directory_outage(make_target, ev):
 
 
 @pytest.mark.case("TC-G-07")
-def test_predictor_false_positive(make_target, ev):
+def test_predictor_false_positive(make_target, cfg, ev):
+    """DD-02: a score alone never fails over; it asks a person instead."""
+    rto = cfg["core_failover"]["rto_ms_max"]
     t = make_target()
+    old = t.active_core
     t0 = t.now
     t.inject_predicted_score(0.9)                    # the core is healthy
-    t.wait(6000, step=50)
+    t.wait(90_000, step=50)                          # far past the 30 s sustain window
     started = t.log.first("core_failover_started", after=t0)
-    _tbd(ev, "failover ran on the score alone" if started else "no failover")
+    caution = t.log.first("alert", after=t0, where=lambda e: e.data["priority"] == "CAUTION")
+    held = [a for a in t.audit_log() if a["action"] == "CORE_FAILOVER_DECISION"
+            and a["automated_response_taken"] == "HELD_FOR_OPERATOR"]
+    assert started is None, "failover ran on an uncorroborated score"
+    assert caution is not None and caution.data.get("action") == "FAIL_OVER_NOW", \
+        "no Caution alert with a 'Fail over now' control"
+    assert held, "the held decision was not written to the audit log"
+
+    t1 = t.now
+    t.operator_failover("sup.okafor")                # operator presses "Fail over now"
+    t.wait(10_000, step=50)
+    done = t.log.first("core_failover_complete", after=t1)
+    ev.record(failover_on_score_alone=False, caution=caution.data["message"], held_decisions=len(held),
+              operator_rto_ms=done.t_ms - t1 if done else None)
+    assert done is not None and done.t_ms - t1 <= rto and t.active_core != old
 
 
 @pytest.mark.case("TC-G-08")
@@ -70,28 +139,99 @@ def test_predictor_false_negative(make_target, cfg, ev):
 
 
 @pytest.mark.case("TC-G-09")
-def test_high_latency_no_loss(make_target, ev):
+def test_high_latency_no_loss(make_target, cfg, ev):
+    """DD-03: > 250 ms for 1 s islands; 100-250 ms is DEGRADED; rejoin after 10 s at <= 100 ms."""
+    isl = cfg["islanding"]
+
+    # 2 s latency, 0 % loss -> ISOLATED within 1 s + 100 ms.
     t = make_target()
     t0 = t.now
     t.set_latency(2000)
-    t.wait(5 * 60_000, step=100)
-    islanded = t.first_status("ISOLATED", after=t0)
-    ev.record(fault_cmd=faults.netem_delay("bh0", 2000))
-    _tbd(ev, f"node {'islanded' if islanded else 'stayed HEALTHY'} with 2 s latency at 0% loss")
+    t.wait(2000)                                     # 10 ms resolution while islanding is timed
+    t.wait(5 * MIN - 2000, step=100)
+    iso = t.first_status("ISOLATED", after=t0)
+    cause = t.log.first("islanding_triggered", after=t0)
+    warning = t.log.first("alert", after=t0, where=lambda e: e.data["priority"] == "WARNING")
+    assert iso is not None, "node stayed connected with 2 s latency at 0 % loss"
+    assert iso.t_ms - t0 <= isl["latency_window_ms"] + isl["transition_ms_max"]
+    assert cause.data["cause"] == "HIGH_LATENCY" and warning is not None
+
+    # Recovers for < 10 s -> stays ISOLATED; for >= 10 s -> rejoins and replays in order.
+    t.set_latency(4)
+    t.wait(isl["rejoin_stable_ms"] - 1000)
+    t.set_latency(2000)                              # flaps back before 10 s
+    t.wait(500)
+    stayed = t.edge_status
+    t.set_latency(4)
+    t_ok = t.now
+    t.wait(isl["rejoin_stable_ms"] + 1000)
+    back = t.first_status("HEALTHY", after=t_ok)
+    check = t.telemetry_check()
+
+    # 180 ms -> DEGRADED and Caution, not ISOLATED.
+    t2 = make_target(seed=1)
+    d0 = t2.now
+    t2.set_latency(180)
+    t2.wait(MIN, step=100)
+    degraded = t2.first_status("DEGRADED", after=d0)
+    caution = t2.log.first("alert", after=d0, where=lambda e: e.data["priority"] == "CAUTION")
+
+    ev.record(islanded_ms=iso.t_ms - t0, stayed_isolated_on_short_recovery=stayed,
+              rejoin_ms_after_recovery=back.t_ms - t_ok if back else None, **check,
+              degraded_ms_at_180=degraded.t_ms - d0 if degraded else None,
+              fault_cmd=faults.netem_delay("bh0", 2000))
+    assert stayed == "ISOLATED", "edge bounced back before latency was stable for 10 s"
+    assert back is not None and back.t_ms - t_ok >= isl["rejoin_stable_ms"]
+    assert check["ordered"] and check["duplicates"] == 0 and not check["gaps"]
+    assert degraded is not None and caution is not None
+    assert t2.first_status("ISOLATED", after=d0) is None, "180 ms latency islanded the edge"
 
 
 @pytest.mark.case("TC-G-10")
-def test_both_edge_nodes_fail(make_target, ev):
-    t = make_target()
-    t0 = t.now
-    t.power_off(t.standby)
-    t.power_off(t.primary)
-    t.wait(2000)
-    alert = t.log.first("alert", after=t0, where=lambda e: e.data["priority"] == "P1")
-    ev.record(p1_alert=alert.data["message"] if alert else None, vip_owner=t.vip_owner)
-    ev.require_signoff("Tester checked the console for a coverage-gap display")
-    assert alert is not None, "losing both edge nodes raised no P1 alert"
-    _tbd(ev, "P1 alert raised; nothing takes over the region's sensors")
+def test_both_edge_nodes_fail(make_target, cfg, ev):
+    """DD-04 / Section 4.5: re-home to the paired neighbor, or declare NO COVERAGE."""
+    dl = cfg["dual_edge_loss"]
+    hz = cfg["baseline"]["track_update_hz"]
+
+    def lose_both(t) -> int:
+        t.power_off(t.standby)
+        t0 = t.now
+        t.power_off(t.primary)
+        return t0
+
+    # Neighbor healthy -> feeds live at the neighbor in <= 2 s.
+    def rehome(i: int) -> float:
+        t = make_target(seed=i)
+        t0 = lose_both(t)
+        t.wait(dl["rehome_ms_max"] + 1000)
+        moved = t.log.first("sensors_rehomed", after=t0)
+        assert moved is not None, "nothing took over the site's sensors"
+        s0 = moved.t_ms // 1000 + 1
+        t.wait(30_000, step=100)
+        assert t.sector_coverage() == "REHOMED"
+        assert t.update_rate_hz(s0, t.now // 1000) >= hz, "re-homed sensors are not live"
+        assert t.log.first("alert", after=t0, where=lambda e: e.data["priority"] == "P1") is not None
+        return moved.t_ms - t0
+
+    worst_rehome, runs = worst_case(rehome)
+
+    # Neighbor unavailable -> NO COVERAGE in <= 1 s; no stale tracks shown as live.
+    t = make_target(seed=7)
+    t.set_neighbor_available(False)
+    t0 = lose_both(t)
+    t.wait(dl["rehome_ms_max"] + dl["no_coverage_ms_max"] + 1000)
+    lost = t.log.first("site_lost", after=t0)
+    gap = t.log.first("coverage_gap", after=t0)
+    warning = t.log.first("alert", after=t0, where=lambda e: e.data["priority"] == "WARNING")
+    ev.record(worst_rehome_ms=worst_rehome, rehome_runs_ms=runs,
+              no_coverage_ms=gap.t_ms - lost.t_ms if gap and lost else None,
+              live_tracks_after_gap=t.tracks_shown_live())
+    ev.require_signoff("Tester checked the console showed NO COVERAGE and stale tracks")
+    assert worst_rehome <= dl["rehome_ms_max"]
+    assert gap is not None and lost is not None and gap.t_ms - lost.t_ms <= dl["no_coverage_ms_max"]
+    assert gap.t_ms - t0 <= dl["rehome_ms_max"] + dl["no_coverage_ms_max"]
+    assert t.sector_coverage() == "NO_COVERAGE" and warning is not None
+    assert t.tracks_shown_live() == 0, "stale tracks still shown as live"
 
 
 @pytest.mark.case("TC-G-11")

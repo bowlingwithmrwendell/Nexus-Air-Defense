@@ -14,7 +14,7 @@ Every case runs **3 times** and the **worst** result is reported (plan exit crit
 
 ## Quick start
 
-Run everything from the `test-harness/` folder. CI runs the simulator suite on every push and pull request that touches it (`.github/workflows/failover-tests.yml`).
+Run everything from the `test-harness/` folder. CI runs the simulator suite on every pull request and every push to `main` (`.github/workflows/failover-tests.yml`).
 
 ```bash
 cd test-harness
@@ -62,22 +62,24 @@ tests/                       one file per plan section; test_zz_plan_status.py k
 | --- | --- | --- |
 | 4.1 Islanding | 9 of 10 | TC-4.1-07 (needs staging disk access for the encryption scan) |
 | 4.2 N+1 failover | 8 of 8 | — |
-| 4.3 Core failover | 6 of 8 | TC-4.3-05 blocked on the degradation threshold; TC-4.3-06 manual |
+| 4.3 Core failover | 7 of 8 | TC-4.3-06 manual |
 | 4.4 Breach containment | 8 of 9 | TC-4.4-06 manual |
 | Gap analysis | 9 of 16 | G-02, G-03, G-05, G-06, G-15; G-13 and G-16 manual |
 | Scalability 3.4 | 3 of 8 | S-03, S-04, S-05, S-06; S-07 manual |
-| **Total** | **43 of 59** | 11 to build (1 blocked), 5 manual |
+| **Total** | **44 of 59** | 11 to build, 5 manual |
 
-Against the simulator: **50 plan and harness checks pass**, 4 TBD cases are recorded as `xfail` with what was observed, and the 16 cases not yet automated are listed as skips with the reason. `test_zz_plan_status.py` fails if the catalog stops matching the plan's 59 cases and 33/21/5 split.
+Against the simulator: **59 plan and harness checks pass, with 0 expected failures**. The 15 cases not yet automated or manual-only are listed as skips with the reason. `test_zz_plan_status.py` fails if the catalog stops matching the plan's 59 cases and 33/21/5 split.
 
-What the TBD cases observed on the simulator (for the design decisions):
+The four gap cases that were TBD are now real pass/fail tests of the approved design decisions (`Design-Decisions.MD`, folded into `Architecture.MD`):
 
-| Case | Observed |
+| Case | Checks |
 | --- | --- |
-| TC-G-01 | An isolated edge **accepts** a credential that was revoked at the core |
-| TC-G-07 | A false 0.9 failure score **triggers failover on its own** |
-| TC-G-09 | 2 s latency at 0 % loss **does not** trigger islanding |
-| TC-G-10 | Losing both edge nodes raises a P1, but **nothing covers the sensors** |
+| TC-G-01 (DD-01) | Fail closed: no login at an isolated edge; control only with hardware card + on-site supervisor co-sign, ≤ 15 min; revocation list applied first on reconnect |
+| TC-G-07 (DD-02) | A score alone never fails over; Caution alert with "Fail over now" |
+| TC-G-09 (DD-03) | > 250 ms for 1 s islands; 100–250 ms is DEGRADED; rejoin after 10 s at ≤ 100 ms |
+| TC-G-10 (DD-04) | Neighbor takes the sensors in ≤ 2 s, else NO COVERAGE in ≤ 1 s |
+
+TC-4.1-05 and TC-4.1-06 now check the Strict Access by Default principle (no cached logins; sessions read-only on islanding) instead of the removed 4-hour credential cache. TC-4.3-03 now requires a sustained, corroborated score.
 
 ## The simulator, and what comes next
 
@@ -85,8 +87,8 @@ Staging does not exist yet, so the tests run against `nexus_harness/sim`, a mode
 
 Next steps:
 
-1. **Staging hooks** — fill in `config/staging.yaml` and the site hooks (HSM fault, core outage, predictor override, telemetry sequence audit) as staging comes up.
+1. **Staging hooks** — fill in `config/staging.yaml` and the site hooks (HSM fault, core outage, predictor override, consensus node stop, commit latency, telemetry sequence audit) as staging comes up.
 2. **Remaining gap and capacity cases** — G-02 staged rollout, G-03 clock drift, G-05 CA expiry, G-06 spoofed tracks, G-15 alert storm, S-03 to S-06.
 3. **Hybrid sign-off** — a short form that turns "awaiting tester sign-off" into passed or failed in the evidence file.
 
-TBD cases record observed behavior and report `xfail` until the team decides the intended behavior; they never count as passed.
+TBD cases (S-03 to S-05 today) record observed behavior and report `xfail` until the team decides the intended behavior; they never count as passed.

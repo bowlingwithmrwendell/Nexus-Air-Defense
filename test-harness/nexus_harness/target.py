@@ -76,7 +76,13 @@ class Target(ABC):
     def dropped_events(self) -> int: raise Unsupported("dropped-event counter")
 
     # ---- identity -----------------------------------------------------------------------
-    def edge_login(self, principal: str) -> str: raise Unsupported("edge login API")
+    def edge_login(self, principal: str, local: bool = True) -> str: raise Unsupported("edge login API")
+    def edge_session_mode(self, principal: str) -> str | None: raise Unsupported("edge session mode query")
+    def edge_control(self, principal: str, action: str = "TRACK_OVERRIDE") -> str:
+        raise Unsupported("edge control action")
+    def edge_control_grant(self, principal: str, hw_token: bool, cosigner: str | None,
+                           cosigner_hw_token: bool = True, minutes: int = 15) -> str:
+        raise Unsupported("hardware card + supervisor co-sign")
     def core_login(self, principal: str) -> str: raise Unsupported("core login API")
     def session_active(self, principal: str) -> bool: raise Unsupported("session query")
     def revoke_at_core(self, principal: str) -> None: raise Unsupported("credential revocation")
@@ -89,10 +95,21 @@ class Target(ABC):
     def core_restore(self, core: str) -> None: raise Unsupported("core restore")
     def core_failback(self) -> bool: raise Unsupported("core failback")
     def inject_predicted_score(self, score: float) -> None: raise Unsupported("predictor score injection")
+    def operator_failover(self, principal: str = "sup.okafor") -> None: raise Unsupported("'Fail over now' control")
+    def raise_core_metric(self, core: str | None, metric: str, value: float) -> None:
+        raise Unsupported("core metric injection")
+    def fail_core_node(self, core: str | None = None) -> None: raise Unsupported("consensus node stop")
+    def restore_core_node(self, core: str | None = None) -> None: raise Unsupported("consensus node start")
+    def set_commit_latency(self, core: str | None, ms: float) -> None: raise Unsupported("commit latency injection")
     def remove_raft_members(self, names: list[str]) -> None: raise Unsupported("Raft membership control")
     def core_write(self, n: int = 1) -> int: raise Unsupported("acknowledged write API")
     def lost_acknowledged_writes(self) -> int: raise Unsupported("write reconciliation")
     def sessions_on(self) -> str: raise Unsupported("session location")
+
+    # ---- dual edge loss (4.5) ---------------------------------------------------------------
+    def set_neighbor_available(self, available: bool) -> None: raise Unsupported("neighbor site control")
+    def sector_coverage(self) -> str: raise Unsupported("sector coverage query")
+    def tracks_shown_live(self) -> int: raise Unsupported("console live-track count")
 
     # ---- security (4.4) -------------------------------------------------------------------
     def issue_cert(self, subject: str, valid_ms: int = 86_400_000, issuer: str | None = None) -> Any:

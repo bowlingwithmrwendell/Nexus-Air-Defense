@@ -96,28 +96,52 @@ def test_tracking_continues(make_target, cfg, ev):
 
 
 @pytest.mark.case("TC-4.1-05")
-def test_cached_credentials_valid(make_target, ev):
+def test_no_cached_logins(make_target, cfg, ev):
+    """Strict Access by Default: no login is ever accepted from cached credentials."""
+    assert cfg["access"]["cached_logins_allowed"] is False
     t = make_target()
     t_iso = _isolate(t)
-    t.wait(t_iso + 3 * HOUR + 59 * 60_000 - t.now, step=1000)
-    decision = t.edge_login("op.alvarez")
-    audit = t.log.select("audit")[-1].data["payload"]
-    assert_valid("security.audit.v1", audit)
-    ev.record(login_at_ms_after_isolation=t.now - t_iso, decision=decision)
-    assert decision == "ALLOW"
+    tried = {}
+    for label, at_ms in (("T+1m", 60_000), ("T+3h59m", 3 * HOUR + 59 * 60_000), ("T+4h01m", 4 * HOUR + 60_000)):
+        t.wait(t_iso + at_ms - t.now, step=1000)
+        tried[label] = t.edge_login("op.alvarez")
+        audit = t.log.select("audit")[-1].data["payload"]
+        assert_valid("security.audit.v1", audit)
+        assert audit["threat_indicators"] == ["NO_CACHED_LOGIN"]
+    remote = t.edge_login("op.remote", local=False)
+    ev.record(on_site_logins=tried, remote_login=remote)
+    assert set(tried.values()) == {"DENY"}, f"an isolated edge accepted a cached login: {tried}"
+    assert remote == "DENY"
 
 
 @pytest.mark.case("TC-4.1-06")
-def test_cached_credentials_expire(make_target, ev):
-    t = make_target()
-    t_iso = _isolate(t)
-    t.wait(t_iso + 4 * HOUR + 60_000 - t.now, step=1000)
-    decision = t.edge_login("op.alvarez")
-    audit = t.log.select("audit")[-1].data["payload"]
-    assert_valid("security.audit.v1", audit)
-    ev.record(login_at_ms_after_isolation=t.now - t_iso, decision=decision,
-              indicators=audit["threat_indicators"])
-    assert decision == "DENY"
+def test_sessions_read_only_on_islanding(make_target, cfg, ev):
+    """DD-01: every session drops to read-only on islanding; seeing never stops."""
+    limit = cfg["access"]["readonly_on_island_ms_max"]
+    hz = cfg["baseline"]["track_update_hz"]
+
+    def run(i: int) -> float:
+        t = make_target(seed=i)
+        assert t.edge_login("op.alvarez") == "ALLOW"
+        assert t.edge_login("op.remote", local=False) == "ALLOW"
+        assert t.edge_control("op.alvarez") == "ALLOW"          # control works while connected
+        start_s = t.now // 1000
+        t0 = t.now
+        t.cut_backhaul()
+        t.wait(500)
+        ro = t.log.first("sessions_read_only", after=t0)
+        assert ro is not None, "sessions were never dropped to read-only"
+        assert t.edge_session_mode("op.alvarez") == "READ_ONLY"
+        assert t.edge_session_mode("op.remote") is None, "remote session survived islanding"
+        assert t.edge_control("op.alvarez") == "DENY", "a pre-islanding session kept control"
+        t.wait(60_000, step=100)
+        rate = t.update_rate_hz(start_s + 1, t.now // 1000)
+        assert rate >= hz, f"track display fell to {rate:.2f} Hz in read-only mode"
+        return ro.t_ms - t0
+
+    worst, runs = worst_case(run)
+    ev.record(worst_ms=worst, runs_ms=runs, limit_ms=limit)
+    assert worst <= limit, f"sessions went read-only {worst} ms after the cut (> {limit} ms)"
 
 
 @pytest.mark.slow

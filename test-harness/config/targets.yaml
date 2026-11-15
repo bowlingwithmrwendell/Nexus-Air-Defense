@@ -14,8 +14,19 @@ islanding:                      # Section 4.1
   loss_pct_threshold: 5         # > 5 % ...
   loss_window_ms: 500           # ... for 500 ms
   transition_ms_max: 100        # ISOLATED within <= 100 ms
-  credential_cache_hours: 4
+  latency_isolate_ms: 250       # DD-03: latency > 250 ms ...
+  latency_window_ms: 1000       # ... for >= 1 s islands the edge
+  latency_degraded_ms: 100      # DD-03: 100-250 ms for >= 1 s -> DEGRADED + Caution
+  rejoin_latency_ms: 100        # DD-03: rejoin only after latency <= 100 ms ...
+  rejoin_stable_ms: 10000       # ... for 10 s
   buffer_hours: 72
+
+access:                         # Design Principle: Strict Access by Default; DD-01
+  cached_logins_allowed: false  # no login is ever accepted from cached credentials
+  readonly_on_island_ms_max: 100      # every session read-only within <= 100 ms of islanding
+  revocation_to_edge_ms_max: 1000     # connected edge rejects a revoked credential in <= 1 s
+  reconnect_revoke_ms_max: 1000       # sessions of principals revoked while isolated end in <= 1 s
+  control_grant_minutes_max: 15       # hardware card + on-site supervisor co-sign
 
 n_plus_1:                       # Section 4.2
   heartbeat_interval_ms: 50
@@ -25,7 +36,16 @@ n_plus_1:                       # Section 4.2
 core_failover:                  # Section 4.3
   rto_ms_max: 5000
   rpo_writes_lost_max: 0
-  predicted_failure_threshold: 0.85   # failover only when score > threshold
+  predicted_failure_threshold: 0.85   # failover only when score > threshold ...
+  predicted_sustain_evaluations: 3    # DD-02: ... for 3 consecutive evaluations
+  predicted_sustain_ms_min: 30000     # ... spanning >= 30 s, plus an independent health signal
+  degraded_node_loss_ms: 5000         # 4.3: one of three consensus nodes lost > 5 s
+  degraded_commit_latency_ms: 50      # 4.3: or write-commit latency > 50 ms ...
+  degraded_commit_window_ms: 10000    # ... for 10 s
+
+dual_edge_loss:                 # Section 4.5; DD-04
+  rehome_ms_max: 2000           # neighbor takes the site's sensors in <= 2 s
+  no_coverage_ms_max: 1000      # else NO COVERAGE on every console in <= 1 s
 
 security:                       # FR-3.2, Section 4.4
   token_ttl_minutes: 15

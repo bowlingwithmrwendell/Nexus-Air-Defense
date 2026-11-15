@@ -49,15 +49,25 @@ def test_zero_data_loss(make_target, cfg, ev):
 
 
 @pytest.mark.case("TC-4.3-03")
-def test_predictive_trigger(make_target, ev):
+def test_predictive_trigger(make_target, cfg, ev):
+    """A sustained score > 0.85, corroborated by a health signal, starts proactive failover."""
+    cf = cfg["core_failover"]
     t = make_target()
     t0 = t.now
     t.inject_predicted_score(0.86)
-    t.wait(6000, step=50)
+    t.raise_core_metric(None, "cpu_utilization_pct", 95)       # independent corroboration
+    t.wait(90_000, step=50)
     started = t.log.first("core_failover_started", after=t0)
-    ev.record(cause=started.data["cause"] if started else None, rto_ms=_rto(t, t0))
-    assert started is not None and "0.86" in started.data["cause"]
-    assert t.log.first("core_failover_complete", after=t0) is not None
+    evals = t.log.select("predictor_eval", after=t0)
+    decision = next((a for a in t.audit_log() if a["action"] == "CORE_FAILOVER_DECISION"
+                     and a["decision"] == "ALLOW"), None)
+    ev.record(cause=started.data["cause"] if started else None, rto_ms=_rto(t, started.t_ms) if started else None,
+              evaluations_before_failover=len(evals))
+    assert started is not None and "0.86" in started.data["cause"] and "corroborated_by=" in started.data["cause"]
+    assert started.t_ms - evals[0].t_ms >= cf["predicted_sustain_ms_min"], "failed over before 30 s sustained"
+    assert len(evals) >= cf["predicted_sustain_evaluations"]
+    assert decision is not None, "score-based failover was not written to the audit log"
+    assert _rto(t, started.t_ms) <= cf["rto_ms_max"]
 
 
 @pytest.mark.case("TC-4.3-04")
@@ -69,6 +79,54 @@ def test_predictive_threshold_boundary(make_target, ev):
         t.wait(6000, step=50)
     ev.record(failovers=len(t.log.select("core_failover_started", after=t0)))
     assert t.log.first("core_failover_started", after=t0) is None
+
+
+@pytest.mark.case("TC-4.3-05")
+def test_degradation_trigger(make_target, cfg, ev):
+    """4.3 degraded core: one of three consensus nodes lost > 5 s, or commit latency > 50 ms for 10 s."""
+    cf = cfg["core_failover"]
+    eval_slack = 100                                         # monitor resolution plus margin
+
+    # Below the thresholds: never fails over.
+    t = make_target()
+    t0 = t.now
+    t.fail_core_node()
+    t.wait(cf["degraded_node_loss_ms"] - 100)                # node back after 4.9 s
+    t.restore_core_node()
+    t.set_commit_latency(None, cf["degraded_commit_latency_ms"])          # exactly 50 ms: not "above"
+    t.wait(20_000, step=50)
+    t.set_commit_latency(None, cf["degraded_commit_latency_ms"] + 10)     # 60 ms, but only 9 s
+    t.wait(cf["degraded_commit_window_ms"] - 1000, step=50)
+    t.set_commit_latency(None, 8)
+    t.wait(10_000, step=50)
+    below = len(t.log.select("core_failover_started", after=t0))
+
+    def run(i: int, fault: str) -> tuple[float, float]:
+        t = make_target(seed=i)
+        old = t.active_core
+        t0 = t.now
+        if fault == "node":
+            t.fail_core_node()
+            threshold = cf["degraded_node_loss_ms"]
+        else:
+            t.set_commit_latency(None, cf["degraded_commit_latency_ms"] + 10)
+            threshold = cf["degraded_commit_window_ms"]
+        t.wait(threshold + 10_000, step=10)
+        started = t.log.first("core_failover_started", after=t0)
+        assert started is not None, f"{fault}: degraded core never failed over"
+        assert "CORE_DEGRADED" in started.data["cause"]
+        assert threshold <= started.t_ms - t0 <= threshold + eval_slack, \
+            f"{fault}: failover at {started.t_ms - t0} ms, threshold {threshold} ms"
+        assert t.active_core != old
+        return started.t_ms - t0, _rto(t, started.t_ms)
+
+    node = [run(i, "node") for i in range(cfg["run"]["repetitions"])]
+    commit = [run(i, "commit") for i in range(cfg["run"]["repetitions"])]
+    worst_rto = max(r for _, r in node + commit)
+    ev.record(failovers_below_threshold=below, node_loss_trigger_ms=[d for d, _ in node],
+              commit_latency_trigger_ms=[d for d, _ in commit], worst_rto_ms=worst_rto)
+    assert below == 0, "failed over below the documented degradation threshold"
+    assert worst_rto <= cf["rto_ms_max"]
 
 
 @pytest.mark.case("TC-4.3-07")

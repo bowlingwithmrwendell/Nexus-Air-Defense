@@ -112,5 +112,5 @@ Numbers still marked *(proposed)* were approved as written; they can change only
 ## Status after approval
 
 1. ✅ Folded into `Architecture.MD` (Section 1 design principle, 4.1, 4.3, new 4.5). Section 4.3 also now defines a **degraded** core: one of three consensus nodes lost for more than 5 s, or write-commit latency above 50 ms for 10 s.
-2. ⬜ Turn TC-G-01, G-07, G-09, G-10 from `xfail` into real pass/fail tests, automate TC-4.3-05, and put the confirmed numbers in `test-harness/config/targets.yaml`.
-3. ⬜ Update the simulator so it models the new behavior.
+2. ✅ TC-G-01, G-07, G-09 and G-10 are real pass/fail tests, TC-4.3-05 is automated, and the confirmed numbers are in `test-harness/config/targets.yaml`. TC-4.1-05, TC-4.1-06 and TC-4.3-03 were tightened to match.
+3. ✅ The simulator models the new behavior.

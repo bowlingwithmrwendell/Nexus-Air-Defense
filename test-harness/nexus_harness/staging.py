@@ -172,3 +172,11 @@ class StagingTarget(Target):
     def inject_predicted_score(self, score: float) -> None:
         core = next(iter(self.site["cores"].values()))
         self._hook("inject_predicted_score", core["host"], score=score)
+    def _core_host(self, core: str | None) -> str:
+        return self.site["cores"][core or next(iter(self.site["cores"]))]["host"]
+    def fail_core_node(self, core: str | None = None) -> None:
+        self._hook("fail_core_node", self._core_host(core))
+    def restore_core_node(self, core: str | None = None) -> None:
+        self._hook("restore_core_node", self._core_host(core))
+    def set_commit_latency(self, core: str | None, ms: float) -> None:
+        self._hook("set_commit_latency", self._core_host(core), ms=ms)

@@ -122,8 +122,9 @@ Concurrent track capacity is not fixed and scales dynamically based on available
 
 ### 4.1 Edge Node Autonomous Islanding (Link-Loss Protocol)
 
-- **Trigger**: Backhaul packet loss > 5% for 500 ms or complete WAN severance to Central Core.
+- **Trigger**: Backhaul packet loss > 5% for 500 ms, backhaul latency > 250 ms for 1 s, or complete WAN severance to Central Core.
 - **Action**: Edge node automatically transitions to ISOLATED autonomous mode within ≤ 100 ms. Local radar tracking, Kalman filtering, and local console displays continue uninterrupted in view-only mode; no cached credentials are used. All sessions drop to read-only on islanding, and control actions require the on-site hardware card plus supervisor co-sign (see Design Principle: Strict Access by Default). Telemetry is buffered in an encrypted local ring buffer (72-hour capacity) and reconciled via chronological replay once backhaul is restored.
+- On reconnect, the edge applies the core's revocation list before replaying telemetry or accepting any non-local session. Backhaul latency between 100 and 250 ms for 1 s or more marks the edge DEGRADED with a Caution alert, without islanding. An isolated edge rejoins only after latency stays at or below 100 ms for 10 s.
 
 ### 4.2 Regional Edge Cluster N+1 Failover
 
@@ -132,10 +133,15 @@ Concurrent track capacity is not fixed and scales dynamically based on available
 
 ### 4.3 Multi-Region Command Core Failover
 
-- **Trigger**: Regional core degradation, site outage, or predicted critical failure score > 0.85 from predictive analytics.
+- **Trigger**: Regional core degradation, site outage, or predicted critical failure score > 0.85 from predictive analytics, sustained for 3 consecutive evaluations spanning at least 30 s and corroborated by an independent health signal (DEGRADED status or a metric past its alarm threshold). A failure score alone never triggers failover: an uncorroborated score raises a Caution alert with a single-action "Fail over now" control for the operator. A regional core is **degraded** when it has lost one of its three consensus nodes for more than 5 s, or its write-commit latency exceeds 50 ms for 10 s.
 - **Action**: Global traffic managers shift active operator sessions and edge backhaul tunnels to the secondary regional core (RTO ≤ 5 seconds, RPO = 0 via synchronous Raft consensus across core state stores).
 
 ### 4.4 Security Breach Containment Protocol
 
 - **Trigger**: Invalid mTLS certificate, failed continuous zero-trust verification, or unauthorized binary execution.
 - **Action**: Immediate revocation of short-lived tokens, network micro-segmentation isolating the offending host/port, snapshot of volatile memory for forensics, and Priority-1 alert dispatch to Security Operations and ATC Shift Supervisors.
+
+### 4.5 Dual Edge Node Loss (Neighbor Re-homing)
+
+- **Trigger**: Both the primary and standby edge nodes at a site are lost.
+- **Action**: The site's sensors re-home to their designated neighbor edge site over a secondary feed path within ≤ 2 seconds, subject to the neighbor's capacity under Section 3.4. If no neighbor can take the feeds in time, the core marks the affected airspace sector NO COVERAGE on every console within ≤ 1 second, raises a Warning/Critical alert, and shows that site's last-known tracks as stale rather than live. Both outcomes are logged, and the Priority-1 alert to Security Operations and ATC Shift Supervisors still applies.

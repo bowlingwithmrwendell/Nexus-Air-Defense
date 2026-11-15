@@ -62,7 +62,13 @@ class SimTarget(Target):
     def dropped_events(self) -> int: return self.sim.dropped_events
 
     # identity
-    def edge_login(self, principal: str) -> str: return self.sim.edge_login(principal)
+    def edge_login(self, principal: str, local: bool = True) -> str: return self.sim.edge_login(principal, local)
+    def edge_session_mode(self, principal: str) -> str | None: return self.sim.edge_session_mode(principal)
+    def edge_control(self, principal: str, action: str = "TRACK_OVERRIDE") -> str:
+        return self.sim.edge_control(principal, action)
+    def edge_control_grant(self, principal: str, hw_token: bool, cosigner: str | None,
+                           cosigner_hw_token: bool = True, minutes: int = 15) -> str:
+        return self.sim.edge_control_grant(principal, hw_token, cosigner, cosigner_hw_token, minutes)
     def core_login(self, principal: str) -> str: return self.sim.core_login(principal)
     def session_active(self, principal: str) -> bool: return self.sim.session_active(principal)
     def revoke_at_core(self, principal: str) -> None: self.sim.revoke_at_core(principal)
@@ -75,12 +81,23 @@ class SimTarget(Target):
     def core_restore(self, core: str) -> None: self.sim.core_restore(core)
     def core_failback(self) -> bool: return self.sim.core_failback()
     def inject_predicted_score(self, score: float) -> None: self.sim.inject_predicted_score(score)
+    def operator_failover(self, principal: str = "sup.okafor") -> None: self.sim.operator_failover(principal)
+    def raise_core_metric(self, core: str | None, metric: str, value: float) -> None:
+        self.sim.raise_core_metric(core, metric, value)
+    def fail_core_node(self, core: str | None = None) -> None: self.sim.fail_core_node(core)
+    def restore_core_node(self, core: str | None = None) -> None: self.sim.restore_core_node(core)
+    def set_commit_latency(self, core: str | None, ms: float) -> None: self.sim.set_commit_latency(core, ms)
     def remove_raft_members(self, names: list[str]) -> None: self.sim.remove_raft_members(names)
     def core_write(self, n: int = 1) -> int: return self.sim.core_write(n)
     def lost_acknowledged_writes(self) -> int:
         store = self.sim.core_store[self.sim.core_active]
         return sum(1 for w in self.sim.acked_writes if w not in store)
     def sessions_on(self) -> str: return self.sim.sessions_on
+
+    # dual edge loss
+    def set_neighbor_available(self, available: bool) -> None: self.sim.neighbor_available = available
+    def sector_coverage(self) -> str: return self.sim.coverage
+    def tracks_shown_live(self) -> int: return self.sim.tracks_shown_live()
 
     # security
     def issue_cert(self, subject: str, valid_ms: int = 86_400_000, issuer: str | None = None) -> Any:

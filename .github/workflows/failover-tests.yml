@@ -1,10 +1,10 @@
 name: failover-tests
+# Runs on every pull request (no path filter), so the "simulator" check can be made
+# required in branch protection without blocking pull requests that only touch docs.
 on:
   push:
     branches: [main]
-    paths: ["test-harness/**", ".github/workflows/failover-tests.yml"]
   pull_request:
-    paths: ["test-harness/**", ".github/workflows/failover-tests.yml"]
 jobs:
   simulator:
     runs-on: ubuntu-latest

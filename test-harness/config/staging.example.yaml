@@ -29,3 +29,6 @@ hooks:
   # fail_attestation: "..."
   # core_outage: "..."          # run on the core's host
   # inject_predicted_score: "nexus-ctl predictor override --score {score}"
+  # fail_core_node: "..."        # stop one of the core's three consensus nodes (TC-4.3-05)
+  # restore_core_node: "..."
+  # set_commit_latency: "..."    # e.g. delay the state store's disk/network by {ms} ms

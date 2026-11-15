@@ -25,7 +25,18 @@ ASSUMPTIONS = {
     "takeover_processing_ms": "N+1 takeover takes 40-90 ms after detection.",
     "core_switch_ms": "Core failover moves sessions and tunnels in 1.5-3.5 s.",
     "transport": "The backhaul transport retransmits, so loss below the trigger loses no data.",
+    "revocation_push_ms": "A revocation reaches a connected edge 50-400 ms after it is made at the core.",
+    "revocation_pull_ms": "On reconnect the edge pulls the revocation list in 50-300 ms.",
+    "predictor_eval_interval_ms": "The failure predictor evaluates every 10 s.",
+    "core_metric_alarms": "Core metric alarm thresholds: CPU >= 90 %, memory >= 90 %.",
+    "neighbor": "Each site has one paired neighbor (EDGE-US-SW-07); re-homing takes 300-1200 ms.",
+    "no_coverage_ms": "When re-homing is impossible, NO COVERAGE is declared 100-600 ms after both nodes are lost.",
+    "reconnect_sessions": "After reconnect, on-site sessions stay read-only until the operator logs in again.",
 }
+
+PREDICTOR_EVAL_MS = 10_000
+CORE_METRIC_ALARMS = {"cpu_utilization_pct": 90.0, "memory_utilization_pct": 90.0}
+SUPERVISORS = {"sup.okafor", "sup.lindqvist"}      # principals with the shift-supervisor role
 
 HEALTHY, DEGRADED, ISOLATED, FAILOVER_ACTIVE = "HEALTHY", "DEGRADED", "ISOLATED", "FAILOVER_ACTIVE"
 
@@ -79,6 +90,13 @@ class EdgeNode:
 
 
 @dataclass
+class EdgeSession:
+    principal: str
+    local: bool                     # console physically at the site
+    mode: str = "CONTROL"           # "CONTROL" | "READ_ONLY"
+
+
+@dataclass
 class Backhaul:
     up: bool = True
     loss_pct: float = 0.0
@@ -122,8 +140,18 @@ class Simulator:
         self.core_received = SeqRanges()
         self.updates_by_second: dict[int, int] = {}
 
-        # ---- credentials (cached at the edge for islanding)
+        # ---- strict access at the edge (Design Principle; DD-01). No login is ever cached.
         self.revoked_at_core: set[str] = set()
+        self.edge_revoked: set[str] = set()          # the revocation list as the edge knows it
+        self._local_revocations: set[str] = set()    # made on-site while isolated; synced on reconnect
+        self.edge_sessions: dict[str, EdgeSession] = {}
+        self.control_grants: dict[str, int] = {}     # principal -> grant expiry (ms)
+        self._isolated_actions: list[tuple[str, int]] = []
+        self._revocations_synced = True
+        self._pull_pending = False
+        self._lat_iso_since: int | None = None
+        self._lat_deg_since: int | None = None
+        self._isolation_cause: str | None = None
 
         # ---- command core (4.3)
         self.core_active = "CORE-REGION-1"
@@ -135,7 +163,22 @@ class Simulator:
         self.sessions_on: str = self.core_active
         self._core_failover_pending = False
         self.predicted_score = 0.0
+        self._score_core = self.core_active
+        self._pred_run: list[int] = []
+        self._caution_raised = False
         self._resynced: set[str] = set()
+        self.core_nodes = {"CORE-REGION-1": 3, "CORE-REGION-2": 3}     # consensus nodes per region
+        self._node_lost_since: dict[str, int | None] = {"CORE-REGION-1": None, "CORE-REGION-2": None}
+        self.commit_latency_ms = {"CORE-REGION-1": 8.0, "CORE-REGION-2": 8.0}
+        self._commit_over_since: dict[str, int | None] = {"CORE-REGION-1": None, "CORE-REGION-2": None}
+        self.core_status = {"CORE-REGION-1": HEALTHY, "CORE-REGION-2": HEALTHY}
+        self.core_alarms: dict[str, set[str]] = {"CORE-REGION-1": set(), "CORE-REGION-2": set()}
+
+        # ---- dual edge loss (Section 4.5; DD-04)
+        self.neighbor = "EDGE-US-SW-07"
+        self.neighbor_available = True
+        self.rehomed_to: str | None = None
+        self.coverage = "LIVE"                       # "LIVE" | "LOST" | "REHOMED" | "NO_COVERAGE"
 
         # ---- directory / sessions (FR-3.1, TC-G-04)
         self.directory_up = True
@@ -155,14 +198,15 @@ class Simulator:
         self.sec = SecurityModel(self)
 
         self._emit_health(self.edge_a, HEALTHY)
+        self.schedule(PREDICTOR_EVAL_MS, self._predictor_loop)
 
     # ------------------------------------------------------------------ alerts
     def raise_alert(self, priority: str, message: str,
-                    audience: tuple[str, ...] = ("ATC Shift Supervisors",)) -> None:
+                    audience: tuple[str, ...] = ("ATC Shift Supervisors",), **extra: Any) -> None:
         """Deliver an alert, or, if the alert service is down, let the watchdog surface that."""
         if self.alert_service_up:
             self.log.emit(self.now, "alerts", "alert", priority=priority, message=message,
-                          audience=list(audience))
+                          audience=list(audience), **extra)
             return
         self.log.emit(self.now, "alerts", "alert_undelivered", priority=priority, message=message)
         if not self._watchdog_fired:
@@ -201,6 +245,7 @@ class Simulator:
         self._link_monitor()
         self._telemetry(dt)
         self._disk_monitor()
+        self._core_monitor()
 
     # ------------------------------------------------------------------ events
     def _emit_health(self, node: EdgeNode, status: str) -> None:
@@ -250,24 +295,50 @@ class Simulator:
         else:
             self._loss_over_since = None
 
-        triggered = (not self.wan_ok) or (
+        # DD-03 latency trigger: > 250 ms for >= 1 s islands; 100-250 ms for >= 1 s is DEGRADED.
+        lat = self.backhaul.latency_ms if self.backhaul.up else 0.0
+        over_iso = lat > isl["latency_isolate_ms"]
+        over_deg = isl["latency_degraded_ms"] < lat <= isl["latency_isolate_ms"]
+        self._lat_iso_since = (self._lat_iso_since if self._lat_iso_since is not None else self.now) if over_iso else None
+        self._lat_deg_since = (self._lat_deg_since if self._lat_deg_since is not None else self.now) if over_deg else None
+        lat_trigger = self._lat_iso_since is not None and self.now - self._lat_iso_since >= isl["latency_window_ms"]
+
+        triggered = (not self.wan_ok) or lat_trigger or (
             self._loss_over_since is not None and self.now - self._loss_over_since >= isl["loss_window_ms"]
         )
         if triggered and self.edge_status != ISOLATED and not self._islanding_pending:
             self._islanding_pending = True
             cause = ("WAN_SEVERED" if not self.backhaul.up else
-                     "CORE_UNREACHABLE" if not self.wan_ok else "PACKET_LOSS")
+                     "CORE_UNREACHABLE" if not self.wan_ok else
+                     "HIGH_LATENCY" if lat_trigger else "PACKET_LOSS")
             self.log.emit(self.now, self.vip_owner.name, "islanding_triggered", cause=cause)
             self.schedule(self.rng.randint(10, 40), lambda: self._enter_isolated(cause))
 
-        link_ok = self.wan_ok and not bad_loss
+        if self.edge_status == HEALTHY and self._lat_deg_since is not None \
+                and self.now - self._lat_deg_since >= isl["latency_window_ms"]:
+            self.edge_status = DEGRADED
+            self._emit_health(self.vip_owner, DEGRADED)
+            self.log.emit(self.now, self.vip_owner.name, "status", status=DEGRADED, cause="HIGH_LATENCY")
+            self.raise_alert("CAUTION", f"{self.vip_owner.name} backhaul latency {lat:.0f} ms")
+        elif self.edge_status == DEGRADED and lat <= isl["latency_degraded_ms"]:
+            self.edge_status = HEALTHY
+            self._emit_health(self.vip_owner, HEALTHY)
+            self.log.emit(self.now, self.vip_owner.name, "status", status=HEALTHY)
+
+        link_ok = self.wan_ok and not bad_loss and lat <= isl["rejoin_latency_ms"]
         if link_ok:
             if self._link_ok_since is None:
                 self._link_ok_since = self.now
         else:
             self._link_ok_since = None
+        if self.edge_status == ISOLATED and link_ok and not self._revocations_synced \
+                and not self._pull_pending:
+            # DD-01 step 6: pull the revocation list before anything else happens on reconnect.
+            self._pull_pending = True
+            self.schedule(self.rng.randint(50, 300), self._sync_revocations)
+        stable = isl["rejoin_stable_ms"] if self._isolation_cause == "HIGH_LATENCY" else 200
         if (self.edge_status == ISOLATED and link_ok and self._link_ok_since is not None
-                and self.now - self._link_ok_since >= 200):
+                and self._revocations_synced and self.now - self._link_ok_since >= stable):
             self._leave_isolated()
 
     def _enter_isolated(self, cause: str) -> None:
@@ -276,8 +347,21 @@ class Simulator:
             return
         self.edge_status = ISOLATED
         self.isolated_since = self.now
+        self._isolation_cause = cause
+        self._revocations_synced = False
         self._emit_health(self.vip_owner, ISOLATED)
         self.log.emit(self.now, self.vip_owner.name, "status", status=ISOLATED, cause=cause)
+        if cause == "HIGH_LATENCY":
+            self.raise_alert("WARNING", f"{self.vip_owner.name} islanded: backhaul latency "
+                                        f"{self.backhaul.latency_ms:.0f} ms")
+        # DD-01 step 2: end remote sessions, drop every on-site session to read-only.
+        remote = [p for p, s in self.edge_sessions.items() if not s.local]
+        for p in remote:
+            del self.edge_sessions[p]
+        for s in self.edge_sessions.values():
+            s.mode = "READ_ONLY"
+        self.log.emit(self.now, self.vip_owner.name, "sessions_read_only",
+                      read_only=len(self.edge_sessions), remote_ended=len(remote))
 
     def _leave_isolated(self) -> None:
         # chronological replay of the encrypted ring buffer, then live telemetry resumes
@@ -287,13 +371,15 @@ class Simulator:
         self.buffer = SeqRanges()
         self.edge_status = HEALTHY
         self.isolated_since = None
+        self._isolation_cause = None
+        self.control_grants.clear()
         self._emit_health(self.vip_owner, HEALTHY)
         self.log.emit(self.now, self.vip_owner.name, "status", status=HEALTHY, replayed=replayed)
 
     # ------------------------------------------------------------------ telemetry
     def _telemetry(self, dt: int) -> None:
         node = self.vip_owner
-        if not node.powered or node.fenced:
+        if (not node.powered or node.fenced) and self.rehomed_to is None:
             return
         exact = self.tracks * self.hz * dt / 1000 + self._seq_frac
         n = int(exact)
@@ -326,21 +412,91 @@ class Simulator:
         rates = [self.updates_by_second.get(s, 0) / self.tracks for s in range(from_s, to_s)]
         return min(rates) if rates else 0.0
 
-    # ------------------------------------------------------------------ credentials
-    def edge_login(self, principal: str) -> str:
-        isl = self.cfg["islanding"]
+    # ------------------------------------------------------------------ strict access (DD-01)
+    def edge_login(self, principal: str, local: bool = True) -> str:
+        """No login is ever accepted from cached credentials. While isolated, nothing logs in."""
         if self.edge_status == ISOLATED:
-            age_ms = self.now - (self.isolated_since or self.now)
-            ok = age_ms <= isl["credential_cache_hours"] * 3_600_000
-            decision = "ALLOW" if ok else "DENY"
-            reason = [] if ok else ["CACHED_CREDENTIAL_EXPIRED"]
+            decision = "DENY"
+            ind = ["NO_CACHED_LOGIN"] if local else ["EDGE_ISOLATED_REMOTE"]
+            resp = "LOGIN_REFUSED_ISOLATED"
+        elif principal in self.edge_revoked:
+            decision, ind, resp = "DENY", ["CREDENTIAL_REVOKED"], "SESSION_REJECTED"
         else:
-            ok = principal not in self.revoked_at_core
-            decision = "ALLOW" if ok else "DENY"
-            reason = [] if ok else ["CREDENTIAL_REVOKED"]
-        self._audit(principal, "AUTH_CHALLENGE", f"edge-console/{self.vip_owner.name}", decision,
-                    reason, "NONE" if ok else "SESSION_REJECTED")
+            decision, ind, resp = "ALLOW", [], "NONE"
+            self.edge_sessions[principal] = EdgeSession(principal, local)
+        self._audit(principal, "AUTH_CHALLENGE", f"edge-console/{self.vip_owner.name}", decision, ind, resp)
         return decision
+
+    def edge_session_mode(self, principal: str) -> str | None:
+        s = self.edge_sessions.get(principal)
+        return s.mode if s else None
+
+    def edge_control_grant(self, principal: str, hw_token: bool, cosigner: str | None,
+                           cosigner_hw_token: bool = True, minutes: int = 15) -> str:
+        """Isolated-mode control: the operator's hardware card plus an on-site supervisor co-sign."""
+        cap = self.cfg["access"]["control_grant_minutes_max"]
+        ok = (self.edge_status == ISOLATED and hw_token and cosigner in SUPERVISORS
+              and cosigner != principal and cosigner_hw_token
+              and principal not in self.edge_revoked and cosigner not in self.edge_revoked)
+        if ok:
+            mins = min(minutes, cap)
+            self.control_grants[principal] = self.now + mins * 60_000
+            ind, resp = [], f"CONTROL_GRANTED {mins} min; co-signed by {cosigner}"
+        else:
+            ind, resp = ["TWO_PERSON_CHECK_FAILED"], "CONTROL_REFUSED"
+        self._audit(principal, "CONTROL_GRANT", f"edge-console/{self.vip_owner.name}",
+                    "ALLOW" if ok else "DENY", ind, resp)
+        return "ALLOW" if ok else "DENY"
+
+    def edge_control(self, principal: str, action: str = "TRACK_OVERRIDE") -> str:
+        """A control action at the edge console. Seeing never needs this; controlling always does."""
+        if self.edge_status == ISOLATED:
+            exp = self.control_grants.get(principal)
+            ok = exp is not None and self.now < exp and principal not in self.edge_revoked
+        else:
+            s = self.edge_sessions.get(principal)
+            ok = s is not None and s.mode == "CONTROL" and principal not in self.edge_revoked
+        if ok and self.edge_status == ISOLATED:
+            self._isolated_actions.append((principal, self.now))
+        self._audit(principal, action, f"edge-console/{self.vip_owner.name}",
+                    "ALLOW" if ok else "DENY", [] if ok else ["NO_VERIFIED_CONTROL"],
+                    "NONE" if ok else "ACTION_REFUSED")
+        return "ALLOW" if ok else "DENY"
+
+    def edge_revoke_local(self, principal: str, supervisor: str) -> bool:
+        """An on-site supervisor revokes a credential; immediate, synced to the core on reconnect."""
+        if supervisor not in SUPERVISORS:
+            return False
+        self._apply_edge_revocation(principal)
+        if self.edge_status == ISOLATED:
+            self._local_revocations.add(principal)
+        else:
+            self.revoked_at_core.add(principal)
+        return True
+
+    def _apply_edge_revocation(self, principal: str) -> None:
+        self.edge_revoked.add(principal)
+        self.edge_sessions.pop(principal, None)
+        self.control_grants.pop(principal, None)
+        self.log.emit(self.now, self.vip_owner.name, "edge_revocation_applied", principal=principal)
+
+    def _sync_revocations(self) -> None:
+        """Reconnect step 1: apply the core's list, push local ones, flag isolated-mode actions."""
+        self._pull_pending = False
+        newly = sorted(self.revoked_at_core - self.edge_revoked)
+        for p in newly:
+            self._apply_edge_revocation(p)
+        self.revoked_at_core |= self._local_revocations
+        self._local_revocations.clear()
+        self.log.emit(self.now, self.vip_owner.name, "revocation_list_applied", principals=newly)
+        for p, t in self._isolated_actions:
+            if p in self.revoked_at_core:
+                self._audit(p, "CONTROL_ACTION_REVIEW", f"edge-console/{self.vip_owner.name}", "DENY",
+                            ["REVOKED_WHILE_ISOLATED"], f"flagged action at {iso_utc(t)}")
+                self.raise_alert("P1", f"{p} acted while isolated after revocation at the core",
+                                 audience=("Security Operations", "ATC Shift Supervisors"))
+        self._isolated_actions.clear()
+        self._revocations_synced = True
 
     # ------------------------------------------------------------------ 4.2 N+1 failover
     def _heartbeats(self) -> None:
@@ -380,6 +536,7 @@ class Simulator:
             self.log.emit(self.now, new.name, "takeover_refused", reason="STANDBY_UNHEALTHY")
             self.raise_alert("P1", f"N+1 failover impossible in {self.region}: no healthy standby")
             self._failover_pending = False
+            self._site_lost()
             return
         self.vip_owner = new
         old.role, new.role = "standby", "primary"
@@ -446,10 +603,105 @@ class Simulator:
             self._start_core_failover("SITE_OUTAGE")
 
     def inject_predicted_score(self, score: float) -> None:
+        """Override the predictor's output for the active core. It acts only at evaluations."""
         self.predicted_score = score
+        self._score_core = self.core_active
         self.log.emit(self.now, self.core_active, "predicted_score", score=score)
-        if score > self.cfg["core_failover"]["predicted_failure_threshold"]:
-            self._start_core_failover(f"PREDICTED_FAILURE score={score}")
+
+    def _predictor_loop(self) -> None:
+        self._evaluate_predictor()
+        self.schedule(PREDICTOR_EVAL_MS, self._predictor_loop)
+
+    def _corroboration(self) -> str | None:
+        c = self.core_active
+        if self.core_status[c] == DEGRADED:
+            return "DEGRADED"
+        if self.core_alarms[c]:
+            return "METRIC_ALARM:" + ",".join(sorted(self.core_alarms[c]))
+        return None
+
+    def _evaluate_predictor(self) -> None:
+        """DD-02: a score alone never fails over; it must be sustained AND corroborated."""
+        cf = self.cfg["core_failover"]
+        score = self.predicted_score if self._score_core == self.core_active else 0.0
+        if score <= cf["predicted_failure_threshold"] or self._core_failover_pending:
+            self._pred_run = []
+            self._caution_raised = False
+            return
+        self._pred_run.append(self.now)
+        corroborated = self._corroboration()
+        sustained = (len(self._pred_run) >= cf["predicted_sustain_evaluations"]
+                     and self._pred_run[-1] - self._pred_run[0] >= cf["predicted_sustain_ms_min"])
+        self.log.emit(self.now, self.core_active, "predictor_eval", score=score,
+                      consecutive=len(self._pred_run), corroborated=corroborated)
+        if sustained and corroborated:
+            decision, resp = "ALLOW", f"CORE_FAILOVER score={score} corroborated_by={corroborated}"
+        elif not corroborated:
+            decision, resp = "DENY", "HELD_FOR_OPERATOR"
+        else:
+            decision, resp = "DENY", "AWAITING_SUSTAINED_SCORE"
+        self._audit("svc:predictor", "CORE_FAILOVER_DECISION", f"core/{self.core_active}", decision,
+                    ["PREDICTED_FAILURE"] + ([] if corroborated else ["UNCORROBORATED"]), resp,
+                    role="SYSTEM", device="TPM-SIM-CORE")
+        if decision == "ALLOW":
+            self._start_core_failover(f"PREDICTED_FAILURE score={score} corroborated_by={corroborated}")
+        elif not corroborated and not self._caution_raised:
+            self._caution_raised = True
+            self.raise_alert("CAUTION", f"Predicted failure score {score} on {self.core_active} "
+                                        "is not corroborated", action="FAIL_OVER_NOW")
+
+    def operator_failover(self, principal: str = "sup.okafor") -> None:
+        """The single-action "Fail over now" control on the Caution alert (FR-4.2)."""
+        self._audit(principal, "CORE_FAILOVER_DECISION", f"core/{self.core_active}", "ALLOW",
+                    [], "OPERATOR_FAIL_OVER_NOW", role="ATC_SHIFT_SUPERVISOR")
+        self._start_core_failover("OPERATOR_FAIL_OVER_NOW")
+
+    def raise_core_metric(self, core: str | None, metric: str, value: float) -> None:
+        core = core or self.core_active
+        if value >= CORE_METRIC_ALARMS.get(metric, float("inf")):
+            self.core_alarms[core].add(metric)
+        else:
+            self.core_alarms[core].discard(metric)
+        self.log.emit(self.now, core, "core_metric", metric=metric, value=value)
+
+    def fail_core_node(self, core: str | None = None) -> None:
+        core = core or self.core_active
+        self.core_nodes[core] -= 1
+        if self._node_lost_since[core] is None:
+            self._node_lost_since[core] = self.now
+        self.log.emit(self.now, core, "consensus_node_down", nodes_up=self.core_nodes[core])
+
+    def restore_core_node(self, core: str | None = None) -> None:
+        core = core or self.core_active
+        self.core_nodes[core] = min(3, self.core_nodes[core] + 1)
+        if self.core_nodes[core] == 3:
+            self._node_lost_since[core] = None
+        self.log.emit(self.now, core, "consensus_node_up", nodes_up=self.core_nodes[core])
+
+    def set_commit_latency(self, core: str | None, ms: float) -> None:
+        core = core or self.core_active
+        self.commit_latency_ms[core] = ms
+
+    def _core_monitor(self) -> None:
+        """Section 4.3 degraded core: a consensus node lost > 5 s, or commit latency > 50 ms for 10 s."""
+        cf = self.cfg["core_failover"]
+        c = self.core_active
+        if self.commit_latency_ms[c] > cf["degraded_commit_latency_ms"]:
+            if self._commit_over_since[c] is None:
+                self._commit_over_since[c] = self.now
+        else:
+            self._commit_over_since[c] = None
+        cause = None
+        lost = self._node_lost_since[c]
+        if lost is not None and self.now - lost > cf["degraded_node_loss_ms"]:
+            cause = "CONSENSUS_NODE_LOST"
+        over = self._commit_over_since[c]
+        if over is not None and self.now - over >= cf["degraded_commit_window_ms"]:
+            cause = cause or "COMMIT_LATENCY"
+        if cause and self.core_status[c] != DEGRADED:
+            self.core_status[c] = DEGRADED
+            self.log.emit(self.now, c, "core_degraded", cause=cause)
+            self._start_core_failover(f"CORE_DEGRADED {cause}")
 
     def remove_raft_members(self, names: list[str]) -> None:
         for n in names:
@@ -461,6 +713,7 @@ class Simulator:
         if self._core_failover_pending:
             return
         self._core_failover_pending = True
+        self._pred_run = []
         self.log.emit(self.now, self.core_active, "core_failover_started", cause=cause)
         self.schedule(self.rng.randint(1500, 3500), lambda: self._core_switch(cause))
 
@@ -511,11 +764,46 @@ class Simulator:
         self.raise_alert("P1", "Directory service (LDAP/OIDC) unavailable")
 
     def revoke_at_core(self, principal: str) -> None:
-        """Revocation reaches the core immediately; an isolated edge cannot receive it."""
+        """Revocation reaches the core immediately and is pushed to connected edges ahead of
+        telemetry. An isolated edge cannot receive it until it reconnects."""
         self.revoked_at_core.add(principal)
         self.sessions.discard(principal)
-        self.log.emit(self.now, "core", "credential_revoked", principal=principal,
-                      edge_reachable=self.wan_ok and self.edge_status != ISOLATED)
+        reachable = self.wan_ok and self.edge_status != ISOLATED
+        self.log.emit(self.now, "core", "credential_revoked", principal=principal, edge_reachable=reachable)
+        if reachable:
+            def push() -> None:
+                if self.wan_ok and self.edge_status != ISOLATED:
+                    self._apply_edge_revocation(principal)
+            self.schedule(self.rng.randint(50, 400), push)
+
+    # ------------------------------------------------------------------ 4.5 dual edge loss (DD-04)
+    def _site_lost(self) -> None:
+        if self.coverage != "LIVE":
+            return
+        self.coverage = "LOST"
+        self.log.emit(self.now, self.region, "site_lost")
+        if self.neighbor_available:
+            self.schedule(self.rng.randint(300, 1200), self._rehome)
+        else:
+            self.schedule(self.rng.randint(100, 600), self._declare_no_coverage)
+
+    def _rehome(self) -> None:
+        if not self.neighbor_available:
+            self._declare_no_coverage()
+            return
+        self.rehomed_to = self.neighbor
+        self.coverage = "REHOMED"
+        self.log.emit(self.now, self.neighbor, "sensors_rehomed", site=self.region, neighbor=self.neighbor)
+
+    def _declare_no_coverage(self) -> None:
+        self.coverage = "NO_COVERAGE"
+        self.log.emit(self.now, "core", "coverage_gap", sector=self.region, consoles="ALL",
+                      stale_tracks=self.tracks)
+        self.raise_alert("WARNING", f"NO COVERAGE: sector {self.region}; last-known tracks shown stale")
+
+    def tracks_shown_live(self) -> int:
+        """Tracks the consoles present as live for this site's sector."""
+        return 0 if self.coverage == "NO_COVERAGE" else self.tracks
 
     def fill_disk(self, used_pct: float) -> None:
         self.disk_used_pct = min(100.0, used_pct)

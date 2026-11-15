@@ -10,7 +10,7 @@ This repository holds two things:
 |---|---|
 | [`Architecture.MD`](Architecture.MD) | The technical architecture blueprint |
 | [`test-harness/`](test-harness) | Automation for the Failover & Resilience Test Plan |
-| [`.github/workflows/`](.github/workflows) | CI that runs the harness on every push and pull request that touches it |
+| [`.github/workflows/`](.github/workflows) | CI that runs the harness on every pull request and every push to `main` |
 
 ## The blueprint at a glance
 
@@ -66,6 +66,6 @@ Each run writes one evidence file per case to `evidence/<run-id>/<test-id>.json`
 
 ### Current status
 
-43 of 59 cases are automated. Staging is not built yet, so tests run against a reference simulator on a virtual clock. Passing against the simulator proves the tests and the harness, not the real system. Four TBD cases are recorded as expected failures until the team decides the intended behavior.
+44 of 59 cases are automated, and all of them pass with no expected failures. Staging is not built yet, so tests run against a reference simulator on a virtual clock. Passing against the simulator proves the tests and the harness, not the real system.
 
 See [`test-harness/README.md`](test-harness/README.md) for the full layout, status by section, and next steps.

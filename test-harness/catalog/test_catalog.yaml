@@ -29,15 +29,15 @@ tests:
     flow: [Confirm tracks updating on the edge console, Cut the backhaul, Harness measures track update rate and Kalman output for 10 min, Tester watches the console for gaps or frozen tracks]
     pass: No gap in updates; >= 10 Hz; tester sign-off; screen recording
   - id: TC-4.1-05
-    title: Cached credentials valid
+    title: No cached logins
     mode: auto
-    flow: [Isolate the node, "At T+3h 59m, log in an operator through the edge login API"]
-    pass: Login succeeds; audit decision ALLOW
+    flow: [Isolate the node, "At T+1m, T+3h 59m and T+4h 01m, log in an operator on-site through the edge login API", Attempt a remote login]
+    pass: Every login denied (NO_CACHED_LOGIN / EDGE_ISOLATED_REMOTE); audit decision DENY
   - id: TC-4.1-06
-    title: Cached credentials expire
+    title: Sessions drop to read-only on islanding
     mode: auto
-    flow: [Keep the node isolated, "At T+4h 01m, attempt the same login"]
-    pass: Login denied; audit decision DENY
+    flow: [Log in one on-site and one remote operator, Cut the backhaul; mark T0, Attempt a control action from the on-site session, Watch the track display for 1 min]
+    pass: "Every session read-only within <= 100 ms; remote session ended; control denied; display >= 10 Hz"
   - id: TC-4.1-07
     title: Encrypted ring buffer
     mode: hybrid
@@ -115,8 +115,8 @@ tests:
   - id: TC-4.3-03
     title: Predictive trigger
     mode: auto
-    flow: [Inject a predicted failure score of 0.86, Read failover and audit events]
-    pass: Proactive failover starts; logged with the score as cause
+    flow: [Inject a predicted failure score of 0.86, Raise a core metric past its alarm threshold, Read failover and audit events]
+    pass: "Failover starts only after 3 evaluations spanning >= 30 s; cause logs the score and the corroborating signal; RTO <= 5 s"
   - id: TC-4.3-04
     title: Predictive threshold boundary
     mode: auto
@@ -125,9 +125,8 @@ tests:
   - id: TC-4.3-05
     title: Degradation trigger
     mode: auto
-    blocked: What metric and threshold define regional core degradation in 4.3?
-    flow: [Raise core latency and packet loss to the degradation threshold, Read failover events]
-    pass: Failover runs at the documented threshold
+    flow: ["Stop one of the active core's three consensus nodes for 4.9 s, then for good", "Raise write-commit latency to exactly 50 ms, then 60 ms for 9 s, then 60 ms for good", Read failover events]
+    pass: "No failover below the thresholds; failover once a node is lost > 5 s or commit latency > 50 ms for 10 s; RTO <= 5 s"
   - id: TC-4.3-06
     title: Operator experience
     mode: manual
@@ -195,9 +194,8 @@ tests:
   - id: TC-G-01
     title: Breach during islanding
     mode: hybrid
-    tbd: true
-    flow: [Isolate an edge node, "Revoke a test operator's credentials at the core", Tester logs in at the isolated node with them and tries a high-risk action]
-    pass: Record whether login and the action succeed
+    flow: ["Revoke a credential while connected", Isolate an edge node, "Revoke a logged-in operator at the core", "Try login, one-person control, then hardware card plus supervisor co-sign", Reconnect]
+    pass: "Connected edge rejects revoked credential <= 1 s; isolated login denied; control only with two-person check, <= 15 min; on reconnect revocation list applied first, session ends <= 1 s, actions flagged REVOKED_WHILE_ISOLATED, P1 raised"
   - id: TC-G-02
     title: Common-mode bad release
     mode: auto
@@ -226,9 +224,8 @@ tests:
   - id: TC-G-07
     title: Predictor false positive
     mode: auto
-    tbd: true
-    flow: [Inject a failure score of 0.9 on a healthy core, Read failover and audit events]
-    pass: Record whether failover runs and how it is logged
+    flow: [Inject a failure score of 0.9 on a healthy core, Wait 90 s, "Press 'Fail over now'"]
+    pass: "No failover on the score alone; Caution alert with 'Fail over now'; decision audited; operator failover RTO <= 5 s"
   - id: TC-G-08
     title: Predictor false negative
     mode: auto
@@ -237,15 +234,13 @@ tests:
   - id: TC-G-09
     title: High latency, no packet loss
     mode: auto
-    tbd: true
-    flow: [Add 2 s latency at 0% loss on the backhaul, Watch edge status for 5 min]
-    pass: Record whether the node islands
+    flow: [Add 2 s latency at 0% loss on the backhaul, "Recover for 9 s, then for good", Separately add 180 ms latency]
+    pass: "ISOLATED within 1 s + 100 ms; stays isolated until latency <= 100 ms for 10 s, then replays in order; 180 ms gives DEGRADED + Caution, not ISOLATED"
   - id: TC-G-10
     title: Both edge nodes in a region fail
     mode: hybrid
-    tbd: true
-    flow: [Fail the primary and standby together, Harness reads coverage and alerts, Tester checks the console for a coverage-gap display]
-    pass: Record what covers the sensors
+    flow: [Fail the primary and standby together, Harness checks the neighbor takes the sensors, Repeat with the neighbor unavailable, Tester checks the console for a coverage-gap display]
+    pass: "Neighbor carries the sensors live within <= 2 s; if it cannot, NO COVERAGE within <= 1 s and no stale tracks shown live"
   - id: TC-G-11
     title: Both regional cores fail
     mode: hybrid

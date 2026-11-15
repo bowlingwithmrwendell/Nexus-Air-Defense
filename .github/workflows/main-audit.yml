@@ -1,0 +1,59 @@
+# Nexus Air Defense — nightly audit of main (free-tier safeguard)
+#
+# GitHub Free does not enforce branch rules on a private repo, so this job
+# checks every commit that reached main in the last 26 hours. Any commit that
+# did not arrive through a merged pull request opens an alert issue.
+# Runs once a night (about 1 minute of Actions time).
+
+name: main-audit
+
+on:
+  schedule:
+    - cron: "17 7 * * *"   # 07:17 UTC daily
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check main for commits that bypassed a pull request
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const since = new Date(Date.now() - 26 * 3600 * 1000).toISOString();
+            const commits = await github.paginate(github.rest.repos.listCommits, {
+              owner, repo, sha: 'main', since, per_page: 100,
+            });
+            const bypassed = [];
+            for (const c of commits) {
+              const { data: prs } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                owner, repo, commit_sha: c.sha,
+              });
+              const viaMergedPr = prs.some(p => p.merged_at && p.base.ref === 'main');
+              if (!viaMergedPr) bypassed.push(c);
+            }
+            core.info(`Checked ${commits.length} commit(s) on main since ${since}; ${bypassed.length} bypassed a PR.`);
+            if (bypassed.length === 0) return;
+
+            const lines = bypassed.map(c =>
+              `- ${c.sha.slice(0, 7)} by ${c.commit.author?.name ?? 'unknown'}: ${c.commit.message.split('\n')[0]}`);
+            await github.rest.issues.create({
+              owner, repo,
+              title: `Direct commit to main detected (${bypassed.length})`,
+              body: [
+                'The nightly audit found commit(s) on `main` that did not arrive through a merged pull request.',
+                '',
+                ...lines,
+                '',
+                'Action: review each commit. If it should not be there, revert it through a pull request.',
+                'See `Repo-Safeguards.MD`.',
+              ].join('\n'),
+            });
+            core.setFailed('Commits bypassed the pull-request process.');

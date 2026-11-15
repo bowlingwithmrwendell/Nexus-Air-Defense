@@ -1,17 +1,17 @@
 # Nexus Air Defense — Design Decisions
 
-**Status: PROPOSED — for review.** Nothing here is part of the blueprint until it is approved and folded into [`Architecture.MD`](Architecture.MD) as Section 4.5.
+**Status: APPROVED — folded into [`Architecture.MD`](Architecture.MD).** DD-01 is in Section 1 (Design Principle: Strict Access by Default) and 4.1, DD-02 in 4.3, DD-03 in 4.1, and DD-04 in the new 4.5. This file keeps the reasoning and pass/fail checks behind each decision. If the two ever differ, `Architecture.MD` wins.
 
-The failover test harness found four situations the blueprint does not settle. Each one is recorded in the harness as a TBD case (reported as `xfail`) until the intended behavior is decided. This file proposes that behavior, with numbers the harness can check.
+The failover test harness found four situations the blueprint does not settle. Each one is recorded in the harness as a TBD case (reported as `xfail`) until the intended behavior is decided. This file records the decided behavior, with numbers the harness can check.
 
-| ID | Gap found on the simulator | Proposed decision (one line) |
+| ID | Gap found on the simulator | Decision (one line) |
 |---|---|---|
 | DD-01 / TC-G-01 | An isolated edge accepts a credential revoked at the core | Fail closed: an isolated edge never accepts a login it cannot verify; control needs on-site two-person verification |
 | DD-02 / TC-G-07 | A false 0.9 failure score triggers core failover on its own | A score alone never fails over; it needs corroboration or an operator |
 | DD-03 / TC-G-09 | 2 s latency at 0 % loss does not trigger islanding | Add a latency trigger: > 250 ms for 1 s islands the edge |
 | DD-04 / TC-G-10 | Losing both edge nodes raises a P1, but nothing covers the sensors | Re-home sensors to a paired neighbor site; if that fails, declare a coverage gap |
 
-All numbers marked *(proposed)* are starting values for the team to confirm or change.
+Numbers still marked *(proposed)* were approved as written; they can change only through change control.
 
 ---
 
@@ -109,8 +109,8 @@ All numbers marked *(proposed)* are starting values for the team to confirm or c
 
 ---
 
-## After approval
+## Status after approval
 
-1. Fold the approved decisions into `Architecture.MD`: DD-01 and DD-03 into 4.1 (replacing the 4-hour cached-credential clause), DD-02 into 4.3, DD-04 as a new subsection.
-2. Turn TC-G-01, G-07, G-09 and G-10 from `xfail` into real pass/fail tests, and put the confirmed numbers in `test-harness/config/targets.yaml`.
-3. Update the simulator so it models the new behavior.
+1. ✅ Folded into `Architecture.MD` (Section 1 design principle, 4.1, 4.3, new 4.5). Section 4.3 also now defines a **degraded** core: one of three consensus nodes lost for more than 5 s, or write-commit latency above 50 ms for 10 s.
+2. ⬜ Turn TC-G-01, G-07, G-09, G-10 from `xfail` into real pass/fail tests, automate TC-4.3-05, and put the confirmed numbers in `test-harness/config/targets.yaml`.
+3. ⬜ Update the simulator so it models the new behavior.

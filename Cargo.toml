@@ -4,6 +4,7 @@ resolver = "2"
 members = [
     "crates/schemas",
     "crates/security",
+    "crates/harness-control",
     "services/edge",
     "services/core",
 ]
@@ -18,3 +19,4 @@ publish = false
 serde_json = "1"
 nexus-schemas = { path = "crates/schemas" }
 nexus-security = { path = "crates/security" }
+nexus-harness-control = { path = "crates/harness-control" }

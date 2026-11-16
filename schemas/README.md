@@ -1,0 +1,15 @@
+# Schemas — single source of truth
+
+The three blueprint data schemas (`Architecture.MD` section 3) live **only here**.
+
+| File | Blueprint | Used by |
+|---|---|---|
+| `telemetry.track.v1.json` | 3.1 Airspace track telemetry | edge → core telemetry stream |
+| `system.health.v1.json` | 3.2 Node health | health stream, failover decisions |
+| `security.audit.v1.json` | 3.3 Security audit event | WORM security log |
+
+- **Rust services** embed these files at build time through `crates/schemas` (`include_str!`).
+- **Test harness** reads them from disk through `test-harness/nexus_harness/schemas`.
+- `test-harness/tests/test_schema_source.py` fails if a copy appears anywhere else.
+
+To change a schema, edit it here, bump `schema_version` and the file name (for example `telemetry.track.v2.json`), and update the blueprint in the Google Doc first.

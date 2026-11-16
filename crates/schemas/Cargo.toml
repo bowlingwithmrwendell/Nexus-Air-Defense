@@ -1,0 +1,10 @@
+[package]
+name = "nexus-schemas"
+description = "The three blueprint data schemas (Architecture.MD section 3), embedded from <repo>/schemas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true

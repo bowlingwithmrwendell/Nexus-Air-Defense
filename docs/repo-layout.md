@@ -1,0 +1,33 @@
+# Repository layout (F-4)
+
+```
+Nexus-Air-Defense/
+├── Cargo.toml            Rust workspace (ADR-001)
+├── Cargo.lock            Pinned dependency versions (committed for reproducible, air-gapped builds)
+├── schemas/              ★ The three blueprint schemas — the ONLY copy in the repo
+├── crates/
+│   ├── schemas/          Embeds schemas/ into every Rust service
+│   └── security/         mTLS, PKCS#11 card checks, audit events (Feature 1)
+├── services/
+│   ├── edge/             Edge node service (Feature 2)
+│   └── core/             Command core service (Feature 3)
+├── console/              Operator console, TypeScript (Feature 4)
+├── infra/                Infrastructure as code, air-gapped
+├── test-harness/         Python harness: 59 test cases, simulator, target.py interface
+├── docs/decisions/       Architecture decision records (ADR-001 …)
+└── Architecture.MD, Design-Decisions.MD, Phase-3-Backlog.MD, Repo-Safeguards.MD
+```
+
+## Rules
+
+- **One copy of each schema.** Services and harness both read `schemas/`; a test fails if a duplicate appears.
+- **Rust code** goes in `crates/` (shared libraries) or `services/` (deployable programs).
+- **Nothing caches a credential** (strict access by default), in any directory.
+
+## Try it
+
+```sh
+cargo test                      # Rust: schema crate + security crate tests
+cargo run -p nexus-edge         # prints the schemas the edge service embeds
+cd test-harness && pytest       # harness, now reading schemas/ at the repo root
+```

@@ -1,0 +1,9 @@
+[package]
+name = "nexus-security"
+description = "Shared security building blocks (mTLS, PKCS#11 card checks, audit events) — see ADR-003"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

@@ -1,0 +1,70 @@
+# ADR-002 — Message bus for edge-to-core telemetry
+
+**Story:** F-2 (#20) · **Status:** PROPOSED — awaiting Product Owner decision · **Date:** 2026-11-16
+**Depends on:** ADR-001 (Rust services) · **Rules applied:** Strict access by default · free-tier tools only · air-gapped
+
+## What the bus must do (from `Architecture.MD` and `Design-Decisions.MD`)
+
+| Need | Source | Limit |
+|---|---|---|
+| Deterministic, low-latency transport for radar, ADS-B/IFF, RF and environmental data | FR-1.1 | Must leave room inside the 50 ms edge budget (FR-1.2) |
+| Encrypted backhaul with mutual TLS and hardware-backed certificates | FR-1.3 | AES-256-GCM, HSM/TPM keys |
+| Keep working when the site is cut off | 4.1 | Local tracking and consoles never stop |
+| Buffer everything while cut off, encrypted | 4.1 | 72 hours, then **ordered** replay on reconnect |
+| Revocations travel ahead of telemetry | DD-01 §1, §6 (A-6, A-7) | Revocation list applied **before** replay |
+| No data loss when a core region fails | 4.3 | RPO 0, RTO ≤ 5 s |
+| Builds and runs with no internet | All | Single binaries, vendored dependencies |
+
+## Options
+
+| | **A. NATS + JetStream** | B. Eclipse Zenoh | C. DDS (Eclipse Cyclone DDS) | D. Apache Kafka |
+|---|---|---|---|---|
+| What it is | Lightweight messaging server with a built-in persistence layer (JetStream) | Rust-native pub/sub designed for edge-to-cloud | OMG standard for real-time data sharing, widely used in naval and defense systems | High-throughput event log |
+| Cut-off site keeps working | **Leaf node** at each site with its own JetStream domain; streams can be mirrored/sourced to the core after reconnect | Peer-to-peer and router modes suit edge | Works peer-to-peer on a LAN; WAN needs extra routing | Weak: clusters do not like being partitioned |
+| 72 h encrypted buffer + ordered replay | JetStream file streams with age limits; **encryption at rest** (ChaCha20-Poly1305 or AES-GCM); replay in sequence order | Storage plugins exist; replay semantics less clear | Durability QoS exists but not built for 72 h stores | Strong ordered log, but heavy for an edge site |
+| Revocations first | Separate `security.revocations` stream; edge consumes it to the end before replaying telemetry | Possible in app code | Possible in app code | Possible in app code |
+| mTLS | Yes — client certificates required (`verify`), optionally mapped to identities | To verify in spike | DDS Security spec | Yes |
+| Rust support | Official async Rust client | Native (Rust is the reference implementation) | C core with Rust bindings / pure-Rust alternatives | Rust clients wrap a C library |
+| Weight at the edge | Single small binary | Small | Library, no broker | Needs a Java runtime and multiple nodes |
+| Licence / cost | Apache-2.0 / free | EPL-2.0 or Apache-2.0 / free | EPL-2.0 + EDL-1.0 / free | Apache-2.0 / free |
+
+## Recommendation
+
+**A. NATS + JetStream**, laid out like this:
+
+```
+ EDGE SITE (one per radar site)                 COMMAND CORE (per region)
+ ┌───────────────────────────────┐   mTLS    ┌──────────────────────────────┐
+ │ sensor adapters ─► NATS leaf  │══════════►│ NATS cluster (3 nodes, Raft) │
+ │   (Rust)           node       │ backhaul  │   JetStream, RPO 0           │
+ │                    + JetStream│           │                              │
+ │   72 h encrypted stream ──────┼─ replay ─►│ core services (Rust)         │
+ │   security.revocations ◄──────┼── first ──┤ revocation publisher         │
+ │ local console keeps updating  │           │ consoles                     │
+ └───────────────────────────────┘           └──────────────────────────────┘
+```
+
+Why A:
+
+- It is the only option that covers every row above out of the box: local operation at the site, an encrypted 72-hour store, ordered replay and mTLS.
+- It is a single small binary per site, free, and runs air-gapped.
+- Its 3-node clustering at the core matches the "1 of 3 consensus nodes lost" degraded-core rule in 4.3.
+
+**Fallback:** Zenoh (B) if the Sprint 1 spike shows NATS cannot meet the latency budget on edge hardware.
+
+**Sensors that only speak DDS:** add a small adapter that converts DDS into NATS at the site edge. We do not run DDS as the main bus.
+
+## Sizing example (to confirm per site)
+
+500 tracks × 10 updates/s × ~200 bytes ≈ 1 MB/s → 72 h ≈ **260 GB** of encrypted buffer per site before compression. Larger sites scale linearly, with 5,000 tracks being the system-wide baseline (3.4).
+
+## To verify in a Sprint 1 spike (before Edge Node stories start)
+
+1. A leaf node keeps serving local publishers and subscribers while the hub link is cut, then mirrors to the core in order.
+2. p99 publish-to-deliver latency on edge hardware leaves room inside the 50 ms budget.
+3. TLS private keys can stay in the HSM/TPM (PKCS#11), so no key file sits on disk.
+4. Revocations are applied before replay (ties to A-7 and TC-G-01).
+
+## Decision
+
+- [ ] Product Owner approves the recommendation, **or** picks another option here: ______________________

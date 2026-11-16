@@ -1,6 +1,6 @@
 # ADR-001 — Languages and runtimes for edge, core and console
 
-**Story:** F-1 (#19) · **Status:** PROPOSED — awaiting Product Owner decision · **Date:** 2026-11-16
+**Story:** F-1 (#19) · **Status:** ACCEPTED — 2026-11-16, Product Owner (merged PR #38) · **Date:** 2026-11-16
 **Rules applied:** Strict access by default · free-tier tools only · everything must build and run air-gapped
 
 ## What we must satisfy (from `Architecture.MD`)
@@ -69,4 +69,4 @@
 
 ## Decision
 
-- [ ] Product Owner approves the recommendation, **or** picks other options here: ______________________
+- [x] Product Owner approved the recommendation as written (PR #38, 2026-11-16): Rust for edge and core, TypeScript console in a kiosk browser, Python unchanged for the harness and ML training.

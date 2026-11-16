@@ -9,3 +9,9 @@ publish.workspace = true
 [dependencies]
 nexus-schemas.workspace = true
 nexus-security.workspace = true
+nexus-harness-control = { workspace = true, optional = true }
+
+[features]
+# Test-only control channel for the Python harness (F-5). OFF by default: a normal build
+# refuses `--harness` and exits, so the channel can never be switched on in the field.
+harness = ["dep:nexus-harness-control"]

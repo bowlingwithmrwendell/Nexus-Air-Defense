@@ -125,6 +125,7 @@ Concurrent track capacity is not fixed and scales dynamically based on available
 - **Trigger**: Backhaul packet loss > 5% for 500 ms, backhaul latency > 250 ms for 1 s, or complete WAN severance to Central Core.
 - **Action**: Edge node automatically transitions to ISOLATED autonomous mode within ≤ 100 ms. Local radar tracking, Kalman filtering, and local console displays continue uninterrupted in view-only mode; no cached credentials are used. All sessions drop to read-only on islanding, and control actions require the on-site hardware card plus supervisor co-sign (see Design Principle: Strict Access by Default). Telemetry is buffered in an encrypted local ring buffer (72-hour capacity) and reconciled via chronological replay once backhaul is restored.
 - On reconnect, the edge applies the core's revocation list before replaying telemetry or accepting any non-local session. Backhaul latency between 100 and 250 ms for 1 s or more marks the edge DEGRADED with a Caution alert, without islanding. An isolated edge rejoins only after latency stays at or below 100 ms for 10 s.
+- An edge isolated by a severed link or packet loss above 5 % rejoins once the link has been healthy (connected, loss ≤ 5 %) for 200 ms; the revocation list is applied first and sessions stay read-only until the operator signs in again.
 
 ### 4.2 Regional Edge Cluster N+1 Failover
 

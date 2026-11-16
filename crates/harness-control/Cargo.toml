@@ -1,0 +1,10 @@
+[package]
+name = "nexus-harness-control"
+description = "Test-only control channel that lets the Python harness drive a service (F-5). Compiled in only with the `harness` feature."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true

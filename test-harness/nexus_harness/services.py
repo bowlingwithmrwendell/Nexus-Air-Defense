@@ -31,7 +31,7 @@ from .target import Target, Unsupported
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SERVICES = ("nexus-edge", "nexus-core")
 PROTOCOL_VERSION = 1
-REPLY_TIMEOUT_S = 70  # longer than the services' 60 s wait limit
+MAX_WAIT_MS = 60_000  # same limit the services enforce (crates/harness-control)
 
 
 class ServiceError(RuntimeError):
@@ -147,6 +147,9 @@ class ServicesTarget(Target):
         return int(self._need("nexus-edge", "clock").call("now")["now_ms"])
 
     def wait(self, ms: int, step: int = 10) -> None:
+        if ms > MAX_WAIT_MS:
+            # Real time cannot be fast-forwarded: soak and 72 h buffer runs belong on staging.
+            raise Unsupported(f"real-time wait of {int(ms)} ms (services limit {MAX_WAIT_MS} ms)")
         self._need("nexus-edge", "clock").call("wait", ms=int(ms))
 
     # ---- edge cluster: answered only once the edge service reports the capability --------

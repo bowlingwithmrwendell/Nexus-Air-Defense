@@ -1,14 +1,23 @@
-"""Validators for the three blueprint data schemas (Section 3)."""
+"""Validators for the three blueprint data schemas (Section 3).
+
+The schema files live in one place for the whole repo: ``<repo>/schemas/``.
+The Rust services embed the same files (``crates/schemas``), so the harness and
+the services can never drift apart. Set ``NEXUS_SCHEMA_DIR`` to point elsewhere
+(for example, an installed copy on an air-gapped test host).
+"""
 from __future__ import annotations
 
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-_DIR = Path(__file__).resolve().parent
+# test-harness/nexus_harness/schemas/__init__.py -> parents[3] is the repo root
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+SCHEMA_DIR = Path(os.environ.get("NEXUS_SCHEMA_DIR", _REPO_ROOT / "schemas"))
 SCHEMA_NAMES = ("telemetry.track.v1", "system.health.v1", "security.audit.v1")
 
 
@@ -16,7 +25,7 @@ SCHEMA_NAMES = ("telemetry.track.v1", "system.health.v1", "security.audit.v1")
 def validator(name: str) -> Draft202012Validator:
     if name not in SCHEMA_NAMES:
         raise KeyError(f"unknown schema {name!r}; expected one of {SCHEMA_NAMES}")
-    schema = json.loads((_DIR / f"{name}.json").read_text())
+    schema = json.loads((SCHEMA_DIR / f"{name}.json").read_text())
     Draft202012Validator.check_schema(schema)
     return Draft202012Validator(schema, format_checker=FormatChecker())
 

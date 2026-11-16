@@ -1,0 +1,170 @@
+"""`ServicesTarget` - the real Rust services, driven through their test-only control channel (F-5).
+
+    pytest --target=services                         # uses target/debug/nexus-{edge,core}
+    NEXUS_BIN_DIR=target/release pytest --target=services
+
+The services must be built with the `harness` feature, which is OFF in normal builds:
+
+    cargo build --workspace --features nexus-edge/harness,nexus-core/harness
+
+Each service runs as a child process. Requests and replies are JSON lines on its
+stdin/stdout (protocol in crates/harness-control). No network port is opened and no
+credential is sent, so nothing outside this test run can reach the channel.
+
+Every service reports its capabilities on start-up (`hello`). A test that needs a
+capability no service reports raises `Unsupported`, which the runner shows as a skip naming
+that capability. As Features 1-4 add behaviour to the services, the same tests start running
+against them with no test changes.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import weakref
+from pathlib import Path
+from typing import Any
+
+from .events import EventLog
+from .target import Target, Unsupported
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SERVICES = ("nexus-edge", "nexus-core")
+PROTOCOL_VERSION = 1
+MAX_WAIT_MS = 60_000  # same limit the services enforce (crates/harness-control)
+
+
+class ServiceError(RuntimeError):
+    """The service answered with an error, broke the protocol or exited."""
+
+
+class _Channel:
+    """One running service and its JSON-lines control channel."""
+
+    def __init__(self, binary: Path) -> None:
+        if not binary.is_file():
+            raise Unsupported(
+                f"service binary {binary} (build with: cargo build --workspace "
+                "--features nexus-edge/harness,nexus-core/harness)"
+            )
+        self.binary = binary
+        self.proc = subprocess.Popen(
+            [str(binary), "--harness"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env={"PATH": os.environ.get("PATH", "")},  # nothing else leaks into the service
+        )
+        self._next_id = 0
+        self._finalizer = weakref.finalize(self, _stop, self.proc)
+
+    def call(self, op: str, **args: Any) -> Any:
+        self._next_id += 1
+        req = {"id": self._next_id, "op": op, **args}
+        assert self.proc.stdin and self.proc.stdout
+        try:
+            self.proc.stdin.write(json.dumps(req) + "\n")
+            self.proc.stdin.flush()
+        except BrokenPipeError:
+            raise ServiceError(f"{self.binary.name} exited: {self._stderr()}") from None
+        line = self.proc.stdout.readline()
+        if not line:
+            raise ServiceError(f"{self.binary.name} exited: {self._stderr()}")
+        reply = json.loads(line)
+        if reply.get("id") != req["id"]:
+            raise ServiceError(f"{self.binary.name}: reply id {reply.get('id')} != {req['id']}")
+        if reply.get("ok"):
+            return reply.get("result")
+        if "unsupported" in reply:
+            raise Unsupported(f"{reply['unsupported']} on {self.binary.name}")
+        raise ServiceError(f"{self.binary.name}: {reply.get('error')}")
+
+    def _stderr(self) -> str:
+        try:
+            self.proc.wait(timeout=2)
+            return (self.proc.stderr.read() if self.proc.stderr else "").strip() or f"exit {self.proc.returncode}"
+        except subprocess.TimeoutExpired:
+            return "no reply"
+
+    def close(self) -> None:
+        self._finalizer()
+
+
+def _stop(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        try:
+            if proc.stdin:
+                proc.stdin.write('{"id":0,"op":"shutdown"}\n')
+                proc.stdin.flush()
+            proc.wait(timeout=2)
+        except Exception:
+            proc.kill()
+            proc.wait()
+
+
+class ServicesTarget(Target):
+    kind = "services"
+
+    def __init__(self, bin_dir: str | Path | None = None, tracks: int | None = None) -> None:
+        if tracks is not None:
+            raise Unsupported("track load injection")
+        bin_dir = Path(bin_dir or os.environ.get("NEXUS_BIN_DIR") or REPO_ROOT / "target" / "debug")
+        if not bin_dir.is_absolute():
+            bin_dir = REPO_ROOT / bin_dir
+        self.log = EventLog()
+        self.services: dict[str, _Channel] = {}
+        self.info: dict[str, dict[str, Any]] = {}
+        try:
+            for name in SERVICES:
+                ch = _Channel(bin_dir / name)
+                self.services[name] = ch
+                hello = ch.call("hello")
+                if hello.get("protocol") != PROTOCOL_VERSION:
+                    raise ServiceError(f"{name}: protocol {hello.get('protocol')}, harness expects {PROTOCOL_VERSION}")
+                self.info[name] = hello
+        except BaseException:
+            self.close()
+            raise
+
+    # ---- plumbing ------------------------------------------------------------------------
+    def capabilities(self, service: str) -> set[str]:
+        return set(self.info[service]["capabilities"])
+
+    def _need(self, service: str, capability: str) -> _Channel:
+        if capability not in self.capabilities(service):
+            raise Unsupported(f"{capability} on {service}")
+        return self.services[service]
+
+    def close(self) -> None:
+        for ch in self.services.values():
+            ch.close()
+
+    # ---- clock (real time, read from the edge service) -----------------------------------
+    @property
+    def now(self) -> int:
+        return int(self._need("nexus-edge", "clock").call("now")["now_ms"])
+
+    def wait(self, ms: int, step: int = 10) -> None:
+        if ms > MAX_WAIT_MS:
+            # Real time cannot be fast-forwarded: soak and 72 h buffer runs belong on staging.
+            raise Unsupported(f"real-time wait of {int(ms)} ms (services limit {MAX_WAIT_MS} ms)")
+        self._need("nexus-edge", "clock").call("wait", ms=int(ms))
+
+    # ---- edge cluster: answered only once the edge service reports the capability --------
+    @property
+    def primary(self) -> str:
+        return self._need("nexus-edge", "cluster_roles").call("primary")["node"]
+
+    @property
+    def standby(self) -> str:
+        return self._need("nexus-edge", "cluster_roles").call("standby")["node"]
+
+    @property
+    def vip_owner(self) -> str:
+        return self._need("nexus-edge", "cluster_roles").call("vip_owner")["node"]
+
+    @property
+    def edge_status(self) -> str:
+        return self._need("nexus-edge", "edge_status").call("edge_status")["status"]

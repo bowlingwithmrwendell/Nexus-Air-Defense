@@ -1,7 +1,8 @@
 """Shared fixtures: catalog binding, target selection, evidence and worst-case repetition.
 
-    pytest                                             # simulator (default)
-    pytest --target=staging --site=config/staging.yaml # real staging environment
+    pytest                                              # simulator (default)
+    pytest --target=services                            # real Rust services (F-5), see nexus_harness/services.py
+    pytest --target=staging --site=config/staging.yaml  # real staging environment
 """
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ from nexus_harness.target import Target
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     g = parser.getgroup("nexus")
-    g.addoption("--target", choices=("sim", "staging"), default="sim", help="system under test")
+    g.addoption("--target", choices=("sim", "services", "staging"), default="sim", help="system under test")
     g.addoption("--site", default="config/staging.yaml", help="staging site config (with --target=staging)")
 
 
@@ -23,14 +24,14 @@ def pytest_configure(config: pytest.Config) -> None:
     for mode in ("auto", "hybrid", "manual"):
         config.addinivalue_line("markers", f"{mode}: test-plan mode {mode}")
     config.addinivalue_line("markers", "slow: long runs (72 h buffer, 8 h soak)")
-    config.addinivalue_line("markers", "sim_only: needs simulator internals; skipped on staging")
+    config.addinivalue_line("markers", "sim_only: needs simulator internals; skipped on real targets")
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     cat = catalog()
-    on_staging = config.getoption("--target") == "staging"
+    on_real_target = config.getoption("--target") != "sim"
     for item in items:
-        if on_staging and item.get_closest_marker("sim_only"):
+        if on_real_target and item.get_closest_marker("sim_only"):
             item.add_marker(pytest.mark.skip(reason="simulator-only check"))
         m = item.get_closest_marker("case")
         if m is None:
@@ -80,9 +81,11 @@ def make_target(request: pytest.FixtureRequest):
 
     On the simulator each call is an independent run with its own seed. On staging the seed
     is ignored and each call connects to the same environment (reset between runs is the
-    standard flow's step 5).
+    standard flow's step 5). On services each call starts fresh service processes, which
+    are stopped when the test ends.
     """
     kind = request.config.getoption("--target")
+    started: list[Target] = []
 
     def _make(seed: int = 0, tracks: int | None = None) -> Target:
         if kind == "staging":
@@ -90,7 +93,14 @@ def make_target(request: pytest.FixtureRequest):
             t = StagingTarget.from_file(request.config.getoption("--site"))
             t.poll_events()
             return t
+        if kind == "services":
+            from nexus_harness.services import ServicesTarget
+            t = ServicesTarget(tracks=tracks)
+            started.append(t)
+            return t
         from nexus_harness.sim import SimTarget
         return SimTarget(seed=seed, tracks=tracks)
 
-    return _make
+    yield _make
+    for t in started:
+        t.close()

@@ -9,6 +9,22 @@
 | 3 | Nightly audit | Checks every commit on `main` from the last 26 hours; any commit without a merged PR opens an alert issue | `.github/workflows/main-audit.yml` |
 | 4 | Code owners | Auto-requests the owner's review on every pull request | `CODEOWNERS` |
 
+## CI checks on every pull request
+
+| Check name | Workflow | What it proves |
+|---|---|---|
+| `simulator` | `.github/workflows/failover-tests.yml` | The Python harness (all 59 test-plan cases) passes against the simulator |
+| `rust` | `.github/workflows/rust-ci.yml` | Every Rust crate and service is formatted, lint-clean (warnings are errors), builds, passes its tests, and has no known-vulnerable dependency (`cargo audit`) |
+
+Both must be green before a pull request is merged (Definition of Done). If the repo later moves to a plan that enforces branch rules, require exactly these two check names on `main`.
+
+Example of a pull request that must not be merged:
+
+```text
+✔ simulator   59 cases passed
+✖ rust        clippy: unused variable `grant` (warnings are errors)
+```
+
 ## Set up the hook (once per clone)
 
 ```sh

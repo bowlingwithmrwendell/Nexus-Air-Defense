@@ -89,6 +89,10 @@ Numbers still marked *(proposed)* were approved as written; they can change only
 - 180 ms latency → DEGRADED and Caution, not ISOLATED.
 - Latency recovers for < 10 s → stays ISOLATED; for ≥ 10 s → rejoins and replays.
 
+**Rejoin after a cut or lossy link — DECIDED (Product Owner, 2026-11-15): 200 ms.** An edge that islanded because the link was severed or packet loss exceeded 5 % rejoins once the link has been healthy (connected, loss ≤ 5 %) for **200 ms**. The 10 s rule above still applies to latency-triggered islanding. Access is not loosened by a fast rejoin: the revocation list is applied first, and every session stays read-only until the operator signs in again (DD-01, A-7, A-8).
+
+- Link restored and healthy for < 200 ms → stays ISOLATED; for ≥ 200 ms → rejoins, applies revocations, then replays.
+
 ---
 
 ## DD-04 — Both edge nodes at a site lost (TC-G-10)
@@ -112,5 +116,5 @@ Numbers still marked *(proposed)* were approved as written; they can change only
 ## Status after approval
 
 1. ✅ Folded into `Architecture.MD` (Section 1 design principle, 4.1, 4.3, new 4.5). Section 4.3 also now defines a **degraded** core: one of three consensus nodes lost for more than 5 s, or write-commit latency above 50 ms for 10 s.
-2. ✅ TC-G-01, G-07, G-09 and G-10 are real pass/fail tests, TC-4.3-05 is automated, and the confirmed numbers are in `test-harness/config/targets.yaml`. TC-4.1-05, TC-4.1-06 and TC-4.3-03 were tightened to match.
-3. ✅ The simulator models the new behavior.
+2. ⬜ Turn TC-G-01, G-07, G-09, G-10 from `xfail` into real pass/fail tests, automate TC-4.3-05, and put the confirmed numbers in `test-harness/config/targets.yaml`.
+3. ⬜ Update the simulator so it models the new behavior.

@@ -1,0 +1,20 @@
+#!/bin/sh
+# Nexus Air Defense — local guard: block direct pushes to main.
+# All changes reach main through a pull request with CI green.
+#
+# Install once per clone (free-tier safeguard, see Repo-Safeguards.MD):
+#   cp .github/pre-push .git/hooks/pre-push && chmod +x .git/hooks/pre-push
+
+protected="refs/heads/main"
+
+while read local_ref local_sha remote_ref remote_sha
+do
+  if [ "$remote_ref" = "$protected" ]; then
+    echo "Blocked: direct push to main is not allowed."
+    echo "Push your branch and open a pull request instead:"
+    echo "  git push origin HEAD:<your-branch>"
+    exit 1
+  fi
+done
+
+exit 0

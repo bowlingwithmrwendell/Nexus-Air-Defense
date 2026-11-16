@@ -53,10 +53,16 @@ def test_missing_capability_is_a_named_skip_not_a_pass(svc):
         svc.cut_backhaul()
 
 
-def test_overlong_wait_is_refused_by_the_service(svc):
+def test_long_real_time_wait_is_a_named_skip(svc):
+    # An 8-hour soak cannot run against real time in CI; it belongs on staging.
+    with pytest.raises(Unsupported, match="real-time wait of 28800000 ms"):
+        svc.wait(8 * 3600 * 1000)
+
+
+def test_service_itself_refuses_an_overlong_wait(svc):
     from nexus_harness.services import ServiceError
     with pytest.raises(ServiceError, match="exceeds limit"):
-        svc.wait(10 * 60 * 1000)
+        svc.services["nexus-edge"].call("wait", ms=10 * 60 * 1000)
 
 
 def test_services_stop_when_the_target_closes(svc):

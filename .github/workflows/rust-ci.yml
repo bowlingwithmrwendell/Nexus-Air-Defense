@@ -2,7 +2,8 @@
 #
 # Builds and checks every Rust crate and service in the workspace (ADR-001).
 # Runs on pull requests only, to stay inside the free GitHub Actions allowance
-# (budget rule). The Python harness keeps running in failover-tests.yml.
+# (budget rule). The Python harness runs against the simulator in failover-tests.yml,
+# and here against the real services (F-5: pytest --target=services).
 #
 # Check name to require on `main` (once branch rules can be enforced): "rust"
 
@@ -58,6 +59,26 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --locked
+
+      - name: Keep the normal (production) binaries for the fail-closed check
+        run: |
+          mkdir -p prod-bin
+          cp target/debug/nexus-edge target/debug/nexus-core prod-bin/
+
+      - name: Build services with the test-only harness channel (F-5)
+        run: cargo build --workspace --locked --features nexus-edge/harness,nexus-core/harness
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Same harness tests against the real services (F-5)
+        working-directory: test-harness
+        env:
+          NEXUS_PROD_BIN_DIR: ${{ github.workspace }}/prod-bin
+        run: |
+          python -m pip install --quiet -r requirements.txt
+          python -m pytest --target=services -q -rs
 
       - name: Dependency vulnerability check
         run: |

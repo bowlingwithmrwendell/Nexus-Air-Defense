@@ -1,0 +1,20 @@
+# Nexus Air Defense — Rust workspace (ADR-001: Rust for edge and core)
+[workspace]
+resolver = "2"
+members = [
+    "crates/schemas",
+    "crates/security",
+    "services/edge",
+    "services/core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+serde_json = "1"
+nexus-schemas = { path = "crates/schemas" }
+nexus-security = { path = "crates/security" }

@@ -1,6 +1,6 @@
 # ADR-002 — Message bus for edge-to-core telemetry
 
-**Story:** F-2 (#20) · **Status:** PROPOSED — awaiting Product Owner decision · **Date:** 2026-11-16
+**Story:** F-2 (#20) · **Status:** ACCEPTED — 2026-11-16, Product Owner · **Date:** 2026-11-16
 **Depends on:** ADR-001 (Rust services) · **Rules applied:** Strict access by default · free-tier tools only · air-gapped
 
 ## What the bus must do (from `Architecture.MD` and `Design-Decisions.MD`)
@@ -67,4 +67,4 @@ Why A:
 
 ## Decision
 
-- [ ] Product Owner approves the recommendation, **or** picks another option here: ______________________
+- [x] Product Owner approved the recommendation as written (2026-11-16): **NATS + JetStream**, leaf node with its own JetStream domain at each edge site, 3-node cluster at each core. Zenoh stays the fallback if the Sprint 1 spike misses the latency budget.

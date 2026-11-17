@@ -1,6 +1,6 @@
 # ADR-003 — Directory service, hardware card and HSM/TPM
 
-**Story:** F-3 (#32) · **Status:** PROPOSED — awaiting Product Owner decision · **Date:** 2026-11-16
+**Story:** F-3 (#32) · **Status:** ACCEPTED — 2026-11-16, Product Owner · **Date:** 2026-11-16
 **Depends on:** ADR-001 (Rust), ADR-002 (NATS) · **Rules applied:** Strict access by default · free-tier tools only · air-gapped
 
 ## What it must satisfy
@@ -95,4 +95,4 @@ No hardware is bought as part of this decision.
 
 ## Decision
 
-- [ ] Product Owner approves the recommendation, **or** picks other options here: ______________________
+- [x] Product Owner approved the recommendation as written (2026-11-16): **FreeIPA + Keycloak**, PIV smart cards on FIPS keys, **TPM 2.0 + YubiHSM 2 FIPS** at the edge, offline root CA. Development uses SoftHSM2 and virtual cards ($0); no hardware is bought by this decision.

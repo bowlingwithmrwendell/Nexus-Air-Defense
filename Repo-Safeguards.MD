@@ -27,6 +27,8 @@ Example of a pull request that must not be merged:
 
 ## Set up the hook (once per clone)
 
+Needed only on a computer that has its own copy (clone) of the repo and pushes with git. Work done in the GitHub website does not use the hook; the nightly audit covers it. Install it right after the first `git clone`:
+
 ```sh
 cp .github/pre-push .git/hooks/pre-push
 chmod +x .git/hooks/pre-push
@@ -48,6 +50,14 @@ Push your branch and open a pull request instead:
 3. If it should not be on `main`, revert it **through a pull request**.
 4. Close the issue with a note on what happened.
 
+## Proof the audit works (F-7, 2026-11-17)
+
+| Step | Result |
+|---|---|
+| Test file `audit-test.md` committed straight to `main` (commit `d216fcd`) | Commit landed, as GitHub Free allows |
+| `main-audit` run by hand (Actions → main-audit → Run workflow) | Run failed on purpose and opened issue #46 "Direct commit to main detected (1)" listing only `d216fcd` |
+| Test file removed through a pull request; #46 closed | `main` back to its earlier content |
+
 ## Cost
 
 - All four safeguards are free.
@@ -55,5 +65,5 @@ Push your branch and open a pull request instead:
 
 ## Limits (accepted)
 
-- GitHub Free cannot physically block a push to `main` from the web or from a clone without the hook. The audit detects it within 24 hours.
+- GitHub Free cannot physically block a push to `main` from the web or from a clone without the hook. The audit detects it within 24 hours (or at once when run by hand).
 - CODEOWNERS review is requested, not required.

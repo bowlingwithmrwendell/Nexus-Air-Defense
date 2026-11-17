@@ -30,6 +30,7 @@ dependencies = [
  "nexus-harness-control",
  "nexus-schemas",
  "nexus-security",
+ "serde_json",
 ]
 
 [[package]]
@@ -49,6 +50,9 @@ dependencies = [
 [[package]]
 name = "nexus-security"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "proc-macro2"

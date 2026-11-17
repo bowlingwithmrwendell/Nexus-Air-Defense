@@ -12,3 +12,4 @@ Snapshots of the GitHub Project board ("Nexus Air Defense — Delivery") at each
 | Date | Folder | Milestone | Board at a glance |
 |---|---|---|---|
 | 2026-11-17 | `2026-11-17-sprint0-complete/` | **Sprint 0 complete.** Feature 0 (Platform Foundations) 7/7 Done; A-2 (no cached logins) pulled forward and Done; A-1 split into A-1a (8 pts) and A-1b (5 pts) | Ready 1 (A-1a) · In Dev 0 · Test 0 · Review 0 · **Done 10** · Backlog 18 |
+| 2026-11-17 | `2026-11-17-sprint0-close/` | **Sprint 0 closed** (Review + Retro in `docs/sprints/sprint-0.md`). Velocity 36 pts. Sprint 0 shortened to Nov 16–17; Sprint 1 Nov 18 – Dec 1; Sprint 2 Dec 2 – 15. A-1a moved to Sprint 1. Epic, Feature 1 and Sub-feature 1.2 set to In Development | Ready 1 (A-1a, Sprint 1) · **In Dev 3** (Epic, F1, 1.2) · Test 0 · Review 0 · Done 10 · Backlog 15 |

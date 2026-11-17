@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 nexus-schemas.workspace = true
 nexus-security.workspace = true
+serde_json.workspace = true
 nexus-harness-control = { workspace = true, optional = true }
 
 [features]

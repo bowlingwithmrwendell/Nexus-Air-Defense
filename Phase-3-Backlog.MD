@@ -74,9 +74,21 @@ Rules it must follow without exception: **no cached logins, fail closed, seeing 
 | Languages, message bus, directory, hardware token, HSM | See F-1 to F-3 | Sprint 0 |
 | GitHub plan | **Decided: stay on GitHub Free** (budget rule: free-tier tools only). Revisit only if a second person gets write access | Closed |
 
+## Definition of ready (every story)
+
+Matches the board's **Ready for Development** column. A story is ready when:
+
+1. It links the blueprint section it implements.
+2. It lists the test IDs that prove it.
+3. It has acceptance criteria, including failure cases (fail closed, refused and logged).
+4. It has no open questions.
+5. It is sized (Dev + Test points).
+6. It has an **AI governance** line citing the G-2 risks that apply (`docs/ai-governance/risk-register.md`). Applies to stories created from 2026-11-17; earlier stories are not edited (R-7).
+
 ## Definition of done (every story)
 
 1. The linked tests pass against the simulator interface, with evidence files saved.
 2. No access rule loosened; any conflict between a test and a rule goes to the product owner first.
 3. Pull request reviewed and merged with the CI check passing.
 4. Blueprint unchanged, or changed through the Google Doc master copy first.
+5. The pull request's **AI use** section is complete (G-1, `docs/ai-governance/policy.md`).

@@ -16,6 +16,7 @@ Closes #
 - **What AI produced:** <!-- e.g. first draft of X, test cases for Y -->
 - **What a human changed or rejected:**
 - **Human reviewer:** @
+- **Decision:** <!-- reviewer adds the `approved` or `changes-requested` label before merging or closing -->
 - **What the reviewer checked:** <!-- not "LGTM": name what was verified (R-4) -->
 - **Risks touched** ([risk register](../docs/ai-governance/risk-register.md)): R-
 

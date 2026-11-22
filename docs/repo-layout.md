@@ -7,7 +7,8 @@ Nexus-Air-Defense/
 ├── schemas/              ★ The three blueprint schemas — the ONLY copy in the repo
 ├── crates/
 │   ├── schemas/          Embeds schemas/ into every Rust service
-│   └── security/         mTLS, PKCS#11 card checks, audit events (Feature 1)
+│   ├── security/         mTLS, PKCS#11 card checks, audit events (Feature 1)
+│   └── keystore/         Signing keys in a PKCS#11 key store, never in a file (E-2; SoftHSM2 now, YubiHSM later)
 ├── services/
 │   ├── edge/             Edge node service (Feature 2)
 │   └── core/             Command core service (Feature 3)

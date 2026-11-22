@@ -1,0 +1,18 @@
+[package]
+name = "nexus-keystore"
+description = "Signing keys that live in a PKCS#11 key store, never in a file (E-2, #59; ADR-003). SoftHSM2 in development and CI, YubiHSM 2 later — same code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexus-security.workspace = true
+serde_json.workspace = true
+# E-2 (#59): vetted libraries only (R-2). cryptoki is the PKCS#11 binding named in ADR-003;
+# sha2 hashes the message because SoftHSM2 and YubiHSM sign a SHA-256 digest (raw ECDSA).
+cryptoki = "0.12"
+sha2 = "0.10"
+
+[dev-dependencies]
+nexus-schemas.workspace = true

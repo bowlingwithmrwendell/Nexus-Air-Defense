@@ -8,7 +8,8 @@ Nexus-Air-Defense/
 ├── crates/
 │   ├── schemas/          Embeds schemas/ into every Rust service
 │   ├── security/         mTLS, PKCS#11 card checks, audit events (Feature 1)
-│   └── keystore/         Signing keys in a PKCS#11 key store, never in a file (E-2; SoftHSM2 now, YubiHSM later)
+│   ├── keystore/         Signing keys in a PKCS#11 key store, never in a file (E-2; SoftHSM2 now, YubiHSM later)
+│   └── test-pki/         TEST ONLY: throwaway CA, virtual cards, revocation list, made at test time (E-1)
 ├── services/
 │   ├── edge/             Edge node service (Feature 2)
 │   └── core/             Command core service (Feature 3)
@@ -24,6 +25,7 @@ Nexus-Air-Defense/
 - **One copy of each schema.** Services and harness both read `schemas/`; a test fails if a duplicate appears.
 - **Rust code** goes in `crates/` (shared libraries) or `services/` (deployable programs).
 - **Nothing caches a credential** (strict access by default), in any directory.
+- **No key or certificate is committed.** Test ones come from `crates/test-pki` at test time; a production build refuses them.
 
 ## Try it
 

@@ -48,6 +48,13 @@ jobs:
           key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: rust-${{ runner.os }}-
 
+      - name: Install software TPM for posture tests (E-6 story 60; swtpm and tpm2-tools, free)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq swtpm tpm2-tools
+          swtpm --version
+          tpm2_quote --version
+
       - name: Formatting
         run: cargo fmt --all --check
 

@@ -7,7 +7,8 @@ Nexus-Air-Defense/
 ├── schemas/              ★ The three blueprint schemas — the ONLY copy in the repo
 ├── crates/
 │   ├── schemas/          Embeds schemas/ into every Rust service
-│   └── security/         mTLS, PKCS#11 card checks, audit events (Feature 1)
+│   ├── security/         mTLS, PKCS#11 card checks, audit events (Feature 1)
+│   └── posture/          Device posture: TPM quotes, fresh nonces, PCR baseline (E-6; swtpm now, TPM 2.0 later)
 ├── services/
 │   ├── edge/             Edge node service (Feature 2)
 │   └── core/             Command core service (Feature 3)

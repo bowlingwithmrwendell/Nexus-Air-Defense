@@ -1,0 +1,19 @@
+[package]
+name = "nexus-posture"
+description = "Device posture and hardware attestation: TPM 2.0 quotes with fresh nonces, checked against a known-good PCR baseline (E-6, #60). swtpm in tests, a real TPM 2.0 later — same interface."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexus-security.workspace = true
+serde_json.workspace = true
+# E-6 (#60): vetted libraries only (R-2, R-6). p256 checks the TPM's ECDSA signature;
+# sha2 computes the expected PCR digest; getrandom makes the nonces.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pem", "std"] }
+sha2 = "0.10"
+getrandom = "0.3"
+
+[dev-dependencies]
+nexus-schemas.workspace = true

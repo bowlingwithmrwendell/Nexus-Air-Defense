@@ -60,10 +60,10 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
-      - name: Test CA accepted only with the test-build switch on (E-1, #58)
+      - name: Test CA accepted only with the test-build switch on (E-1 story 58)
         run: cargo test -p nexus-test-pki -p nexus-security --locked --features nexus-security/test-ca
 
-      - name: Production services never contain the test CA (E-1, #58)
+      - name: Production services never contain the test CA (E-1 story 58)
         run: |
           for svc in nexus-edge nexus-core; do
             if cargo tree -p "$svc" -e normal --locked --prefix none | grep -q '^nexus-test-pki '; then

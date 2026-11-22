@@ -5,6 +5,7 @@ members = [
     "crates/schemas",
     "crates/security",
     "crates/harness-control",
+    "crates/keystore",
     "crates/test-pki",
     "services/edge",
     "services/core",

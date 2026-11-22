@@ -95,6 +95,11 @@ jobs:
           SOFTHSM_USER_PIN: ${{ secrets.SOFTHSM_USER_PIN }}
         run: cargo test --workspace --locked
 
+      - name: Production setting refuses test CA certificates (E-1 story 58)
+        # The workspace run above has the test-ca switch on (A-1a's tests need test cards).
+        # Testing these two crates on their own runs them with the switch off, as in production.
+        run: cargo test -p nexus-test-pki -p nexus-security --locked
+
       - name: Test CA accepted only with the test-build switch on (E-1 story 58)
         run: cargo test -p nexus-test-pki -p nexus-security --locked --features nexus-security/test-ca
 

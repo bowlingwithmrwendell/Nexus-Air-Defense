@@ -8,3 +8,10 @@ publish.workspace = true
 
 [dependencies]
 serde_json.workspace = true
+x509-parser.workspace = true
+
+[features]
+# Test builds only: lets certificates from the throwaway test CA (crates/test-pki) past
+# the issuer check. OFF in a normal build, which refuses them (E-1, #58). Switched on by
+# the services' `harness` feature, never on its own in a release.
+test-ca = []

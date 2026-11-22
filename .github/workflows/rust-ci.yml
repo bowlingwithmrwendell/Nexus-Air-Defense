@@ -23,6 +23,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # E-2 (#59): where the key store is. Not secret; the PIN is passed only to the steps that need it.
+  NAD_PKCS11_MODULE: /usr/lib/softhsm/libsofthsm2.so
+  NAD_TOKEN_LABEL: nad-ci
 
 jobs:
   rust:
@@ -48,9 +51,32 @@ jobs:
           key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: rust-${{ runner.os }}-
 
-      - name: Install software TPM for posture tests (E-6 story 60; swtpm and tpm2-tools, free)
+      - name: Install SoftHSM2 key store (E-2 story 59; free, BSD licence)
         run: |
           sudo apt-get update -qq
+          sudo apt-get install -y -qq softhsm2
+          softhsm2-util --version
+
+      - name: Initialise the CI key store token (E-2 story 59)
+        # The user PIN comes only from the repository secret. The security-officer PIN is a
+        # throwaway made for this run and never stored. The token lives in the runner's temp dir.
+        env:
+          SOFTHSM_USER_PIN: ${{ secrets.SOFTHSM_USER_PIN }}
+        run: |
+          if [ -z "$SOFTHSM_USER_PIN" ]; then
+            echo "::error::Repository secret SOFTHSM_USER_PIN is not set (Settings > Secrets and variables > Actions)"
+            exit 1
+          fi
+          dir="$RUNNER_TEMP/softhsm"
+          mkdir -p "$dir/tokens"
+          printf 'directories.tokendir = %s\nobjectstore.backend = file\nlog.level = ERROR\n' "$dir/tokens" > "$dir/softhsm2.conf"
+          echo "SOFTHSM2_CONF=$dir/softhsm2.conf" >> "$GITHUB_ENV"
+          SOFTHSM2_CONF="$dir/softhsm2.conf" softhsm2-util --init-token --free --label "$NAD_TOKEN_LABEL" \
+            --so-pin "$(openssl rand -hex 16)" --pin "$SOFTHSM_USER_PIN" > /dev/null
+          echo "Token $NAD_TOKEN_LABEL initialised"
+
+      - name: Install software TPM for posture tests (E-6 story 60; swtpm and tpm2-tools, free)
+        run: |
           sudo apt-get install -y -qq swtpm tpm2-tools
           swtpm --version
           tpm2_quote --version
@@ -65,7 +91,26 @@ jobs:
         run: cargo build --workspace --locked
 
       - name: Tests
+        env:
+          SOFTHSM_USER_PIN: ${{ secrets.SOFTHSM_USER_PIN }}
         run: cargo test --workspace --locked
+
+      - name: Test CA accepted only with the test-build switch on (E-1 story 58)
+        run: cargo test -p nexus-test-pki -p nexus-security --locked --features nexus-security/test-ca
+
+      - name: Production services never contain the test CA (E-1 story 58)
+        run: |
+          for svc in nexus-edge nexus-core; do
+            if cargo tree -p "$svc" -e normal --locked --prefix none | grep -q '^nexus-test-pki '; then
+              echo "::error::$svc depends on nexus-test-pki; the test CA must stay out of production builds"
+              exit 1
+            fi
+            if cargo tree -p "$svc" -e features -i nexus-security --locked | grep -q 'nexus-security feature "test-ca"'; then
+              echo "::error::$svc enables nexus-security/test-ca in a normal build"
+              exit 1
+            fi
+          done
+          echo "nexus-edge and nexus-core: no test PKI, test-ca feature off"
 
       - name: Keep the normal (production) binaries for the fail-closed check
         run: |

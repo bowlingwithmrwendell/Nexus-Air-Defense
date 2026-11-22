@@ -1,1 +1,6 @@
 /target
+
+# E-1 (#58): test keys and certificates are generated at test time and never committed.
+*.key.pem
+*.cert.pem
+*.crl.pem

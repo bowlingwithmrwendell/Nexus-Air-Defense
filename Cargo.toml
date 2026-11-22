@@ -5,7 +5,9 @@ members = [
     "crates/schemas",
     "crates/security",
     "crates/harness-control",
+    "crates/keystore",
     "crates/posture",
+    "crates/test-pki",
     "services/edge",
     "services/core",
 ]
@@ -21,3 +23,8 @@ serde_json = "1"
 nexus-schemas = { path = "crates/schemas" }
 nexus-security = { path = "crates/security" }
 nexus-harness-control = { path = "crates/harness-control" }
+nexus-test-pki = { path = "crates/test-pki" }
+# E-1 (#58): vetted X.509 libraries only (R-2). rcgen makes test certificates; x509-parser reads them.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+x509-parser = "0.18"
+time = { version = "0.3", features = ["std"] }

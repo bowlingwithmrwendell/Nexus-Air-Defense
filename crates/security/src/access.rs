@@ -28,6 +28,8 @@ pub enum LinkState {
 pub enum Decision {
     Allow,
     Deny,
+    /// Session or host isolated after a failed check (blueprint 4.4, TC-4.4-02).
+    Quarantine,
 }
 
 impl Decision {
@@ -35,6 +37,7 @@ impl Decision {
         match self {
             Decision::Allow => "ALLOW",
             Decision::Deny => "DENY",
+            Decision::Quarantine => "QUARANTINE",
         }
     }
 }

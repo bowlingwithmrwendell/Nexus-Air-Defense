@@ -10,6 +10,7 @@ Nexus-Air-Defense/
 │   ├── security/         mTLS, PKCS#11 card checks, audit events (Feature 1)
 │   ├── keystore/         Signing keys in a PKCS#11 key store, never in a file (E-2; SoftHSM2 now, YubiHSM later)
 │   ├── posture/          Device posture: TPM quotes, fresh nonces, PCR baseline (E-6; swtpm now, TPM 2.0 later)
+│   ├── signin/           Core card sign-in: card vs CA root, 15-min tokens from the key store, posture on every use (A-1a)
 │   └── test-pki/         TEST ONLY: throwaway CA, virtual cards, revocation list, made at test time (E-1)
 ├── services/
 │   ├── edge/             Edge node service (Feature 2)

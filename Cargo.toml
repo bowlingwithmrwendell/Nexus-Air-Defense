@@ -7,6 +7,7 @@ members = [
     "crates/harness-control",
     "crates/keystore",
     "crates/posture",
+    "crates/signin",
     "crates/test-pki",
     "services/edge",
     "services/core",

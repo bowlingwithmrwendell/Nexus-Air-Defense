@@ -1,0 +1,25 @@
+[package]
+name = "nexus-signin"
+description = "Core card sign-in (A-1a, #24): operator card checked against the CA root, tokens of 15 minutes or less signed in the key store, device posture checked on every token use, every decision audited."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexus-security.workspace = true
+nexus-keystore = { path = "../keystore" }
+nexus-posture = { path = "../posture" }
+serde_json.workspace = true
+# A-1a (#24): vetted libraries only (R-2). x509-parser checks the card and revocation list
+# signatures (ring backend); p256 checks the card's answer to the sign-in challenge.
+x509-parser = { workspace = true, features = ["verify"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pem", "std"] }
+getrandom = "0.3"
+
+[dev-dependencies]
+nexus-schemas.workspace = true
+nexus-test-pki.workspace = true
+# Test cards come from the throwaway test CA (E-1), which only a test build accepts.
+nexus-security = { workspace = true, features = ["test-ca"] }
+sha2 = "0.10"

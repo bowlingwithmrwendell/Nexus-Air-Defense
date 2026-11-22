@@ -1,0 +1,18 @@
+[package]
+name = "nexus-test-pki"
+description = "TEST BUILDS ONLY: throwaway test CA, virtual operator and supervisor cards and a revocation list, generated fresh at test time (E-1, #58). Never a normal dependency of a service."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rcgen.workspace = true
+time.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# Production issuer check, to prove a normal build refuses every certificate made here.
+nexus-security.workspace = true
+# Signature checks in the fixture tests (ring backend, same as rcgen).
+x509-parser = { workspace = true, features = ["verify"] }

@@ -1,0 +1,394 @@
+//! Throwaway test PKI — **test builds only** (E-1, #58).
+//!
+//! Every call to [`TestPki::generate`] makes a brand-new certificate authority and a set of
+//! virtual cards, with fresh keys, in memory. Nothing is stored in the repository: no private
+//! key and no certificate is ever committed (G-4, R-3).
+//!
+//! | Name           | What it is                                         | A card check must… |
+//! |----------------|----------------------------------------------------|--------------------|
+//! | `ca`           | Test CA (self-signed, signs everything below)      | trust it as root   |
+//! | `operator`     | Operator card, valid now                           | accept             |
+//! | `supervisor`   | On-site supervisor card, valid now (A-5 co-sign)   | accept             |
+//! | `expired`      | Operator card that expired yesterday               | refuse             |
+//! | `wrong_issuer` | Operator card signed by a different, rogue CA      | refuse             |
+//! | `revoked`      | Operator card listed in the revocation list        | refuse             |
+//! | `crl`          | Revocation list signed by the test CA              | apply before use   |
+//!
+//! Example (Rust test):
+//!
+//! ```
+//! let pki = nexus_test_pki::TestPki::generate().unwrap();
+//! assert!(pki.operator.cert_pem.starts_with("-----BEGIN CERTIFICATE-----"));
+//! assert!(pki.revoked_serials().contains(&pki.revoked.serial));
+//! ```
+//!
+//! Example (harness, or by hand): `cargo run -p nexus-test-pki -- --out /tmp/nad-pki`
+//! writes the same set as PEM files plus `manifest.json`.
+//!
+//! Every certificate made here carries [`TEST_CA_ORGANIZATION`]; a normal (production) build
+//! refuses all of them (`nexus_security::issuer`). This crate must only ever be a
+//! dev-dependency or a test tool; CI fails if a service depends on it.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use rcgen::{
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, CertifiedIssuer,
+    DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair,
+    KeyUsagePurpose, RevocationReason, RevokedCertParams, SerialNumber,
+};
+use serde_json::json;
+use time::{Duration, OffsetDateTime};
+
+/// Organization name on every certificate made here. Must match
+/// `nexus_security::issuer::TEST_CA_ORGANIZATION` (checked by a test).
+pub const TEST_CA_ORGANIZATION: &str = "Nexus Air Defense TEST CA - test builds only";
+
+/// Error from the test PKI.
+pub type Error = rcgen::Error;
+
+/// A virtual card or CA: its certificate and its private key, both generated this run.
+pub struct TestCert {
+    /// Short name, also used for file names: `operator`, `revoked`, …
+    pub name: &'static str,
+    /// Card role (`operator`, `supervisor`), or `ca`.
+    pub role: &'static str,
+    pub cert_der: Vec<u8>,
+    pub cert_pem: String,
+    /// PKCS#8 private key. Lives in memory; written only to a test-run directory.
+    pub key_pem: String,
+    /// Serial number, big-endian bytes as encoded in the certificate.
+    pub serial: Vec<u8>,
+}
+
+impl std::fmt::Debug for TestCert {
+    // Never print the private key, even in a failing test's output.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestCert")
+            .field("name", &self.name)
+            .field("role", &self.role)
+            .field("serial", &hex(&self.serial))
+            .finish_non_exhaustive()
+    }
+}
+
+/// One complete, freshly generated test PKI.
+pub struct TestPki {
+    pub ca: TestCert,
+    pub operator: TestCert,
+    pub supervisor: TestCert,
+    pub expired: TestCert,
+    pub wrong_issuer: TestCert,
+    pub revoked: TestCert,
+    /// The rogue CA that signed `wrong_issuer` (not trusted by anything).
+    pub rogue_ca: TestCert,
+    /// Revocation list signed by `ca`, listing `revoked`.
+    pub crl_der: Vec<u8>,
+    pub crl_pem: String,
+    issuer: CertifiedIssuer<'static, KeyPair>,
+    revoked_serials: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for TestPki {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestPki")
+            .field("ca", &self.ca)
+            .field(
+                "revoked_serials",
+                &self
+                    .revoked_serials
+                    .iter()
+                    .map(|s| hex(s))
+                    .collect::<Vec<_>>(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl TestPki {
+    /// Makes a brand-new CA, cards and revocation list. Each call uses new keys.
+    pub fn generate() -> Result<Self, Error> {
+        let now = OffsetDateTime::now_utc();
+
+        let (ca, issuer) = new_ca("ca", "NAD Test CA", now)?;
+        let (rogue_ca, rogue_issuer) = new_ca("rogue_ca", "NAD Rogue CA (not trusted)", now)?;
+
+        let valid = (now - Duration::minutes(5), now + Duration::days(1));
+        let operator = card(&issuer, "operator", "operator", "Test Operator 01", valid)?;
+        let supervisor = card(
+            &issuer,
+            "supervisor",
+            "supervisor",
+            "Test Supervisor 01",
+            valid,
+        )?;
+        let expired = card(
+            &issuer,
+            "expired",
+            "operator",
+            "Test Operator 02 (expired)",
+            (now - Duration::days(2), now - Duration::days(1)),
+        )?;
+        let wrong_issuer = card(
+            &rogue_issuer,
+            "wrong_issuer",
+            "operator",
+            "Test Operator 03 (wrong issuer)",
+            valid,
+        )?;
+        let revoked = card(
+            &issuer,
+            "revoked",
+            "operator",
+            "Test Operator 04 (revoked)",
+            valid,
+        )?;
+
+        let revoked_serials = vec![revoked.serial.clone()];
+        let crl = sign_crl(&issuer, &revoked_serials, now)?;
+
+        Ok(Self {
+            ca,
+            operator,
+            supervisor,
+            expired,
+            wrong_issuer,
+            revoked,
+            rogue_ca,
+            crl_der: crl.der().to_vec(),
+            crl_pem: crl.pem()?,
+            issuer,
+            revoked_serials,
+        })
+    }
+
+    /// Serials listed in [`TestPki::crl_der`].
+    pub fn revoked_serials(&self) -> &[Vec<u8>] {
+        &self.revoked_serials
+    }
+
+    /// Issues one more card from the test CA, valid now (for stories that need extra users).
+    pub fn issue_card(
+        &self,
+        name: &'static str,
+        role: &'static str,
+        common_name: &str,
+    ) -> Result<TestCert, Error> {
+        let now = OffsetDateTime::now_utc();
+        card(
+            &self.issuer,
+            name,
+            role,
+            common_name,
+            (now - Duration::minutes(5), now + Duration::days(1)),
+        )
+    }
+
+    /// A new revocation list from the test CA listing exactly `serials` (DER), e.g. to test
+    /// a revocation pushed during a run (A-6).
+    pub fn crl_revoking(&self, serials: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+        Ok(sign_crl(&self.issuer, serials, OffsetDateTime::now_utc())?
+            .der()
+            .to_vec())
+    }
+
+    /// All certificates with their keys, in a fixed order.
+    pub fn certs(&self) -> [&TestCert; 7] {
+        [
+            &self.ca,
+            &self.operator,
+            &self.supervisor,
+            &self.expired,
+            &self.wrong_issuer,
+            &self.revoked,
+            &self.rogue_ca,
+        ]
+    }
+
+    /// Writes the set to `dir` as PEM files plus `manifest.json`, and returns the manifest path.
+    ///
+    /// Refuses a directory inside a git working tree, so keys cannot end up committed.
+    /// On Unix, private key files are readable by the owner only (0600).
+    pub fn write_to(&self, dir: &Path) -> io::Result<PathBuf> {
+        fs::create_dir_all(dir)?;
+        let dir = dir.canonicalize()?;
+        if let Some(repo) = enclosing_git_repo(&dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to write test keys inside the git working tree {}; use a temporary directory",
+                    repo.display()
+                ),
+            ));
+        }
+
+        let mut files = serde_json::Map::new();
+        for c in self.certs() {
+            let cert_file = format!("{}.cert.pem", c.name);
+            let key_file = format!("{}.key.pem", c.name);
+            fs::write(dir.join(&cert_file), &c.cert_pem)?;
+            write_private(&dir.join(&key_file), &c.key_pem)?;
+            files.insert(
+                c.name.to_string(),
+                json!({ "role": c.role, "cert": cert_file, "key": key_file, "serial": hex(&c.serial) }),
+            );
+        }
+        fs::write(dir.join("revocations.crl.pem"), &self.crl_pem)?;
+
+        let manifest = json!({
+            "story": "E-1 (#58)",
+            "warning": "Throwaway test PKI. Test builds only; a production build refuses every certificate here.",
+            "test_ca_organization": TEST_CA_ORGANIZATION,
+            "trust_anchor": "ca",
+            "certs": files,
+            "crl": "revocations.crl.pem",
+            "revoked_serials": self.revoked_serials.iter().map(|s| hex(s)).collect::<Vec<_>>(),
+        });
+        let path = dir.join("manifest.json");
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&manifest).expect("json"),
+        )?;
+        Ok(path)
+    }
+}
+
+fn base_params(
+    common_name: &str,
+    unit: &str,
+    (not_before, not_after): (OffsetDateTime, OffsetDateTime),
+) -> CertificateParams {
+    let mut params = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::OrganizationName, TEST_CA_ORGANIZATION);
+    dn.push(DnType::OrganizationalUnitName, unit);
+    dn.push(DnType::CommonName, common_name);
+    params.distinguished_name = dn;
+    params.not_before = not_before;
+    params.not_after = not_after;
+    params.key_identifier_method = KeyIdMethod::Sha256;
+    params
+}
+
+fn new_ca(
+    name: &'static str,
+    common_name: &str,
+    now: OffsetDateTime,
+) -> Result<(TestCert, CertifiedIssuer<'static, KeyPair>), Error> {
+    let key = KeyPair::generate()?;
+    let mut params = base_params(
+        common_name,
+        "ca",
+        (now - Duration::minutes(5), now + Duration::days(2)),
+    );
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let serial = serial_for(&params, &key);
+    params.serial_number = Some(SerialNumber::from_slice(&serial));
+    let key_pem = key.serialize_pem();
+    let issuer = CertifiedIssuer::self_signed(params, key)?;
+    let cert = TestCert {
+        name,
+        role: "ca",
+        cert_der: issuer.der().to_vec(),
+        cert_pem: issuer.pem(),
+        key_pem,
+        serial,
+    };
+    Ok((cert, issuer))
+}
+
+fn card(
+    issuer: &CertifiedIssuer<'static, KeyPair>,
+    name: &'static str,
+    role: &'static str,
+    common_name: &str,
+    validity: (OffsetDateTime, OffsetDateTime),
+) -> Result<TestCert, Error> {
+    let key = KeyPair::generate()?;
+    let mut params = base_params(common_name, role, validity);
+    params.is_ca = IsCa::ExplicitNoCa;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    params.use_authority_key_identifier_extension = true;
+    let serial = serial_for(&params, &key);
+    params.serial_number = Some(SerialNumber::from_slice(&serial));
+    let cert = params.signed_by(&key, issuer)?;
+    Ok(TestCert {
+        name,
+        role,
+        cert_der: cert.der().to_vec(),
+        cert_pem: cert.pem(),
+        key_pem: key.serialize_pem(),
+        serial,
+    })
+}
+
+fn sign_crl(
+    issuer: &CertifiedIssuer<'static, KeyPair>,
+    serials: &[Vec<u8>],
+    now: OffsetDateTime,
+) -> Result<rcgen::CertificateRevocationList, Error> {
+    CertificateRevocationListParams {
+        this_update: now - Duration::minutes(1),
+        next_update: now + Duration::days(1),
+        crl_number: SerialNumber::from_slice(&now.unix_timestamp().to_be_bytes()),
+        issuing_distribution_point: None,
+        revoked_certs: serials
+            .iter()
+            .map(|s| RevokedCertParams {
+                serial_number: SerialNumber::from_slice(s),
+                revocation_time: now - Duration::minutes(1),
+                reason_code: Some(RevocationReason::KeyCompromise),
+                invalidity_date: None,
+            })
+            .collect(),
+        key_identifier_method: KeyIdMethod::Sha256,
+    }
+    .signed_by(issuer)
+}
+
+/// 16-byte serial from the new key's identifier: unique per key, no extra randomness needed.
+/// Top bit cleared and second bit set, so it is positive with no leading zero byte.
+fn serial_for(params: &CertificateParams, key: &KeyPair) -> Vec<u8> {
+    let mut serial = params.key_identifier(key);
+    serial.truncate(16);
+    serial[0] = (serial[0] & 0x7f) | 0x40;
+    serial
+}
+
+fn write_private(path: &Path, contents: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(contents.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, contents)
+    }
+}
+
+/// The git working tree containing `dir`, if any.
+fn enclosing_git_repo(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|d| d.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// Lower-case hex, for serials in the manifest and in debug output.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}

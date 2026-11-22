@@ -75,6 +75,12 @@ jobs:
             --so-pin "$(openssl rand -hex 16)" --pin "$SOFTHSM_USER_PIN" > /dev/null
           echo "Token $NAD_TOKEN_LABEL initialised"
 
+      - name: Install software TPM for posture tests (E-6 story 60; swtpm and tpm2-tools, free)
+        run: |
+          sudo apt-get install -y -qq swtpm tpm2-tools
+          swtpm --version
+          tpm2_quote --version
+
       - name: Formatting
         run: cargo fmt --all --check
 

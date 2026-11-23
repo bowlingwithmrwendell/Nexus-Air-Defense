@@ -50,7 +50,7 @@ start_ipa() {
     --read-only --tmpfs /run --tmpfs /tmp --sysctl net.ipv6.conf.all.disable_ipv6=0 \
     --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
     -v "$WORK/ipa-data:/data" "$IPA_IMAGE" \
-    ipa-server-install -U -r "$REALM_KRB" -n "$DOMAIN" --no-ntp --no-host-dns \
+    ipa-server-install -U -r "$REALM_KRB" -n "$DOMAIN" --no-ntp --no-host-dns --skip-mem-check \
       -a "$ADMIN_PW" -p "$DM_PW" >/dev/null
   echo "waiting for FreeIPA install (several minutes)…"
   for _ in $(seq 1 180); do

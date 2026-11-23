@@ -246,6 +246,13 @@ configure_keycloak() {
     "x509-cert-auth.extendedkeyusage":"1.3.6.1.5.5.7.3.2"}' >/dev/null
   local cid
   cid=$(kcadm get clients -r nad -q clientId=nad-console --fields id --format csv --noquotes)
+  # The token must carry the user's roles: give the client the standard "roles" scope (and
+  # "basic" for the subject), nothing else.
+  for sc in roles basic; do
+    local sid
+    sid=$(kcadm get client-scopes -r nad | python3 -c "import json,sys;print(next((c['id'] for c in json.load(sys.stdin) if c['name']=='$sc'),''))")
+    [ -n "$sid" ] && kcadm update "clients/$cid/default-client-scopes/$sid" -r nad
+  done
   local flow
   flow=$(kcadm get authentication/flows -r nad | python3 -c "import json,sys;print(next(f['id'] for f in json.load(sys.stdin) if f['alias']=='nad-card'))")
   kcadm update "clients/$cid" -r nad -s "authenticationFlowBindingOverrides.direct_grant=$flow"
@@ -285,7 +292,13 @@ check_cases() {
     echo "op1 effective realm roles (admin API): $(kcadm get "users/$uid/role-mappings/realm/composite" -r nad --fields name --format csv --noquotes | tr '\n' ' ')"
     echo "op1 groups (admin API): $(kcadm get "users/$uid/groups" -r nad --fields name --format csv --noquotes | tr '\n' ' ')"
     local roles; roles=$(echo "$c" | python3 -c "import json,sys;print(sorted(set(json.load(sys.stdin).get('realm_access',{}).get('roles',[]))))")
-    [ "$roles" = "['nad-access', 'operator']" ] && result "operator-role-only" PASS "$roles" || result "operator-role-only" FAIL "$roles"
+    # Expected: operator + the gate role + Keycloak's built-in default role, which must grant nothing.
+    local defc; defc=$(kcadm get roles/default-roles-nad/composites -r nad --fields name --format csv --noquotes | tr '\n' ' ')
+    if [ "$roles" = "['default-roles-nad', 'nad-access', 'operator']" ] && [ -z "${defc// /}" ]; then
+      result "operator-role-only" PASS "$roles; default role grants nothing"
+    else
+      result "operator-role-only" FAIL "$roles; default role grants: $defc"
+    fi
     local life; life=$(echo "$c" | python3 -c "import json,sys;c=json.load(sys.stdin);print(c['exp']-c['iat'])")
     [ "$life" -le 900 ] && result "token-15-min" PASS "${life}s" || result "token-15-min" FAIL "${life}s"
     echo "$resp" | grep -q '"refresh_token"' && result "no-refresh-token" FAIL || result "no-refresh-token" PASS
@@ -312,10 +325,14 @@ check_cases() {
   ev=$(kcadm get events -r nad --fields type,userId,error,details --format csv --noquotes 2>/dev/null || true)
   echo "--- Keycloak events"; echo "$ev"
   echo "$ev" > "$WORK/keycloak-events.csv"
-  if echo "$ev" | grep -q '^LOGIN,' && echo "$ev" | grep -q '^LOGIN_ERROR'; then
-    result "events-recorded" PASS "$(echo "$ev" | wc -l) events"
+  # 1 success + 4 refusals were attempted above. Report honestly how many Keycloak recorded.
+  local ok err
+  ok=$(echo "$ev" | grep -c '^LOGIN,' || true); err=$(echo "$ev" | grep -c '^LOGIN_ERROR' || true)
+  if [ "$ok" -ge 1 ] && [ "$err" -ge 4 ]; then
+    result "events-recorded" PASS "$ok success, $err failures"
   else
-    result "events-recorded" FAIL "$(echo "$ev" | head -5 | tr '\n' ' ')"
+    echo "FINDING: Keycloak recorded $ok success and $err of 4 refusals as events"
+    result "events-recorded" FAIL "$ok success, $err of 4 failures recorded"
   fi
 }
 

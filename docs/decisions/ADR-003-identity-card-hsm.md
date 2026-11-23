@@ -93,6 +93,42 @@ No hardware is bought as part of this decision.
 3. Card signature checks through PKCS#11 on SoftHSM2 complete fast enough for an operator to sign in without noticeable delay.
 4. Nitrokey HSM 2's FIPS status, if a lower-cost option is wanted.
 
+## Spike results (A-1b, #112 — Sprint 2, 2026-11-23)
+
+**Verdict: the spike passes.** Keycloak signs an operator in with a certificate issued by FreeIPA whose private key lives on a SoftHSM2 virtual card, in CI containers at **$0** (free GitHub runner, about 7 minutes per run). No ADR-003 amendment is needed. Script: `infra/spike-a1b/run.sh`; workflow `a1b-spike`; passing run: [45247398984](https://github.com/bowlingwithmrwendell/Nexus-Air-Defense/actions/runs/45247398984).
+
+```text
+ SoftHSM2 card (key made on the card,  ──mTLS──►  Keycloak 26.8.1  ──LDAP (read-only, no cache)──►  FreeIPA
+ never exported) + FreeIPA certificate             X.509 check, 15-min token    ──OCSP (fail closed)──►    users, groups, CA
+```
+
+| Check | Result |
+|---|---|
+| FreeIPA card in `nad-operators` signs in | ✅ token issued |
+| Roles in the token | ✅ `operator` + gate role only; Keycloak's default role grants **nothing** |
+| Token lifetime / refresh token | ✅ 900 s / none issued |
+| User in no NAD group | ✅ denied |
+| Certificate from another CA | ✅ refused at the TLS handshake |
+| Revoked certificate | ✅ denied: "Certificate's been revoked" (FreeIPA OCSP, effective immediately) |
+| FreeIPA unreachable | ✅ fails closed: "OCSP check failed"; no cache, no password fallback |
+| Card refuses to export its private key | ✅ (checked locally with the same tools) |
+
+**Answers to the "to confirm" list above:**
+1. Keycloak X.509 with PIV-style certificates, 15-minute tokens, no offline or refresh tokens: **confirmed.**
+2. FreeIPA issues certificates for card login: **confirmed, with one change (finding 1).**
+3. Card signature speed: the whole card sign-in, TLS included, completes in under a second on the runner. Re-check with a real card.
+4. Nitrokey HSM 2 FIPS status: not part of this spike; still open.
+
+**Findings for the build (A-1b tasks #113–#115):**
+1. **FreeIPA's default certificate profile accepts RSA keys only.** Our cards are P-256 (this ADR; A-1a refuses other keys). The spike adds a card profile, `nadCardP256`: a copy of the default with only the key-type rule changed, allowed for users through a CA ACL. The build must create this profile as part of directory setup.
+2. **Keycloak did not store events for most refusals.** Of 4 refused attempts it stored 1 (the no-group denial). The revoked, other-CA and directory-down refusals left no event. A-1b must write its own `security.audit.v1` event for **every** attempt (task #115) and must not rely on Keycloak events.
+3. **A no-group denial comes back as an HTML page, not an OAuth error.** It is still a refusal (no token), but clients must treat "no token" as refused, never parse the page.
+4. **Revocation uses OCSP, which needs FreeIPA reachable.** That is correct for fail-closed at the core. CRL checking was not tested.
+5. **Expired certificates were not tested,** because FreeIPA will not issue one. The build covers this with Keycloak's date check and a test certificate (task #114).
+6. **CI-only settings, not for production:** the FreeIPA container gets the host cgroup namespace and skips its RAM probe; Keycloak runs in `start-dev`. Production runs FreeIPA on dedicated hosts and Keycloak with `start` and a database.
+
+**Images (R-6):** `quay.io/freeipa/freeipa-server:almalinux-9` (sha256:496e59b3…, GPL-3.0, run as a separate service) · `quay.io/keycloak/keycloak:26.8.1` (sha256:f527e1b3…, Apache-2.0). Runner tools: SoftHSM2 (BSD), OpenSC (LGPL-2.1), pkcs11-provider (Apache-2.0). Nothing is linked into NAD code.
+
 ## Decision
 
 - [x] Product Owner approved the recommendation as written (2026-11-16): **FreeIPA + Keycloak**, PIV smart cards on FIPS keys, **TPM 2.0 + YubiHSM 2 FIPS** at the edge, offline root CA. Development uses SoftHSM2 and virtual cards ($0); no hardware is bought by this decision.

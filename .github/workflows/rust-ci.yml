@@ -81,6 +81,18 @@ jobs:
           swtpm --version
           tpm2_quote --version
 
+      - name: Install NATS server for message bus tests (E-3 story 62; pinned, checksum-checked, Apache-2.0)
+        env:
+          NATS_VERSION: v2.12.1
+          NATS_SHA256: a104163114e292f90233afd8cf2bd745d2f04d53948db987ad018735449a2232
+        run: |
+          file="nats-server-${NATS_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o "/tmp/$file" "https://github.com/nats-io/nats-server/releases/download/${NATS_VERSION}/$file"
+          echo "${NATS_SHA256}  /tmp/$file" | sha256sum -c -
+          tar -xzf "/tmp/$file" -C /tmp
+          sudo install -m 0755 "/tmp/nats-server-${NATS_VERSION}-linux-amd64/nats-server" /usr/local/bin/nats-server
+          nats-server --version
+
       - name: Formatting
         run: cargo fmt --all --check
 

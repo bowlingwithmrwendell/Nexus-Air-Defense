@@ -65,6 +65,34 @@ Why A:
 3. TLS private keys can stay in the HSM/TPM (PKCS#11), so no key file sits on disk.
 4. Revocations are applied before replay (ties to A-7 and TC-G-01).
 
+## Spike results (E-3, #62 — Sprint 2, 2026-11-23)
+
+Tests: `crates/bus/tests/spike.rs`. Each test starts a real NATS hub (core, JetStream domain `core`) and a leaf node (edge site, domain `edge`), both requiring mutual TLS with certificates from the E-1 test CA. NATS server v2.12.1, pinned and checksum-verified. Client: `async-nats` 0.53 (rustls).
+
+| Spike item | Result |
+|---|---|
+| 1. Leaf keeps serving while cut off, then mirrors in order | **Proven.** 50 messages mirrored, hub stopped, 100 more stored at the edge while cut off, hub restarted: the core mirror holds all 150 in order, no gaps, no duplicates |
+| 2. p99 latency inside the 50 ms budget | **Proven on one host.** Edge → core over the mTLS leaf link, 2,000 messages, 8 runs: p50 ≈ 0.6 ms, **p99 1.0 – 4.9 ms**, worst single message 39 ms. Real backhaul adds its own network delay; re-measure on edge hardware with the real link before Edge Node stories close |
+| 3. TLS private keys stay in the HSM/TPM | **Not proven by this spike.** The NATS server and the Rust client both read their key from a PEM file. Needs its own story (NATS server PKCS#11 support, or a TPM-sealed key). Until then, edge key files must be owner-only and on encrypted disk |
+| 4. Revocations applied before replay | Not in scope here: A-6 (push) and A-7a (reconnect) |
+
+**mTLS:**
+
+| Client | Result |
+|---|---|
+| Valid test card | Connects to hub and leaf; messages flow edge → core |
+| No certificate | Refused |
+| Plain text (no TLS) | Refused |
+| Expired certificate | Refused |
+| Certificate from another CA | Refused |
+| **Revoked certificate** | **Accepted.** NATS TLS checks chain and dates, not a revocation list (it supports OCSP, which needs a responder we do not run) |
+
+**Finding for A-6:** the transport does not refuse revoked certificates, so revocation must be enforced above it. A-6 pushes the signed revocation list and the edge refuses revoked credentials; a test (`finding_revoked_certificate_is_not_refused_by_tls_alone`) will fail if NATS ever starts refusing them, so this note stays true. An OCSP responder at the core is an option to weigh later.
+
+**Container note:** the story asked for NATS "in a container". This workspace has no Docker daemon, so the tests start the official `nats-server` binary, pinned and checksum-verified, the same way locally and in CI. The official `nats` container image runs the same binary.
+
+**Verdict:** NATS + JetStream stays the choice. The latency budget has large headroom on one host; the Zenoh fallback is not needed on current evidence.
+
 ## Decision
 
 - [x] Product Owner approved the recommendation as written (2026-11-16): **NATS + JetStream**, leaf node with its own JetStream domain at each edge site, 3-node cluster at each core. Zenoh stays the fallback if the Sprint 1 spike misses the latency budget.

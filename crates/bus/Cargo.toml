@@ -1,0 +1,17 @@
+[package]
+name = "nexus-bus"
+description = "Edge <-> core message bus over NATS + JetStream with mutual TLS only (E-3, #62; ADR-002)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# E-3 (#62): the official NATS client (Apache-2.0), rustls with the ring backend; JetStream for
+# streams and mirrors. No plain-text or password connection is offered by this crate.
+async-nats = { version = "0.53", default-features = false, features = ["ring", "jetstream", "server_2_10", "server_2_11", "server_2_12"] }
+
+[dev-dependencies]
+nexus-test-pki.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+futures-util = "0.3"

@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateRevocationListParams, CertifiedIssuer,
     DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyIdMethod, KeyPair,
-    KeyUsagePurpose, RevocationReason, RevokedCertParams, SerialNumber,
+    KeyUsagePurpose, RevocationReason, RevokedCertParams, SanType, SerialNumber,
 };
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
@@ -183,6 +183,45 @@ impl TestPki {
             common_name,
             (now - Duration::minutes(5), now + Duration::days(1)),
         )
+    }
+
+    /// Issues a service certificate from the test CA, valid now, for a server or a link between
+    /// services (E-3: NATS hub and leaf). It names `localhost` and `127.0.0.1`, and works for
+    /// both sides of mutual TLS (server and client authentication).
+    pub fn issue_service_cert(
+        &self,
+        name: &'static str,
+        common_name: &str,
+    ) -> Result<TestCert, Error> {
+        let now = OffsetDateTime::now_utc();
+        let key = KeyPair::generate()?;
+        let mut params = base_params(
+            common_name,
+            "service",
+            (now - Duration::minutes(5), now + Duration::days(1)),
+        );
+        params.subject_alt_names = vec![
+            SanType::DnsName("localhost".try_into()?),
+            SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        ];
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        params.use_authority_key_identifier_extension = true;
+        let serial = serial_for(&params, &key);
+        params.serial_number = Some(SerialNumber::from_slice(&serial));
+        let cert = params.signed_by(&key, &self.issuer)?;
+        Ok(TestCert {
+            name,
+            role: "service",
+            cert_der: cert.der().to_vec(),
+            cert_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+            serial,
+        })
     }
 
     /// A new revocation list from the test CA listing exactly `serials` (DER), e.g. to test

@@ -16,6 +16,7 @@ Nexus-Air-Defense/
 │   └── test-pki/         TEST ONLY: throwaway CA, virtual cards, revocation list, made at test time (E-1)
 ├── services/
 │   ├── edge/             Edge node service (Feature 2)
+│   ├── signin-gateway/   Card sign-in gateway in front of Keycloak: checks the card, audits every attempt (A-1b, ADR-003)
 │   └── core/             Command core service (Feature 3)
 ├── console/              Operator console, TypeScript (Feature 4)
 ├── infra/                Infrastructure as code, air-gapped

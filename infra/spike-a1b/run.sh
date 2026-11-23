@@ -43,20 +43,31 @@ ipa_exec() { docker exec -i ipa bash -c "echo '$ADMIN_PW' | kinit admin >/dev/nu
 start_ipa() {
   docker network create nad >/dev/null
   mkdir -p "$WORK/ipa-data"
-  docker run -d --name ipa -h ipa.$DOMAIN --network nad --network-alias ipa-ca.$DOMAIN \
-    --read-only --sysctl net.ipv6.conf.all.disable_ipv6=0 \
-    -v "$WORK/ipa-data:/data:Z" "$IPA_IMAGE" \
+  # Flags per the FreeIPA container project: systemd inside, IPv6 on, writable /run and /tmp,
+  # and a TTY (the installer expects one).
+  docker run -dt --name ipa -h ipa.$DOMAIN --network nad --network-alias ipa-ca.$DOMAIN \
+    --read-only --tmpfs /run --tmpfs /tmp --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+    -v "$WORK/ipa-data:/data" "$IPA_IMAGE" \
     ipa-server-install -U -r "$REALM_KRB" -n "$DOMAIN" --no-ntp --no-host-dns \
       -a "$ADMIN_PW" -p "$DM_PW" >/dev/null
   echo "waiting for FreeIPA install (several minutes)…"
   for _ in $(seq 1 180); do
     if docker logs ipa 2>&1 | grep -q "FreeIPA server configured."; then echo "FreeIPA up"; return; fi
     if [ "$(docker inspect -f '{{.State.Running}}' ipa)" != true ]; then
-      docker logs ipa 2>&1 | tail -60; echo "FreeIPA container stopped"; exit 1
+      ipa_diagnostics; echo "FreeIPA container stopped"; exit 1
     fi
     sleep 10
   done
-  docker logs ipa 2>&1 | tail -60; echo "FreeIPA install timed out"; exit 1
+  ipa_diagnostics; echo "FreeIPA install timed out"; exit 1
+}
+
+# Everything we can see about a failed FreeIPA start, in the job log (artifacts are not always
+# readable from where the spike is reviewed).
+ipa_diagnostics() {
+  echo "--- docker inspect"; docker inspect -f 'exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' ipa || true
+  echo "--- docker logs (last 80)"; docker logs ipa 2>&1 | tail -80 || true
+  echo "--- install log (last 60)"; tail -60 "$WORK/ipa-data/var/log/ipaserver-install.log" 2>/dev/null || sudo tail -60 "$WORK/ipa-data/var/log/ipaserver-install.log" 2>/dev/null || true
+  echo "--- host"; docker info --format 'cgroup={{.CgroupVersion}} driver={{.CgroupDriver}} runtime={{.DefaultRuntime}}' || true
 }
 
 setup_ipa_users() {

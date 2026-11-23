@@ -260,8 +260,16 @@ token_with() { # cert-file key-uri-or-file -> prints HTTP response body
   req=$(printf 'POST /realms/nad/protocol/openid-connect/token HTTP/1.1\r\nHost: localhost:8443\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' "${#body}" "$body")
   printf '%s' "$req" | OPENSSL_CONF="$WORK/openssl-pkcs11.cnf" timeout 20 openssl s_client -quiet \
     -provider pkcs11 -provider default -connect localhost:8443 -servername localhost \
-    -CAfile "$WORK/kc.pem" -cert "$1" -key "$2" 2>/dev/null | sed -n '/^\r\{0,1\}$/,$p' | tr -d '\r' | tail -n +2
+    -CAfile "$WORK/kc.pem" -cert "$1" -key "$2" 2>/dev/null | sed -n '/^\r\{0,1\}$/,$p' | tr -d '\r' | tail -n +2 || true
 }
+# One line saying why a request got no token: an OAuth error, an HTML page title, or nothing.
+why() { python3 -c "
+import json,re,sys
+t=sys.stdin.read()
+try: j=json.loads(t); print('oauth', j.get('error'), j.get('error_description',''))
+except Exception:
+    m=re.search(r'<title>(.*?)</title>',t,re.S); print('html' if m else 'no-response', (m.group(1).strip() if m else t[:80]).replace(chr(10),' '))
+"; }
 card_key() { echo "pkcs11:token=card-$1;object=$1;type=private?pin-value=$CARD_PIN"; }
 claims() { python3 -c "import json,sys,base64;t=json.load(sys.stdin)['access_token'].split('.')[1];t+='='*(-len(t)%4);print(json.dumps(json.loads(base64.urlsafe_b64decode(t))))"; }
 
@@ -272,19 +280,23 @@ check_cases() {
   if echo "$resp" | grep -q '"access_token"'; then
     local c; c=$(echo "$resp" | claims)
     result "card-sign-in" PASS "op1 got a token"
+    echo "token claims: $(echo "$c" | python3 -c "import json,sys;c=json.load(sys.stdin);print({k:c[k] for k in ('preferred_username','scope','realm_access','azp') if k in c})")"
+    local uid; uid=$(kcadm get users -r nad -q username=op1 --fields id --format csv --noquotes | head -1)
+    echo "op1 effective realm roles (admin API): $(kcadm get "users/$uid/role-mappings/realm/composite" -r nad --fields name --format csv --noquotes | tr '\n' ' ')"
+    echo "op1 groups (admin API): $(kcadm get "users/$uid/groups" -r nad --fields name --format csv --noquotes | tr '\n' ' ')"
     local roles; roles=$(echo "$c" | python3 -c "import json,sys;print(sorted(set(json.load(sys.stdin).get('realm_access',{}).get('roles',[]))))")
     [ "$roles" = "['nad-access', 'operator']" ] && result "operator-role-only" PASS "$roles" || result "operator-role-only" FAIL "$roles"
     local life; life=$(echo "$c" | python3 -c "import json,sys;c=json.load(sys.stdin);print(c['exp']-c['iat'])")
     [ "$life" -le 900 ] && result "token-15-min" PASS "${life}s" || result "token-15-min" FAIL "${life}s"
     echo "$resp" | grep -q '"refresh_token"' && result "no-refresh-token" FAIL || result "no-refresh-token" PASS
   else
-    result "card-sign-in" FAIL "$(echo "$resp" | head -c 300)"
+    result "card-sign-in" FAIL "$(echo "$resp" | why)"
   fi
 
   # Refusals.
   expect_denied() { # case cert key
     local r; r=$(token_with "$2" "$3")
-    if echo "$r" | grep -q '"access_token"'; then result "$1" FAIL "token issued"; else result "$1" PASS "$(echo "$r" | head -c 120)"; fi
+    if echo "$r" | grep -q '"access_token"'; then result "$1" FAIL "token issued"; else result "$1" PASS "$(echo "$r" | why)"; fi
   }
   expect_denied "no-nad-group-denied" "$WORK/nogroup1.pem" "$(card_key nogroup1)"
   expect_denied "other-ca-denied" "$WORK/rogue.pem" "$WORK/rogue.key"
@@ -297,7 +309,8 @@ check_cases() {
 
   # Audit: Keycloak recorded the successes and failures.
   local ev
-  ev=$(kcadm get events -r nad --fields type,userId,error --format csv --noquotes 2>/dev/null || true)
+  ev=$(kcadm get events -r nad --fields type,userId,error,details --format csv --noquotes 2>/dev/null || true)
+  echo "--- Keycloak events"; echo "$ev"
   echo "$ev" > "$WORK/keycloak-events.csv"
   if echo "$ev" | grep -q '^LOGIN,' && echo "$ev" | grep -q '^LOGIN_ERROR'; then
     result "events-recorded" PASS "$(echo "$ev" | wc -l) events"

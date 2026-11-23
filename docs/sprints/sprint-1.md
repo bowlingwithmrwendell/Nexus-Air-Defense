@@ -55,7 +55,7 @@ Also merged during the sprint: #49 (board-history snapshots for Sprint 0, closin
 
 | Item | Points | Why |
 |---|---|---|
-| A-1b Card sign-in through Keycloak + FreeIPA (#48) | 5 | Not in Sprint 1 scope (spike first) |
+| A-1b Card sign-in through Keycloak + FreeIPA (#48) | 8 *(corrected Nov 23: first written as 5, from the Sprint 0 plan; the issue was re-estimated to 8 on Nov 17)* | Not in Sprint 1 scope (spike first) |
 | SP-1 Spike: US aerodrome reference data (#93) | 2 (proposed) | Gap in the blueprint, found Nov 22; added to the backlog, not to this sprint |
 
 ## Retrospective

@@ -783,6 +783,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-revocation"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "getrandom 0.3.4",
+ "nexus-bus",
+ "nexus-keystore",
+ "nexus-schemas",
+ "nexus-security",
+ "nexus-test-pki",
+ "p256",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "nexus-schemas"
 version = "0.1.0"
 dependencies = [

@@ -93,6 +93,19 @@ Tests: `crates/bus/tests/spike.rs`. Each test starts a real NATS hub (core, JetS
 
 **Verdict:** NATS + JetStream stays the choice. The latency budget has large headroom on one host; the Zenoh fallback is not needed on current evidence.
 
+## Security traffic on its own link (A-6, #28 — Sprint 2, 2026-11-23)
+
+NATS has no priority inside one connection: a revocation sent on the same link as a telemetry flood waits behind it in the same TCP buffer. So "revocations ahead of telemetry" (DD-01 §1) is done with **two leaf-node links per edge, one per account**:
+
+```text
+  edge leaf ── SEC link (security account: revocation lists, acknowledgements) ──► core hub
+           └─ TEL link (telemetry account: tracks, health)                     ──►
+```
+
+- Each link and each client has its own certificate, mapped to its account by the server (`verify_and_map`). A telemetry client cannot see, or publish on, a security subject (tested).
+- Measured (`crates/revocation/tests/push.rs`, one host): with about 1.8–2.1 Gbit/s of telemetry in both directions, 20 revocations each ended the revoked session at the edge in **≤ 200 ms** worst case over 6 runs (budget 1 s). Evidence: `target/evidence/a6-revocation-under-load.json`, kept as a CI artifact.
+- For production, the security link should also get network priority (DSCP marking on the backhaul). That is infrastructure work, not yet a story.
+
 ## Decision
 
 - [x] Product Owner approved the recommendation as written (2026-11-16): **NATS + JetStream**, leaf node with its own JetStream domain at each edge site, 3-node cluster at each core. Zenoh stays the fallback if the Sprint 1 spike misses the latency budget.

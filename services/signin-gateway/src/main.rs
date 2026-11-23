@@ -59,10 +59,12 @@ async fn main() {
         eprintln!("nexus-signin-gateway: {e}; refusing to start");
         std::process::exit(2)
     });
-    let listener = tokio::net::TcpListener::bind(&listen).await.unwrap_or_else(|e| {
-        eprintln!("nexus-signin-gateway: cannot listen on {listen}: {e}");
-        std::process::exit(2)
-    });
+    let listener = tokio::net::TcpListener::bind(&listen)
+        .await
+        .unwrap_or_else(|e| {
+            eprintln!("nexus-signin-gateway: cannot listen on {listen}: {e}");
+            std::process::exit(2)
+        });
     eprintln!("nexus-signin-gateway: listening on {listen}");
     tokio::select! {
         _ = gw.serve(listener) => {}

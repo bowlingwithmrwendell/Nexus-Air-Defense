@@ -241,9 +241,7 @@ fn check_card(
 ) -> Result<Card, CardRefusal> {
     match check_issuer_allowed(end_entity) {
         Ok(()) => {}
-        Err(IssuerRefusal::TestCaInProductionBuild) => {
-            return Err(CardRefusal::TestCaInProduction)
-        }
+        Err(IssuerRefusal::TestCaInProductionBuild) => return Err(CardRefusal::TestCaInProduction),
         Err(IssuerRefusal::Unreadable) => return Err(CardRefusal::Invalid),
     }
     let ee = CertificateDer::from(end_entity.to_vec());
@@ -251,7 +249,10 @@ fn check_card(
         .iter()
         .map(|c| CertificateDer::from(c.clone()))
         .collect();
-    let t = UnixTime::since_unix_epoch(now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default());
+    let t = UnixTime::since_unix_epoch(
+        now.duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default(),
+    );
     chain
         .verify_client_cert(&ee, &mids, t)
         .map_err(|e| match e {
@@ -263,9 +264,8 @@ fn check_card(
                 | CertificateError::ExpiredContext { .. }
                 | CertificateError::NotValidYet
                 | CertificateError::NotValidYetContext { .. } => CardRefusal::Expired,
-                CertificateError::InvalidPurpose | CertificateError::InvalidPurposeContext { .. } => {
-                    CardRefusal::NotACard
-                }
+                CertificateError::InvalidPurpose
+                | CertificateError::InvalidPurposeContext { .. } => CardRefusal::NotACard,
                 _ => CardRefusal::Invalid,
             },
             _ => CardRefusal::Invalid,
@@ -364,7 +364,14 @@ async fn handle_connection(
                 let mids: Vec<Vec<u8>> = rest.iter().map(|c| c.to_vec()).collect();
                 check_card(&shared.chain, ee, &mids, SystemTime::now()).map_err(|r| {
                     let (principal, serial) = names(ee);
-                    (r, Attempt { principal, serial, peer })
+                    (
+                        r,
+                        Attempt {
+                            principal,
+                            serial,
+                            peer,
+                        },
+                    )
                 })
             }
         }
@@ -510,7 +517,12 @@ async fn forward(
 }
 
 /// Turns Keycloak's answer into the client's answer and the attempt's audit record.
-fn decide(shared: &Shared, attempt: &Attempt, status: StatusCode, body: &[u8]) -> Response<Full<Bytes>> {
+fn decide(
+    shared: &Shared,
+    attempt: &Attempt,
+    status: StatusCode,
+    body: &[u8],
+) -> Response<Full<Bytes>> {
     let parsed: Option<Value> = serde_json::from_slice(body).ok();
     if status == StatusCode::OK {
         if let Some(Value::Object(mut obj)) = parsed {
@@ -519,8 +531,18 @@ fn decide(shared: &Shared, attempt: &Attempt, status: StatusCode, body: &[u8]) -
                 // passed on even if a misconfiguration produces one.
                 let stripped = obj.remove("refresh_token").is_some();
                 obj.remove("refresh_expires_in");
-                let indicators: &[&str] = if stripped { &["REFRESH_TOKEN_STRIPPED"] } else { &[] };
-                shared.record(attempt, "CARD_SIGN_IN", Decision::Allow, indicators, "TOKEN_ISSUED");
+                let indicators: &[&str] = if stripped {
+                    &["REFRESH_TOKEN_STRIPPED"]
+                } else {
+                    &[]
+                };
+                shared.record(
+                    attempt,
+                    "CARD_SIGN_IN",
+                    Decision::Allow,
+                    indicators,
+                    "TOKEN_ISSUED",
+                );
                 return json_response(StatusCode::OK, Value::Object(obj));
             }
         }
@@ -557,10 +579,20 @@ fn decide(shared: &Shared, attempt: &Attempt, status: StatusCode, body: &[u8]) -
     } else {
         ("KEYCLOAK_REFUSED", "SIGN_IN_REFUSED")
     };
-    shared.record(attempt, "CARD_SIGN_IN", Decision::Deny, &[indicator], response);
+    shared.record(
+        attempt,
+        "CARD_SIGN_IN",
+        Decision::Deny,
+        &[indicator],
+        response,
+    );
     // The client always gets a plain OAuth error, never Keycloak's HTML or its wording.
     refused(
-        if status.is_server_error() { StatusCode::BAD_GATEWAY } else { StatusCode::FORBIDDEN },
+        if status.is_server_error() {
+            StatusCode::BAD_GATEWAY
+        } else {
+            StatusCode::FORBIDDEN
+        },
         "sign-in refused",
     )
 }
@@ -594,7 +626,9 @@ fn pem(der: &[u8]) -> String {
 pub fn url_encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
             _ => format!("%{b:02X}"),
         })
         .collect()

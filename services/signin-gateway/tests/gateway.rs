@@ -66,7 +66,10 @@ async fn fake_keycloak(mode: Arc<Mutex<Mode>>, seen: Arc<Mutex<Seen>>) -> Socket
                             .iter()
                             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
                             .collect();
-                        seen.lock().unwrap().requests.push((req.uri().path().to_string(), headers));
+                        seen.lock()
+                            .unwrap()
+                            .requests
+                            .push((req.uri().path().to_string(), headers));
                         let m = mode.lock().unwrap().clone();
                         let (status, body, ct) = match m {
                             Mode::Token { refresh } => {
@@ -77,8 +80,16 @@ async fn fake_keycloak(mode: Arc<Mutex<Mode>>, seen: Arc<Mutex<Seen>>) -> Socket
                                 }
                                 (200, t.to_string(), "application/json")
                             }
-                            Mode::JsonError(e, d) => (400, json!({"error": e, "error_description": d}).to_string(), "application/json"),
-                            Mode::Html => (401, "<html><head><title>Sign in to nad</title></head></html>".into(), "text/html"),
+                            Mode::JsonError(e, d) => (
+                                400,
+                                json!({"error": e, "error_description": d}).to_string(),
+                                "application/json",
+                            ),
+                            Mode::Html => (
+                                401,
+                                "<html><head><title>Sign in to nad</title></head></html>".into(),
+                                "text/html",
+                            ),
                             Mode::Hang => {
                                 tokio::time::sleep(Duration::from_secs(30)).await;
                                 (200, "{}".into(), "application/json")
@@ -144,13 +155,23 @@ impl Fixture {
 
     /// Sends one HTTP request over TLS, with `card` as the client certificate if given.
     /// Returns (status, body), or None if the connection failed.
-    async fn send(&self, card: Option<&TestCert>, method: &str, path: &str, extra: &str) -> Option<(u16, String)> {
+    async fn send(
+        &self,
+        card: Option<&TestCert>,
+        method: &str,
+        path: &str,
+        extra: &str,
+    ) -> Option<(u16, String)> {
         let mut roots = rustls::RootCertStore::empty();
-        roots.add(CertificateDer::from(self.pki.ca.cert_der.clone())).unwrap();
-        let b = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots);
+        roots
+            .add(CertificateDer::from(self.pki.ca.cert_der.clone()))
+            .unwrap();
+        let b = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots);
         let cfg = match card {
             Some(c) => b
                 .with_client_auth_cert(
@@ -217,15 +238,24 @@ fn serial(c: &TestCert) -> String {
 #[tokio::test]
 async fn valid_card_gets_keycloaks_token_and_one_allow_record_with_name_and_serial() {
     let f = Fixture::start(Mode::Token { refresh: false }).await;
-    let (status, body) = f.send(Some(&f.pki.operator), "POST", TOKEN_PATH, "").await.unwrap();
+    let (status, body) = f
+        .send(Some(&f.pki.operator), "POST", TOKEN_PATH, "")
+        .await
+        .unwrap();
     assert_eq!(status, 200, "{body}");
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["access_token"], "aaa.bbb.ccc");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["access_token"],
+        "aaa.bbb.ccc"
+    );
     let a = f.audit(1).await;
     assert_eq!(a[0]["decision"], "ALLOW");
     assert_eq!(a[0]["automated_response_taken"], "TOKEN_ISSUED");
     assert_eq!(a[0]["actor"]["principal_id"], "Test Operator 01");
     assert_eq!(a[0]["actor"]["source_ip"], "127.0.0.1");
-    assert!(a[0]["resource"].as_str().unwrap().ends_with(&serial(&f.pki.operator)));
+    assert!(a[0]["resource"]
+        .as_str()
+        .unwrap()
+        .ends_with(&serial(&f.pki.operator)));
     // Keycloak got the card certificate from the gateway, URL-encoded PEM.
     let seen = f.seen.lock().unwrap();
     let headers = &seen.requests[0].1;
@@ -237,14 +267,31 @@ async fn valid_card_gets_keycloaks_token_and_one_allow_record_with_name_and_seri
 #[tokio::test]
 async fn injected_certificate_header_is_dropped_and_replaced_by_the_real_card() {
     let f = Fixture::start(Mode::Token { refresh: false }).await;
-    let forged = format!("{CERT_HEADER}: {}\r\nX-Forwarded-For: 10.6.6.6\r\n", url_encode(&f.pki.supervisor.cert_pem));
-    let (status, _) = f.send(Some(&f.pki.operator), "POST", TOKEN_PATH, &forged).await.unwrap();
+    let forged = format!(
+        "{CERT_HEADER}: {}\r\nX-Forwarded-For: 10.6.6.6\r\n",
+        url_encode(&f.pki.supervisor.cert_pem)
+    );
+    let (status, _) = f
+        .send(Some(&f.pki.operator), "POST", TOKEN_PATH, &forged)
+        .await
+        .unwrap();
     assert_eq!(status, 200);
-    let seen = f.seen.lock().unwrap();
-    let headers = &seen.requests[0].1;
-    let certs: Vec<_> = headers.iter().filter(|(k, _)| k == CERT_HEADER).map(|(_, v)| v).collect();
-    assert_eq!(certs, vec![&url_encode(&f.pki.operator.cert_pem)], "a client-supplied certificate header reached Keycloak");
-    let xff: Vec<_> = headers.iter().filter(|(k, _)| k == "x-forwarded-for").map(|(_, v)| v.as_str()).collect();
+    let headers = f.seen.lock().unwrap().requests[0].1.clone();
+    let certs: Vec<_> = headers
+        .iter()
+        .filter(|(k, _)| k == CERT_HEADER)
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(
+        certs,
+        vec![&url_encode(&f.pki.operator.cert_pem)],
+        "a client-supplied certificate header reached Keycloak"
+    );
+    let xff: Vec<_> = headers
+        .iter()
+        .filter(|(k, _)| k == "x-forwarded-for")
+        .map(|(_, v)| v.as_str())
+        .collect();
     assert_eq!(xff, vec!["127.0.0.1"]);
     f.audit(1).await;
 }
@@ -254,59 +301,112 @@ async fn no_card_is_refused_never_forwarded_and_audited() {
     let f = Fixture::start(Mode::Token { refresh: false }).await;
     let (status, body) = f.send(None, "POST", TOKEN_PATH, "").await.unwrap();
     assert_eq!(status, 401);
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"], "access_denied");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"],
+        "access_denied"
+    );
     let a = f.audit(1).await;
-    assert_eq!((a[0]["decision"].as_str(), a[0]["threat_indicators"][0].as_str()), (Some("DENY"), Some("CARD_CERT_MISSING")));
+    assert_eq!(
+        (
+            a[0]["decision"].as_str(),
+            a[0]["threat_indicators"][0].as_str()
+        ),
+        (Some("DENY"), Some("CARD_CERT_MISSING"))
+    );
     assert_eq!(f.forwarded(), 0);
 }
 
 #[tokio::test]
 async fn card_from_another_ca_is_refused_with_its_name_and_never_forwarded() {
     let f = Fixture::start(Mode::Token { refresh: false }).await;
-    let (status, _) = f.send(Some(&f.pki.wrong_issuer), "POST", TOKEN_PATH, "").await.unwrap();
+    let (status, _) = f
+        .send(Some(&f.pki.wrong_issuer), "POST", TOKEN_PATH, "")
+        .await
+        .unwrap();
     assert_eq!(status, 403);
     let a = f.audit(1).await;
     assert_eq!(a[0]["threat_indicators"][0], "CARD_CERT_WRONG_ISSUER");
-    assert_eq!(a[0]["actor"]["principal_id"], "Test Operator 03 (wrong issuer)");
-    assert!(a[0]["resource"].as_str().unwrap().ends_with(&serial(&f.pki.wrong_issuer)));
+    assert_eq!(
+        a[0]["actor"]["principal_id"],
+        "Test Operator 03 (wrong issuer)"
+    );
+    assert!(a[0]["resource"]
+        .as_str()
+        .unwrap()
+        .ends_with(&serial(&f.pki.wrong_issuer)));
     assert_eq!(f.forwarded(), 0);
 }
 
 #[tokio::test]
 async fn expired_card_is_refused_and_never_forwarded() {
     let f = Fixture::start(Mode::Token { refresh: false }).await;
-    let (status, _) = f.send(Some(&f.pki.expired), "POST", TOKEN_PATH, "").await.unwrap();
+    let (status, _) = f
+        .send(Some(&f.pki.expired), "POST", TOKEN_PATH, "")
+        .await
+        .unwrap();
     assert_eq!(status, 403);
-    assert_eq!(f.audit(1).await[0]["threat_indicators"][0], "CARD_CERT_EXPIRED");
+    assert_eq!(
+        f.audit(1).await[0]["threat_indicators"][0],
+        "CARD_CERT_EXPIRED"
+    );
     assert_eq!(f.forwarded(), 0);
 }
 
 #[tokio::test]
 async fn revoked_card_refused_by_keycloak_is_audited_as_revoked() {
-    let f = Fixture::start(Mode::JsonError("invalid_request", "Certificate's been revoked.")).await;
-    let (status, body) = f.send(Some(&f.pki.revoked), "POST", TOKEN_PATH, "").await.unwrap();
+    let f = Fixture::start(Mode::JsonError(
+        "invalid_request",
+        "Certificate's been revoked.",
+    ))
+    .await;
+    let (status, body) = f
+        .send(Some(&f.pki.revoked), "POST", TOKEN_PATH, "")
+        .await
+        .unwrap();
     assert_eq!(status, 403);
-    assert!(!body.contains("revoked"), "Keycloak's wording leaked to the client: {body}");
+    assert!(
+        !body.contains("revoked"),
+        "Keycloak's wording leaked to the client: {body}"
+    );
     let a = f.audit(1).await;
-    assert_eq!((a[0]["decision"].as_str(), a[0]["threat_indicators"][0].as_str()), (Some("DENY"), Some("CARD_CERT_REVOKED")));
+    assert_eq!(
+        (
+            a[0]["decision"].as_str(),
+            a[0]["threat_indicators"][0].as_str()
+        ),
+        (Some("DENY"), Some("CARD_CERT_REVOKED"))
+    );
 }
 
 #[tokio::test]
 async fn revocation_check_failure_is_audited_as_fail_closed() {
     let f = Fixture::start(Mode::JsonError("invalid_request", "OCSP check failed")).await;
-    let (status, _) = f.send(Some(&f.pki.operator), "POST", TOKEN_PATH, "").await.unwrap();
+    let (status, _) = f
+        .send(Some(&f.pki.operator), "POST", TOKEN_PATH, "")
+        .await
+        .unwrap();
     assert_eq!(status, 403);
     let a = f.audit(1).await;
     assert_eq!(a[0]["threat_indicators"][0], "REVOCATION_CHECK_FAILED");
-    assert_eq!(a[0]["automated_response_taken"], "SIGN_IN_REFUSED_FAIL_CLOSED");
+    assert_eq!(
+        a[0]["automated_response_taken"],
+        "SIGN_IN_REFUSED_FAIL_CLOSED"
+    );
 }
 
 #[tokio::test]
 async fn keycloak_html_denial_becomes_an_oauth_error_and_a_no_role_record() {
     let f = Fixture::start(Mode::Html).await;
-    let (status, body) = f.send(Some(&f.pki.operator), "POST", TOKEN_PATH, "").await.unwrap();
+    let (status, body) = f
+        .send(Some(&f.pki.operator), "POST", TOKEN_PATH, "")
+        .await
+        .unwrap();
     assert_eq!(status, 403);
-    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"], "access_denied", "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"],
+        "access_denied",
+        "{body}"
+    );
     assert_eq!(f.audit(1).await[0]["threat_indicators"][0], "NO_NAD_ROLE");
 }
 
@@ -318,42 +418,69 @@ async fn keycloak_down_fails_closed_with_503_and_a_record() {
         l.local_addr().unwrap()
     };
     let f = Fixture::start_with(Mode::Token { refresh: false }, Some(dead)).await;
-    let (status, _) = f.send(Some(&f.pki.operator), "POST", TOKEN_PATH, "").await.unwrap();
+    let (status, _) = f
+        .send(Some(&f.pki.operator), "POST", TOKEN_PATH, "")
+        .await
+        .unwrap();
     assert_eq!(status, 503);
     let a = f.audit(1).await;
     assert_eq!(a[0]["threat_indicators"][0], "KEYCLOAK_UNAVAILABLE");
-    assert_eq!(a[0]["automated_response_taken"], "SIGN_IN_REFUSED_FAIL_CLOSED");
+    assert_eq!(
+        a[0]["automated_response_taken"],
+        "SIGN_IN_REFUSED_FAIL_CLOSED"
+    );
 }
 
 #[tokio::test]
 async fn keycloak_hanging_fails_closed_within_the_timeout() {
     let f = Fixture::start(Mode::Hang).await;
     let t = Instant::now();
-    let (status, _) = f.send(Some(&f.pki.operator), "POST", TOKEN_PATH, "").await.unwrap();
+    let (status, _) = f
+        .send(Some(&f.pki.operator), "POST", TOKEN_PATH, "")
+        .await
+        .unwrap();
     assert_eq!(status, 503);
     assert!(t.elapsed() < Duration::from_secs(5));
-    assert_eq!(f.audit(1).await[0]["threat_indicators"][0], "KEYCLOAK_UNAVAILABLE");
+    assert_eq!(
+        f.audit(1).await[0]["threat_indicators"][0],
+        "KEYCLOAK_UNAVAILABLE"
+    );
 }
 
 #[tokio::test]
 async fn refresh_token_is_never_passed_on_even_if_keycloak_sends_one() {
     let f = Fixture::start(Mode::Token { refresh: true }).await;
-    let (status, body) = f.send(Some(&f.pki.operator), "POST", TOKEN_PATH, "").await.unwrap();
+    let (status, body) = f
+        .send(Some(&f.pki.operator), "POST", TOKEN_PATH, "")
+        .await
+        .unwrap();
     assert_eq!(status, 200);
     let v: Value = serde_json::from_str(&body).unwrap();
-    assert!(v.get("refresh_token").is_none() && v.get("refresh_expires_in").is_none(), "{body}");
-    assert_eq!(f.audit(1).await[0]["threat_indicators"][0], "REFRESH_TOKEN_STRIPPED");
+    assert!(
+        v.get("refresh_token").is_none() && v.get("refresh_expires_in").is_none(),
+        "{body}"
+    );
+    assert_eq!(
+        f.audit(1).await[0]["threat_indicators"][0],
+        "REFRESH_TOKEN_STRIPPED"
+    );
 }
 
 #[tokio::test]
 async fn other_paths_and_methods_are_refused_and_never_forwarded() {
     let f = Fixture::start(Mode::Token { refresh: false }).await;
-    for (m, p) in [("GET", TOKEN_PATH), ("POST", "/admin/realms/nad/users"), ("POST", "/realms/master/protocol/openid-connect/token")] {
+    for (m, p) in [
+        ("GET", TOKEN_PATH),
+        ("POST", "/admin/realms/nad/users"),
+        ("POST", "/realms/master/protocol/openid-connect/token"),
+    ] {
         let (status, _) = f.send(Some(&f.pki.operator), m, p, "").await.unwrap();
         assert_eq!(status, 404, "{m} {p}");
     }
     let a = f.audit(3).await;
-    assert!(a.iter().all(|e| e["threat_indicators"][0] == "PATH_NOT_ALLOWED"));
+    assert!(a
+        .iter()
+        .all(|e| e["threat_indicators"][0] == "PATH_NOT_ALLOWED"));
     assert_eq!(f.forwarded(), 0);
 }
 
@@ -361,7 +488,9 @@ async fn other_paths_and_methods_are_refused_and_never_forwarded() {
 async fn plain_text_and_aborted_handshakes_are_audited_too() {
     let f = Fixture::start(Mode::Token { refresh: false }).await;
     let mut tcp = TcpStream::connect(f.addr).await.unwrap();
-    tcp.write_all(b"POST /realms/nad/protocol/openid-connect/token HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+    tcp.write_all(b"POST /realms/nad/protocol/openid-connect/token HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
     let mut buf = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(3), tcp.read_to_end(&mut buf)).await;
     drop(tcp);

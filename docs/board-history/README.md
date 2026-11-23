@@ -6,6 +6,7 @@ Snapshots of the GitHub Project board ("Nexus Air Defense — Delivery") at each
 |---|---|
 | `sprint-board.jpg` | Kanban view, all six columns (Backlog → Done), stitched from full-resolution captures |
 | `backlog-hierarchy.jpg` | Epic → Feature → Sub-feature → Story tree with status and labels |
+| `sprint1-done.jpg` | (from Sprint 1) The board filtered to the sprint, showing every sprint item in its column |
 
 ## Log
 
@@ -13,3 +14,4 @@ Snapshots of the GitHub Project board ("Nexus Air Defense — Delivery") at each
 |---|---|---|---|
 | 2026-11-17 | `2026-11-17-sprint0-complete/` | **Sprint 0 complete.** Feature 0 (Platform Foundations) 7/7 Done; A-2 (no cached logins) pulled forward and Done; A-1 split into A-1a (8 pts) and A-1b (5 pts) | Ready 1 (A-1a) · In Dev 0 · Test 0 · Review 0 · **Done 10** · Backlog 18 |
 | 2026-11-17 | `2026-11-17-sprint0-close/` | **Sprint 0 closed** (Review + Retro in `docs/sprints/sprint-0.md`). Velocity 36 pts. Sprint 0 shortened to Nov 16–17; Sprint 1 Nov 18 – Dec 1; Sprint 2 Dec 2 – 15. A-1a moved to Sprint 1. Epic, Feature 1 and Sub-feature 1.2 set to In Development | Ready 1 (A-1a, Sprint 1) · **In Dev 3** (Epic, F1, 1.2) · Test 0 · Review 0 · Done 10 · Backlog 15 |
+| 2026-11-22 | `2026-11-22-sprint1-complete/` | **Sprint 1 complete** (Review + Retro in `docs/sprints/sprint-1.md`). All 6 stories Done: G-1, G-2, E-1, E-2, E-6, A-1a; velocity 26 pts; 16 task sub-issues closed. SP-1 aerodrome spike (#93) added to Backlog | Ready 0 · In Dev 3 (Epic, F1, 1.2) · Test 0 · Review 0 · **Done 38** · Backlog 26 |

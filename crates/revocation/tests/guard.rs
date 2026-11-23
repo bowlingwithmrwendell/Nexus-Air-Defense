@@ -292,6 +292,32 @@ fn authority_numbers_every_list_and_never_forgets_a_revocation() {
     );
 }
 
+#[test]
+fn core_public_key_is_read_correctly_bare_or_der_wrapped_for_every_key() {
+    // Regression (CI, PR #120): a bare point whose second byte is 0x3f looks like a DER length
+    // and was misread, about once in 256 keys. Find such keys on purpose, plus ordinary ones.
+    let (mut tricky, mut plain) = (0, 0);
+    while tricky < 3 || plain < 3 {
+        let key = Soft::new();
+        let bare = key.public();
+        let is_tricky = bare[1] == 0x3f;
+        if (is_tricky && tricky >= 3) || (!is_tricky && plain >= 3) {
+            continue;
+        }
+        *(if is_tricky { &mut tricky } else { &mut plain }) += 1;
+        let mut der = vec![0x04, bare.len() as u8];
+        der.extend_from_slice(&bare);
+        for encoded in [&bare, &der] {
+            let mut guard = RevocationGuard::new(encoded, "edge-01").unwrap();
+            let mut auth = RevocationAuthority::new(&key, MIN).unwrap();
+            assert_eq!(
+                guard.apply(&auth.sign_next(now()).unwrap(), now()).result,
+                Ok(1)
+            );
+        }
+    }
+}
+
 // ---- #104: acknowledgements ----
 
 #[test]

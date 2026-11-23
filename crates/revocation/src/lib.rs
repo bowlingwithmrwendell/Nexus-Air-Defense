@@ -233,8 +233,10 @@ impl RevocationGuard {
     /// `core_public_key`: the core's list key as [`KeyStore::public_key`] gives it (a DER
     /// OCTET STRING around the uncompressed point) or the bare SEC1 point.
     pub fn new(core_public_key: &[u8], edge_node: &str) -> Result<Self, String> {
+        // Only the exact DER form (OCTET STRING, length 65, holding an uncompressed point) is
+        // unwrapped. A bare point also starts with 0x04, so any looser test misreads some keys.
         let point = match core_public_key {
-            [0x04, len, rest @ ..] if usize::from(*len) == rest.len() => rest,
+            [0x04, 0x41, rest @ ..] if rest.len() == 65 && rest[0] == 0x04 => rest,
             p => p,
         };
         let core_key = VerifyingKey::from_sec1_bytes(point)

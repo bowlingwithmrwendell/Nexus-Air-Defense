@@ -111,9 +111,10 @@ make_card() { # user
   OPENSSL_CONF="$WORK/openssl-pkcs11.cnf" openssl req -new -provider pkcs11 -provider default \
     -key "pkcs11:token=card-$u;object=$u;type=private?pin-value=$CARD_PIN" \
     -subj "/O=$REALM_KRB/CN=$u" -out "$WORK/$u.csr"
-  docker cp "$WORK/$u.csr" "ipa:/tmp/$u.csr"
+  # The container's root is read-only; /tmp is a writable tmpfs. Stream files in and out.
+  docker exec -i ipa bash -c "cat > /tmp/$u.csr" < "$WORK/$u.csr"
   ipa_exec "ipa cert-request /tmp/$u.csr --principal=$u --certificate-out=/tmp/$u.pem >/dev/null"
-  docker cp "ipa:/tmp/$u.pem" "$WORK/$u.pem"
+  docker exec ipa cat "/tmp/$u.pem" > "$WORK/$u.pem"
   # Put the certificate on the card next to its key, like a PIV card.
   openssl x509 -in "$WORK/$u.pem" -outform der -out "$WORK/$u.der"
   pkcs11-tool --module "$SOFTHSM_MODULE" --token-label "card-$u" --login --pin "$CARD_PIN" \

@@ -43,10 +43,12 @@ ipa_exec() { docker exec -i ipa bash -c "echo '$ADMIN_PW' | kinit admin >/dev/nu
 start_ipa() {
   docker network create nad >/dev/null
   mkdir -p "$WORK/ipa-data"
-  # Flags per the FreeIPA container project: systemd inside, IPv6 on, writable /run and /tmp,
-  # and a TTY (the installer expects one).
+  # systemd runs inside the FreeIPA image. On a cgroup-v2 host it needs a writable cgroup tree:
+  # host cgroup namespace + /sys/fs/cgroup read-write. That weakens isolation, which is fine on a
+  # throwaway CI runner and is NOT how production runs FreeIPA (ADR-003: dedicated hosts).
   docker run -dt --name ipa -h ipa.$DOMAIN --network nad --network-alias ipa-ca.$DOMAIN \
     --read-only --tmpfs /run --tmpfs /tmp --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+    --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
     -v "$WORK/ipa-data:/data" "$IPA_IMAGE" \
     ipa-server-install -U -r "$REALM_KRB" -n "$DOMAIN" --no-ntp --no-host-dns \
       -a "$ADMIN_PW" -p "$DM_PW" >/dev/null

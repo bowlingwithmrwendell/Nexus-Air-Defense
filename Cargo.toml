@@ -8,6 +8,7 @@ members = [
     "crates/bus",
     "crates/keystore",
     "crates/posture",
+    "crates/revocation",
     "crates/signin",
     "crates/test-pki",
     "services/edge",

@@ -11,6 +11,7 @@ Nexus-Air-Defense/
 │   ├── bus/              Message bus client: NATS + JetStream over mutual TLS, edge leaf to core hub (E-3, ADR-002)
 │   ├── keystore/         Signing keys in a PKCS#11 key store, never in a file (E-2; SoftHSM2 now, YubiHSM later)
 │   ├── posture/          Device posture: TPM quotes, fresh nonces, PCR baseline (E-6; swtpm now, TPM 2.0 later)
+│   ├── revocation/       Revocation push: lists signed in the key store, applied at the edge ≤ 1 s, acknowledged (A-6)
 │   ├── signin/           Core card sign-in: card vs CA root, 15-min tokens from the key store, posture on every use (A-1a)
 │   └── test-pki/         TEST ONLY: throwaway CA, virtual cards, revocation list, made at test time (E-1)
 ├── services/

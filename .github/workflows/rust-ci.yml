@@ -107,6 +107,15 @@ jobs:
           SOFTHSM_USER_PIN: ${{ secrets.SOFTHSM_USER_PIN }}
         run: cargo test --workspace --locked
 
+      - name: Keep test evidence (A-6 story 28 revocation load test)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-evidence
+          path: target/evidence/
+          if-no-files-found: warn
+          retention-days: 90
+
       - name: Production setting refuses test CA certificates (E-1 story 58)
         # The workspace run above has the test-ca switch on (A-1a's tests need test cards).
         # Testing these two crates on their own runs them with the switch off, as in production.

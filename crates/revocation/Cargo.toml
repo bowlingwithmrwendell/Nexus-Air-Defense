@@ -1,0 +1,26 @@
+[package]
+name = "nexus-revocation"
+description = "Revocation push (A-6, #28; DD-01 §1): the core signs revocation lists in the key store and pushes them ahead of telemetry; the edge applies them within 1 s, ends revoked sessions and acknowledges."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexus-security.workspace = true
+nexus-keystore = { path = "../keystore" }
+nexus-bus = { path = "../bus" }
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+# A-6 (#28): the edge checks the core's list signature with a vetted library (R-2), the same
+# p256 already used for card proofs in A-1a. The edge never holds the core's private key.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+getrandom = "0.3"
+bytes = "1"
+nexus-schemas.workspace = true
+nexus-test-pki.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }

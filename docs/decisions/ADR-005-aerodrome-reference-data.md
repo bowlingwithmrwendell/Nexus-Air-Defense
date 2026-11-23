@@ -1,0 +1,95 @@
+# ADR-005 — US aerodrome reference data
+
+**Spike:** SP-1 (#93, task #116) · **Status:** PROPOSED — awaiting Product Owner review · **Date:** 2026-11-23
+**Depends on:** ADR-002 (NATS), E-2 (key store), A-6 (signed lists, refuse older) · **Rules applied:** free tools and data only · air-gapped · strict access by default · checked against FAA sources (G-2 R-1)
+
+## Why this exists
+
+Found as a blueprint gap on 2026-11-22: the blueprint never mentions airports or airfields, yet airspace surveillance needs them. A track "2 NM east of KDFW, descending" means something different from the same track in open country.
+
+## 1. Where is it used?
+
+| Use | Requirement | Runs at | Why it needs aerodromes |
+|---|---|---|---|
+| Incursion vectors (protected zones) | FR-2.1 | **Edge** and core | "Flag airspace incursion vectors" needs zones to flag against: airfields and their Class B/C/D airspace |
+| Console map layer and labels | FR-4.1 | Console (served by its edge or core) | Labels such as "near KDFW"; airfield symbols on the tactical display |
+| "Data out of date" alert | FR-4.2 | Console | A Caution when the 28-day cycle has expired (see 5) |
+| Track context (candidate) | FR-1.2 / FR-2.1 | Edge | Traffic climbing out of or descending into a known field is expected; the same profile elsewhere is not. **Not decided**: a candidate for the FR-2.1 stories |
+
+**So all three tiers need it, and the edge must hold its own copy.** FR-2.1 runs at the edge, and an edge can be cut off for 72 hours (Architecture 4.1). Seeing never stops, so the edge keeps its last good copy while isolated.
+
+## 2. Which identifiers?
+
+| Identifier | Role | Example: Dallas/Fort Worth International | Notes |
+|---|---|---|---|
+| **FAA location identifier (LID)** | **Primary key** | `DFW` | Every US facility in the FAA register has one, including heliports and small fields |
+| **ICAO code** | Second key | `KDFW` | Many small fields and heliports have none |
+| IATA code | **Display label only** | `DFW` | Only for fields with airline service; never used as a key |
+
+**Why the LID is the key, not ICAO:** it is the only code every US facility has. ICAO is kept for systems and messages that use it. IATA is never a key, because many fields have no IATA code and the official IATA list is a paid licence (budget rule).
+
+## 3. Which source?
+
+| Source | Cost / licence | Has | Verdict |
+|---|---|---|---|
+| **FAA NASR 28-day subscription** | Free; the FAA states all its digital products are public domain | Airports and other landing facilities (APT), class airspace (CSV and ESRI shapefiles), on a 28-day cycle, posted 28 days before the effective date; coordinates in NAD 83 | **Use: the authority for US data** |
+| OurAirports | Free; public domain, "no guarantee of accuracy" | Worldwide, includes IATA codes, updated daily | **Only for the IATA display label,** never for position or safety logic |
+| IATA code list | Paid licence | Official IATA codes | **No** (budget rule) |
+
+**Military airfields.** The FAA register records ownership, including military codes such as Air Force (MA) and Navy (MN), so military fields registered with the FAA come in through NASR. **Fields not registered with the FAA would need a military source. Product Owner question 3 below.**
+
+## 4. What fields?
+
+| Phase | Fields | NASR file |
+|---|---|---|
+| **1 (register)** | LID, ICAO, IATA label, name, facility type (airport, heliport, seaplane base…), civil or military ownership, reference-point latitude and longitude (NAD 83), elevation | APT (base file) |
+| **2 (zones)** | Class B, C, D airspace polygons with floor and ceiling | Class Airspace (shapefiles / CLS_ARSP) |
+| Later, if FR-2.1 needs it | Runway ends and headings (approach and departure corridors) | APT (runway files) |
+
+## 5. How does it reach the air-gapped network?
+
+```text
+ INTERNET SIDE (outside)                      AIR-GAPPED CORE                        EDGES
+ 1. download NASR cycle from faa.gov          4. import: check signature (key store),
+ 2. record SHA-256, build bundle                 cycle newer than held, dates valid    6. pushed on the security
+    {cycle, effective, expires, records}      5. two-person import, audit-logged          link, same checks as A-6
+ 3. sign bundle offline with the import key   ─────────────────────────────────────►  keep last good copy
+    ═══ removable media, checked in ═══►         refuse unsigned / altered / older        while isolated
+```
+
+- **The FAA does not sign NASR files.** Our trust starts at download: the files come from faa.gov over HTTPS, their SHA-256 is recorded, and the bundle is signed with **our import key** (key store, E-2) before it crosses the air gap.
+- **The core refuses** an unsigned, altered, older-cycle (rollback) or wrongly dated bundle, and logs every refusal in `security.audit.v1`. This is the same pattern as A-6 revocation lists, so it reuses that code and its tests.
+- **Who may import:** a person with a data-officer role, plus a supervisor co-sign (two-person rule, as in DD-01). **Product Owner question 2.**
+- **When a cycle expires** without a new import, the old data **stays in use** (seeing never stops) and every console shows a Caution, "Aeronautical data out of date — cycle 2026-11-26 expired". Each new cycle is posted 28 days before it takes effect, so a late import means someone missed four weeks of notice.
+
+## 6. Does a schema change?
+
+**`telemetry.track.v1` does not change.** It allows no extra fields, and "nearest aerodrome" can be worked out from the track's position whenever it is needed, so there is nothing to store on every track message.
+
+**A new schema is needed for the bundle:** `aero.reference.v1` (cycle, effective and expiry dates, records). It goes in `schemas/` beside the other three, the only copy, as today.
+
+## 7. How big is the build? (proposed stories)
+
+| # | Story | Points |
+|---|---|---|
+| R-1 | Aerodrome register: read the NASR APT CSV into `aero.reference.v1` (LID, ICAO, name, type, ownership, position, elevation); malformed or duplicate rows reported, never silently dropped | 5 |
+| R-2 | Signed import at the core: verify the signature, refuse unsigned, altered, older or wrongly dated bundles, two-person import, every decision audited | 5 |
+| R-3 | Push to edges on the security link; edge keeps its last good copy while isolated; Caution when the cycle expires | 3 |
+| R-4 | Class B/C/D airspace polygons into the bundle (phase 2) | 5 |
+| R-5 | IATA display labels from OurAirports, marked "display only" | 2 |
+| R-6 | Console airfield layer and "near KDFW" labels | 3 (with the Feature 4 console stories) |
+| | **Total** | **23** |
+
+Use in FR-2.1 incursion detection is sized with the FR-2.1 stories, which do not exist yet.
+
+## Draft blueprint wording (updated by this spike)
+
+> **FR-1.4 Aeronautical Reference Data**: Maintain an air-gapped register of every US aerodrome in the FAA NASR publication, keyed by FAA location identifier, with ICAO code as a second key and IATA code kept as a display label only. Load it through a signed, two-person import each 28-day cycle; the core and every edge refuse any unsigned, altered or older bundle. Each edge keeps its last good copy while isolated. When the current cycle expires without a new import, the last data stays in use and consoles raise a Caution "Aeronautical data out of date". Used by FR-2.1 (protected zones) and FR-4.1 (map layer and labels).
+
+## Product Owner review
+
+- [ ] **1. Approve the answers above** (LID as key, NASR as source, edge keeps a copy, no change to `telemetry.track.v1`), or note changes: ______
+- [ ] **2. Import rule:** data officer + supervisor co-sign (proposed), or another rule: ______
+- [ ] **3. Military fields not in NASR:** out of scope for now / need a military source (new spike)
+- [ ] **4. Blueprint wording:** approve the FR-1.4 text above. You add it to the Google Doc master first, then it goes into `Architecture.MD` (task #117)
+- [ ] **5. Stories R-1 to R-6:** create in the backlog as sized (task #117)

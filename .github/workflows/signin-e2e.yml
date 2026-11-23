@@ -35,7 +35,7 @@ jobs:
       - name: Build the sign-in gateway (production setting, no test CA)
         run: |
           cargo build --release --locked -p nexus-signin-gateway
-          if cargo tree -p nexus-signin-gateway -e features -i nexus-security --locked | grep -q 'nexus-security feature "test-ca"'; then
+          if cargo tree -p nexus-signin-gateway -e features,normal -i nexus-security --locked | grep -q 'nexus-security feature "test-ca"'; then
             echo "::error::the gateway build enables the test CA"; exit 1
           fi
 

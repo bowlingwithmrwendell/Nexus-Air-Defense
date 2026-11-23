@@ -149,8 +149,10 @@ make_rogue_card() {
     -subj "/CN=Rogue CA" -keyout "$WORK/rogue-ca.key" -out "$WORK/rogue-ca.pem" 2>/dev/null
   openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
     -subj "/O=$REALM_KRB/CN=op1" -keyout "$WORK/rogue.key" -out "$WORK/rogue.csr" 2>/dev/null
+  # A realistic card from another CA: X.509 v3 with the same uses as a real card.
+  printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n' > "$WORK/rogue.ext"
   openssl x509 -req -in "$WORK/rogue.csr" -CA "$WORK/rogue-ca.pem" -CAkey "$WORK/rogue-ca.key" \
-    -CAcreateserial -days 1 -out "$WORK/rogue.pem" 2>/dev/null
+    -CAcreateserial -days 1 -extfile "$WORK/rogue.ext" -out "$WORK/rogue.pem" 2>/dev/null
 }
 
 # ---------------------------------------------------------------- 3. Keycloak -----------
@@ -208,8 +210,10 @@ start_gateway() {
     -e NAD_GW_UPSTREAM="$kc_ip:8080" -e NAD_GW_UPSTREAM_HOST=localhost:8443 \
     -e NAD_GW_TOKEN_PATH=/realms/nad/protocol/openid-connect/token \
     "$GW_IMAGE" /gw/nexus-signin-gateway >/dev/null
+  # Wait for its "listening" line, not a test connection: the gateway audits every connection,
+  # a readiness probe included.
   for _ in $(seq 1 30); do
-    (exec 3<>/dev/tcp/127.0.0.1/8443) 2>/dev/null && { echo "gateway up"; return; }
+    docker logs gw 2>&1 >/dev/null | grep -q "listening on" && { echo "gateway up"; return; }
     sleep 1
   done
   docker logs gw 2>&1 | tail -30; echo "gateway did not start"; exit 1

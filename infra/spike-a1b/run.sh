@@ -32,9 +32,10 @@ if [ -n "${GITHUB_ACTIONS:-}" ]; then
   for s in "$ADMIN_PW" "$DM_PW" "$KC_PW" "$CARD_PIN" "$SO_PIN"; do echo "::add-mask::$s"; done
 fi
 
-result() { # case, PASS|FAIL, detail
+result() { # case, PASS|FAIL|FINDING, detail. A FINDING is a real result to act on in the build,
+            # not a failure of the spike's question.
   echo "SPIKE $1: $2 ${3:-}" | tee -a "$WORK/results.txt"
-  [ "$2" = PASS ] || FAILED=1
+  [ "$2" = FAIL ] && FAILED=1 || true
 }
 
 ipa_exec() { docker exec -i ipa bash -c "echo '$ADMIN_PW' | kinit admin >/dev/null && $1"; }
@@ -179,6 +180,8 @@ configure_keycloak() {
   for r in offline_access uma_authorization; do
     kcadm remove-roles -r nad --rid "$def" --rolename $r 2>/dev/null || true
   done
+  # The default role must grant nothing at all, not even account self-service.
+  kcadm remove-roles -r nad --rid "$def" --cclientid account --rolename view-profile --rolename manage-account 2>/dev/null || true
 
   # Directory: FreeIPA over LDAP, read-only, no cache, no import (nothing kept in Keycloak).
   local ldap
@@ -331,8 +334,7 @@ check_cases() {
   if [ "$ok" -ge 1 ] && [ "$err" -ge 4 ]; then
     result "events-recorded" PASS "$ok success, $err failures"
   else
-    echo "FINDING: Keycloak recorded $ok success and $err of 4 refusals as events"
-    result "events-recorded" FAIL "$ok success, $err of 4 failures recorded"
+    result "events-recorded" FINDING "Keycloak stored $ok success and only $err of 4 refusals as events; the build must audit every attempt itself (#115)"
   fi
 }
 

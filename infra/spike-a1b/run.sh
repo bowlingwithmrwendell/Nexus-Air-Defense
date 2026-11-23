@@ -159,7 +159,9 @@ start_keycloak() {
     -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD="$KC_PW" \
     -v "$WORK/kc-certs:/certs:ro" "$KC_IMAGE" start-dev \
     --https-certificate-file=/certs/kc.pem --https-certificate-key-file=/certs/kc.key \
-    --https-client-auth=request --truststore-paths=/certs/ipa-ca.pem --http-enabled=true >/dev/null
+    --https-client-auth=request --truststore-paths=/certs/ipa-ca.pem --http-enabled=true \
+    --spi-events-listener--jboss-logging--success-level=info --spi-events-listener--jboss-logging--error-level=warn \
+    --log-level=INFO,org.keycloak.authentication.authenticators.x509:DEBUG >/dev/null
   for _ in $(seq 1 60); do
     curl -sk https://localhost:8443/realms/master >/dev/null 2>&1 && { echo "Keycloak up"; return; }
     sleep 3
@@ -322,6 +324,13 @@ check_cases() {
   docker pause ipa >/dev/null
   expect_denied "directory-down-fails-closed" "$WORK/op1.pem" "$(card_key op1)"
   docker unpause ipa >/dev/null
+
+  # Follow-up question: does Keycloak's server log record every attempt, even the ones it stores
+  # no event for? (Its built-in "jboss-logging" event listener logs events; the X.509 authenticator
+  # logs its own refusals.) One line per attempt we made: op1 ok, nogroup1, rogue, revoked1, down.
+  echo "--- Keycloak log lines about sign-in attempts"
+  docker logs kc 2>&1 | grep -iE "type=\"?LOGIN|x509|x\.509|certificate|ocsp|revoked|access_denied" \
+    | grep -viE "Initializing|Truststore|feature|profile|listening" | cut -c1-260 | tail -40 || true
 
   # Audit: Keycloak recorded the successes and failures.
   local ev

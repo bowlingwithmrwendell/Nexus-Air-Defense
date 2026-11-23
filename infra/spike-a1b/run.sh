@@ -79,6 +79,21 @@ setup_ipa_users() {
             ipa user-add nogroup1 --first=No --last=Group >/dev/null
             ipa user-add revoked1 --first=Revoked --last=Operator >/dev/null
             ipa group-add-member nad-operators --users=revoked1 >/dev/null"
+  # FINDING: FreeIPA's default profile (caIPAserviceCert) accepts RSA keys only, but NAD cards
+  # are P-256 (ADR-003; A-1a refuses other card keys). Add a card profile for P-256 keys, copied
+  # from the default with only the key-type constraint changed, and allow it for users.
+  ipa_exec "ipa certprofile-show caIPAserviceCert --out=/tmp/base.cfg >/dev/null
+            sed -e 's/^profileId=.*/profileId=nadCardP256/' \
+                -e 's/^desc=.*/desc=NAD smart card, P-256/' \
+                -e 's/^name=.*/name=NAD smart card P-256/' \
+                -e 's/constraint.params.keyType=.*/constraint.params.keyType=EC/' \
+                -e 's/constraint.params.keyParameters=.*/constraint.params.keyParameters=nistp256/' \
+                /tmp/base.cfg > /tmp/card.cfg
+            grep -E 'keyType|keyParameters|profileId' /tmp/card.cfg
+            ipa certprofile-import nadCardP256 --file=/tmp/card.cfg --desc='NAD smart card, P-256' --store=TRUE >/dev/null
+            ipa caacl-add nadCardUsers --usercat=all >/dev/null
+            ipa caacl-add-profile nadCardUsers --certprofiles=nadCardP256 >/dev/null
+            ipa caacl-add-ca nadCardUsers --cas=ipa >/dev/null"
   docker exec ipa cat /etc/ipa/ca.crt > "$WORK/ipa-ca.pem"
 }
 
@@ -113,7 +128,7 @@ make_card() { # user
     -subj "/O=$REALM_KRB/CN=$u" -out "$WORK/$u.csr"
   # The container's root is read-only; /tmp is a writable tmpfs. Stream files in and out.
   docker exec -i ipa bash -c "cat > /tmp/$u.csr" < "$WORK/$u.csr"
-  ipa_exec "ipa cert-request /tmp/$u.csr --principal=$u --certificate-out=/tmp/$u.pem >/dev/null"
+  ipa_exec "ipa cert-request /tmp/$u.csr --principal=$u --profile-id=nadCardP256 --certificate-out=/tmp/$u.pem >/dev/null"
   docker exec ipa cat "/tmp/$u.pem" > "$WORK/$u.pem"
   # Put the certificate on the card next to its key, like a PIV card.
   openssl x509 -in "$WORK/$u.pem" -outform der -out "$WORK/$u.der"

@@ -8,6 +8,7 @@ Nexus-Air-Defense/
 ├── crates/
 │   ├── schemas/          Embeds schemas/ into every Rust service
 │   ├── security/         mTLS, PKCS#11 card checks, audit events (Feature 1)
+│   ├── bus/              Message bus client: NATS + JetStream over mutual TLS, edge leaf to core hub (E-3, ADR-002)
 │   ├── keystore/         Signing keys in a PKCS#11 key store, never in a file (E-2; SoftHSM2 now, YubiHSM later)
 │   ├── posture/          Device posture: TPM quotes, fresh nonces, PCR baseline (E-6; swtpm now, TPM 2.0 later)
 │   ├── signin/           Core card sign-in: card vs CA root, 15-min tokens from the key store, posture on every use (A-1a)

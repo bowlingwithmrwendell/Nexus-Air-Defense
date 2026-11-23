@@ -267,3 +267,34 @@ fn production_check_still_allows_a_certificate_from_another_ca() {
     let cert = params.self_signed(&key).unwrap();
     assert_eq!(issuer::check_issuer_allowed(cert.der()), Ok(()));
 }
+
+// ---- E-3 (#62): service certificates for the NATS hub and leaf ----
+
+#[test]
+fn service_certificate_is_signed_by_the_test_ca_for_localhost_and_both_tls_sides() {
+    let pki = TestPki::generate().unwrap();
+    let svc = pki.issue_service_cert("hub", "core-hub").unwrap();
+    let cert = parse(&svc);
+    assert!(signed_by(&cert, &parse(&pki.ca)));
+    assert!(cert.validity().is_valid());
+    assert!(!cert.is_ca());
+    let eku = cert.extended_key_usage().unwrap().expect("EKU").value;
+    assert!(eku.server_auth && eku.client_auth);
+    let san = cert.subject_alternative_name().unwrap().expect("SAN").value;
+    use x509_parser::extensions::GeneralName;
+    assert!(san
+        .general_names
+        .iter()
+        .any(|n| matches!(n, GeneralName::DNSName("localhost"))));
+    assert!(san
+        .general_names
+        .iter()
+        .any(|n| matches!(n, GeneralName::IPAddress(ip) if *ip == [127, 0, 0, 1])));
+    // Like every test-CA certificate, a production build refuses it.
+    if !issuer::test_ca_accepted() {
+        assert_eq!(
+            issuer::check_issuer_allowed(&svc.cert_der),
+            Err(IssuerRefusal::TestCaInProductionBuild)
+        );
+    }
+}

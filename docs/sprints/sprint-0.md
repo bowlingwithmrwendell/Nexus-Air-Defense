@@ -70,7 +70,7 @@ Stand up the platform every later feature builds on (languages, message bus, ide
 
 ## Sprint 1 (proposed, for Sprint Planning)
 
-**Dates:** Nov 18 – Dec 1, 2026 · **Proposed goal:** operators sign in with a hardware card and get tokens that last 15 minutes or less.
+**Dates:** Nov 17 – Nov 30, 2026 *(corrected Nov 22 to match the board's Sprint field; first written as Nov 18 – Dec 1)* · **Proposed goal:** operators sign in with a hardware card and get tokens that last 15 minutes or less.
 
 | Candidate | Points | Status |
 |---|---|---|

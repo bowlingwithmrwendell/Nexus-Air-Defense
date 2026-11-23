@@ -1,9 +1,9 @@
 # Sprint 1 — Review and Retrospective
 
-**Sprint:** 1 (Secure Operator Access: card sign-in) · **Dates:** Nov 18 – Dec 1, 2026 as planned in `sprint-0.md`; all committed work Done Nov 22 · **Status:** READY TO CLOSE (Product Owner decision)
+**Sprint:** 1 (Secure Operator Access: card sign-in) · **Dates:** Nov 17 – Nov 30, 2026 (closed early, Nov 22; all committed work Done) · **Status:** CLOSED
 **Product Owner / Scrum Master:** Wendell Killette · **Board:** Nexus Air Defense — Delivery
 
-> **Date check for the Product Owner:** the board's Sprint field shows Sprint 1 as Nov 17 – Nov 30, while `sprint-0.md` and the board-history log say Nov 18 – Dec 1. Confirm one and correct the other.
+> **Dates corrected at close (Product Owner, Nov 22):** the board's Sprint field (Nov 17 – Nov 30) is the record. `sprint-0.md` and the board-history log had said Nov 18 – Dec 1 and now say so with a correction note. Sprint 2 is Dec 1 – Dec 14.
 
 ## Sprint goal
 
@@ -88,15 +88,15 @@ Also merged during the sprint: #49 (board-history snapshots for Sprint 0, closin
 
 ### Actions for Sprint 2
 
-1. Confirm the Sprint 1 dates (see the date check above).
-2. Move Sub-feature 1.1 (#15) and Feature 5 (#51) to In Development; decide on automating parent status.
+1. ~~Confirm the Sprint 1 dates~~ Done at close: Nov 17 – Nov 30 (board).
+2. ~~Move Sub-feature 1.1 (#15) and Feature 5 (#51) to In Development~~ Done at close. Still open: decide on automating parent status.
 3. When parallel PRs touch shared files, state the merge order up front.
 4. Keep listing task sub-issues in every PR's "Closes" line.
 5. Capture the board at every milestone (`docs/board-history/`). Done for this close.
 
 ## Sprint 2 (proposed, for Sprint Planning)
 
-**Proposed goal (Product Owner to set):** the edge honours core sign-in. Core tokens are checked at the edge over an mTLS message bus, and revocations reach a connected edge ahead of telemetry.
+**Dates:** Dec 1 – Dec 14, 2026 · **Proposed goal (Product Owner to set):** the edge honours core sign-in. Core tokens are checked at the edge over an mTLS message bus, and revocations reach a connected edge ahead of telemetry.
 
 | Candidate | Why now | Status |
 |---|---|---|
@@ -111,4 +111,4 @@ Points, final scope and the goal are set by the Product Owner at Sprint Planning
 
 ## Board at close
 
-See `docs/board-history/2026-11-22-sprint1-complete/`.
+See `docs/board-history/2026-11-22-sprint1-complete/` (images). At close, after the two parent cards moved: Ready 0 · In Dev 5 · Test 0 · Review 0 · Done 38 · Backlog 24 (counts only; see the board-history log).

@@ -1,0 +1,48 @@
+# A-1b spike (#112): Keycloak X.509 sign-in with a FreeIPA certificate on a SoftHSM2 virtual card.
+# Separate from rust-ci so normal pull requests stay fast. Runs on a free GitHub runner ($0).
+name: a1b-spike
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [a1b-keycloak-freeipa]
+    paths:
+      - infra/spike-a1b/**
+      - .github/workflows/a1b-spike.yml
+
+permissions:
+  contents: read
+
+jobs:
+  spike:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install virtual-card tools (SoftHSM2, OpenSC, OpenSSL PKCS#11 provider; free)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq softhsm2 opensc pkcs11-provider
+
+      - name: Run the spike
+        env:
+          WORK: ${{ runner.temp }}/a1b
+        run: |
+          mkdir -p "$WORK"
+          bash infra/spike-a1b/run.sh
+
+      - name: Keep results and logs
+        if: always()
+        run: |
+          mkdir -p evidence
+          cp "${{ runner.temp }}/a1b/results.txt" "${{ runner.temp }}/a1b/images.txt" "${{ runner.temp }}/a1b/keycloak-events.csv" evidence/ 2>/dev/null || true
+          docker logs kc > evidence/keycloak.log 2>&1 || true
+          docker logs ipa 2>&1 | tail -300 > evidence/freeipa-tail.log || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: a1b-spike-evidence
+          path: evidence/
+          retention-days: 90

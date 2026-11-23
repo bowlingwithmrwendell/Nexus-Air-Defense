@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# A-1b spike (#112): Keycloak X.509 sign-in with a FreeIPA-issued certificate whose private key
+# lives on a SoftHSM2 virtual card. Runs on a free GitHub runner with Docker ($0).
+#
+#  runner (operator's desk)            docker network "nad"
+#  ┌─────────────────────────┐        ┌──────────────────────────────┐
+#  │ SoftHSM2 "card-op1"     │  mTLS  │ Keycloak  realm nad          │  LDAP + OCSP
+#  │  key never leaves card  │ ─────► │  X509 direct grant, ≤15 min  │ ──────────► FreeIPA (ipa.nad.test)
+#  │ client: openssl/curl    │        │  deny if not in a NAD group  │             users, groups, CA
+#  └─────────────────────────┘        └──────────────────────────────┘
+#
+# Every result is printed as "SPIKE <case>: PASS|FAIL <detail>". Exit code is non-zero if the
+# main question (sign-in works with a FreeIPA card) fails; the refusal cases are reported for
+# the write-up and also fail the run if any refusal is let through.
+#
+# All passwords and PINs are random, generated per run, never printed, and thrown away with the
+# runner. No real data.
+set -euo pipefail
+
+WORK="${WORK:-$(mktemp -d)}"
+IPA_IMAGE="${IPA_IMAGE:-quay.io/freeipa/freeipa-server:almalinux-9}"
+KC_IMAGE="${KC_IMAGE:-quay.io/keycloak/keycloak:26.8.1}"
+DOMAIN=nad.test
+REALM_KRB=NAD.TEST
+BASE_DN="dc=nad,dc=test"
+SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so
+FAILED=0
+
+rand() { openssl rand -hex 16; }
+ADMIN_PW="$(rand)"; DM_PW="$(rand)"; KC_PW="$(rand)"; CARD_PIN="$(rand | cut -c1-8)"; SO_PIN="$(rand | cut -c1-8)"
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+  for s in "$ADMIN_PW" "$DM_PW" "$KC_PW" "$CARD_PIN" "$SO_PIN"; do echo "::add-mask::$s"; done
+fi
+
+result() { # case, PASS|FAIL, detail
+  echo "SPIKE $1: $2 ${3:-}" | tee -a "$WORK/results.txt"
+  [ "$2" = PASS ] || FAILED=1
+}
+
+ipa_exec() { docker exec -i ipa bash -c "echo '$ADMIN_PW' | kinit admin >/dev/null && $1"; }
+
+# ---------------------------------------------------------------- 1. FreeIPA ------------
+start_ipa() {
+  docker network create nad >/dev/null
+  mkdir -p "$WORK/ipa-data"
+  docker run -d --name ipa -h ipa.$DOMAIN --network nad --network-alias ipa-ca.$DOMAIN \
+    --read-only --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+    -v "$WORK/ipa-data:/data:Z" "$IPA_IMAGE" \
+    ipa-server-install -U -r "$REALM_KRB" -n "$DOMAIN" --no-ntp --no-host-dns \
+      -a "$ADMIN_PW" -p "$DM_PW" >/dev/null
+  echo "waiting for FreeIPA install (several minutes)…"
+  for _ in $(seq 1 180); do
+    if docker logs ipa 2>&1 | grep -q "FreeIPA server configured."; then echo "FreeIPA up"; return; fi
+    if [ "$(docker inspect -f '{{.State.Running}}' ipa)" != true ]; then
+      docker logs ipa 2>&1 | tail -60; echo "FreeIPA container stopped"; exit 1
+    fi
+    sleep 10
+  done
+  docker logs ipa 2>&1 | tail -60; echo "FreeIPA install timed out"; exit 1
+}
+
+setup_ipa_users() {
+  ipa_exec "ipa group-add nad-operators --desc='NAD operators' >/dev/null
+            ipa user-add op1 --first=Test --last=Operator >/dev/null
+            ipa group-add-member nad-operators --users=op1 >/dev/null
+            ipa user-add nogroup1 --first=No --last=Group >/dev/null
+            ipa user-add revoked1 --first=Revoked --last=Operator >/dev/null
+            ipa group-add-member nad-operators --users=revoked1 >/dev/null"
+  docker exec ipa cat /etc/ipa/ca.crt > "$WORK/ipa-ca.pem"
+}
+
+# ---------------------------------------------------------------- 2. virtual cards ------
+export SOFTHSM2_CONF="$WORK/softhsm2.conf"
+mkdir -p "$WORK/tokens"
+printf 'directories.tokendir = %s/tokens\nobjectstore.backend = file\n' "$WORK" > "$SOFTHSM2_CONF"
+cat > "$WORK/openssl-pkcs11.cnf" <<EOF
+openssl_conf = openssl_init
+[openssl_init]
+providers = provider_sect
+[provider_sect]
+default = default_sect
+pkcs11 = pkcs11_sect
+[default_sect]
+activate = 1
+[pkcs11_sect]
+module = /usr/lib/x86_64-linux-gnu/ossl-modules/pkcs11.so
+pkcs11-module-path = $SOFTHSM_MODULE
+activate = 1
+EOF
+
+# Makes a card for a user, gets FreeIPA to certify the card's key. The private key is generated
+# inside the card and never exported.
+make_card() { # user
+  local u=$1
+  softhsm2-util --init-token --free --label "card-$u" --pin "$CARD_PIN" --so-pin "$SO_PIN" >/dev/null
+  pkcs11-tool --module "$SOFTHSM_MODULE" --token-label "card-$u" --login --pin "$CARD_PIN" \
+    --keypairgen --key-type EC:prime256v1 --label "$u" --id 01 >/dev/null
+  OPENSSL_CONF="$WORK/openssl-pkcs11.cnf" openssl req -new -provider pkcs11 -provider default \
+    -key "pkcs11:token=card-$u;object=$u;type=private?pin-value=$CARD_PIN" \
+    -subj "/O=$REALM_KRB/CN=$u" -out "$WORK/$u.csr"
+  docker cp "$WORK/$u.csr" "ipa:/tmp/$u.csr"
+  ipa_exec "ipa cert-request /tmp/$u.csr --principal=$u --certificate-out=/tmp/$u.pem >/dev/null"
+  docker cp "ipa:/tmp/$u.pem" "$WORK/$u.pem"
+  # Put the certificate on the card next to its key, like a PIV card.
+  openssl x509 -in "$WORK/$u.pem" -outform der -out "$WORK/$u.der"
+  pkcs11-tool --module "$SOFTHSM_MODULE" --token-label "card-$u" --login --pin "$CARD_PIN" \
+    --write-object "$WORK/$u.der" --type cert --label "$u" --id 01 >/dev/null
+}
+
+# A card from a CA nobody trusts (the attacker's). Its key may as well be a file.
+make_rogue_card() {
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj "/CN=Rogue CA" -keyout "$WORK/rogue-ca.key" -out "$WORK/rogue-ca.pem" 2>/dev/null
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -subj "/O=$REALM_KRB/CN=op1" -keyout "$WORK/rogue.key" -out "$WORK/rogue.csr" 2>/dev/null
+  openssl x509 -req -in "$WORK/rogue.csr" -CA "$WORK/rogue-ca.pem" -CAkey "$WORK/rogue-ca.key" \
+    -CAcreateserial -days 1 -out "$WORK/rogue.pem" 2>/dev/null
+}
+
+# ---------------------------------------------------------------- 3. Keycloak -----------
+start_keycloak() {
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 \
+    -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" \
+    -keyout "$WORK/kc.key" -out "$WORK/kc.pem" 2>/dev/null
+  mkdir -p "$WORK/kc-certs"
+  cp "$WORK/kc.pem" "$WORK/kc.key" "$WORK/ipa-ca.pem" "$WORK/kc-certs/"
+  chmod 644 "$WORK/kc-certs/"*
+  docker run -d --name kc --network nad -p 8443:8443 \
+    -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD="$KC_PW" \
+    -v "$WORK/kc-certs:/certs:ro" "$KC_IMAGE" start-dev \
+    --https-certificate-file=/certs/kc.pem --https-certificate-key-file=/certs/kc.key \
+    --https-client-auth=request --truststore-paths=/certs/ipa-ca.pem --http-enabled=true >/dev/null
+  for _ in $(seq 1 60); do
+    curl -sk https://localhost:8443/realms/master >/dev/null 2>&1 && { echo "Keycloak up"; return; }
+    sleep 3
+  done
+  docker logs kc 2>&1 | tail -60; echo "Keycloak did not start"; exit 1
+}
+
+kcadm() { docker exec -i kc /opt/keycloak/bin/kcadm.sh "$@"; }
+
+configure_keycloak() {
+  kcadm config credentials --server http://localhost:8080 --realm master --user admin --password "$KC_PW" >/dev/null
+  # Realm: access tokens 15 minutes; nothing granted by default.
+  kcadm create realms -s realm=nad -s enabled=true -s accessTokenLifespan=900 \
+    -s eventsEnabled=true -s 'enabledEventTypes=["LOGIN","LOGIN_ERROR"]' -s eventsExpiration=86400 >/dev/null
+  for r in operator nad-access; do kcadm create roles -r nad -s name=$r >/dev/null; done
+  local def
+  def=$(kcadm get roles/default-roles-nad -r nad --fields id --format csv --noquotes)
+  for r in offline_access uma_authorization; do
+    kcadm remove-roles -r nad --rid "$def" --rolename $r 2>/dev/null || true
+  done
+
+  # Directory: FreeIPA over LDAP, read-only, no cache, no import (nothing kept in Keycloak).
+  local ldap
+  ldap=$(kcadm create components -r nad -i -s name=freeipa -s providerId=ldap \
+    -s providerType=org.keycloak.storage.UserStorageProvider \
+    -s 'config.vendor=["rhds"]' -s 'config.connectionUrl=["ldap://ipa.'$DOMAIN'"]' \
+    -s 'config.usersDn=["cn=users,cn=accounts,'$BASE_DN'"]' \
+    -s 'config.bindDn=["uid=admin,cn=users,cn=accounts,'$BASE_DN'"]' \
+    -s 'config.bindCredential=["'"$ADMIN_PW"'"]' -s 'config.authType=["simple"]' \
+    -s 'config.usernameLDAPAttribute=["uid"]' -s 'config.rdnLDAPAttribute=["uid"]' \
+    -s 'config.uuidLDAPAttribute=["ipaUniqueID"]' \
+    -s 'config.userObjectClasses=["inetOrgPerson, organizationalPerson"]' \
+    -s 'config.editMode=["READ_ONLY"]' -s 'config.cachePolicy=["NO_CACHE"]' \
+    -s 'config.importEnabled=["false"]' -s 'config.searchScope=["1"]' -s 'config.enabled=["true"]')
+  local gm
+  gm=$(kcadm create components -r nad -i -s name=groups -s providerId=group-ldap-mapper \
+    -s providerType=org.keycloak.storage.ldap.mappers.LDAPStorageMapper -s parentId="$ldap" \
+    -s 'config."groups.dn"=["cn=groups,cn=accounts,'$BASE_DN'"]' \
+    -s 'config."group.name.ldap.attribute"=["cn"]' -s 'config."group.object.classes"=["groupOfNames"]' \
+    -s 'config."membership.ldap.attribute"=["member"]' -s 'config."membership.attribute.type"=["DN"]' \
+    -s 'config."membership.user.ldap.attribute"=["uid"]' -s 'config.mode=["READ_ONLY"]' \
+    -s 'config."user.roles.retrieve.strategy"=["LOAD_GROUPS_BY_MEMBER_ATTRIBUTE"]' \
+    -s 'config."preserve.group.inheritance"=["false"]')
+  kcadm create "user-storage/$ldap/mappers/$gm/sync?direction=fedToKeycloak" -r nad >/dev/null
+  local gid
+  gid=$(kcadm get groups -r nad -q search=nad-operators --fields id --format csv --noquotes | head -1)
+  kcadm add-roles -r nad --gid "$gid" --rolename operator --rolename nad-access
+
+  # Client: public, direct grant only, no refresh tokens, no offline access.
+  kcadm create clients -r nad -s clientId=nad-console -s publicClient=true \
+    -s directAccessGrantsEnabled=true -s standardFlowEnabled=false \
+    -s 'attributes."use.refresh.tokens"=false' -s 'optionalClientScopes=[]' >/dev/null
+
+  # Flow: X.509 card check, then deny anyone without nad-access (no default role).
+  kcadm create authentication/flows -r nad -s alias=nad-card -s providerId=basic-flow \
+    -s topLevel=true -s builtIn=false >/dev/null
+  kcadm create authentication/flows/nad-card/executions/execution -r nad -s provider=direct-grant-auth-x509-username >/dev/null
+  kcadm create authentication/flows/nad-card/executions/flow -r nad -s alias=nad-card-gate -s type=basic-flow >/dev/null
+  kcadm create authentication/flows/nad-card-gate/executions/execution -r nad -s provider=conditional-user-role >/dev/null
+  kcadm create authentication/flows/nad-card-gate/executions/execution -r nad -s provider=deny-access-authenticator >/dev/null
+  local ex
+  ex=$(kcadm get authentication/flows/nad-card/executions -r nad)
+  set_req() { # displayName-substring requirement
+    local id
+    id=$(echo "$ex" | python3 -c "import json,sys;print(next(e['id'] for e in json.load(sys.stdin) if '$1' in (e.get('displayName','')+e.get('providerId',''))))")
+    kcadm update authentication/flows/nad-card/executions -r nad -b "{\"id\":\"$id\",\"requirement\":\"$2\"}" >/dev/null
+    echo "$id"
+  }
+  local x509 cond
+  x509=$(set_req direct-grant-auth-x509-username REQUIRED)
+  set_req nad-card-gate CONDITIONAL >/dev/null
+  cond=$(set_req conditional-user-role REQUIRED)
+  set_req deny-access-authenticator REQUIRED >/dev/null
+  kcadm create "authentication/executions/$cond/config" -r nad -s alias=no-nad-role \
+    -s 'config={"condUserRole":"nad-access","negate":"true"}' >/dev/null
+  kcadm create "authentication/executions/$x509/config" -r nad -s alias=nad-x509 -s 'config={
+    "x509-cert-auth.mapping-source-selection":"Match SubjectDN using regular expression",
+    "x509-cert-auth.regular-expression":"CN=(.*?)(?:,|$)",
+    "x509-cert-auth.mapper-selection":"Username or Email",
+    "x509-cert-auth.timestamp-validation-enabled":"true",
+    "x509-cert-auth.crl-checking-enabled":"false",
+    "x509-cert-auth.ocsp-checking-enabled":"true",
+    "x509-cert-auth.ocsp-fail-open":"false",
+    "x509-cert-auth.ocsp-responder-uri":"http://ipa-ca.'$DOMAIN'/ca/ocsp",
+    "x509-cert-auth.extendedkeyusage":"1.3.6.1.5.5.7.3.2"}' >/dev/null
+  local cid
+  cid=$(kcadm get clients -r nad -q clientId=nad-console --fields id --format csv --noquotes)
+  local flow
+  flow=$(kcadm get authentication/flows -r nad | python3 -c "import json,sys;print(next(f['id'] for f in json.load(sys.stdin) if f['alias']=='nad-card'))")
+  kcadm update "clients/$cid" -r nad -s "authenticationFlowBindingOverrides.direct_grant=$flow"
+}
+
+# ---------------------------------------------------------------- 4. sign in ------------
+# Asks for a token with a client certificate. Card keys stay on the card: openssl uses the pkcs11
+# provider, and the HTTP request goes through s_client so no tool needs the key as a file.
+token_with() { # cert-file key-uri-or-file -> prints HTTP response body
+  local body="grant_type=password&client_id=nad-console"
+  local req
+  req=$(printf 'POST /realms/nad/protocol/openid-connect/token HTTP/1.1\r\nHost: localhost:8443\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' "${#body}" "$body")
+  printf '%s' "$req" | OPENSSL_CONF="$WORK/openssl-pkcs11.cnf" timeout 20 openssl s_client -quiet \
+    -provider pkcs11 -provider default -connect localhost:8443 -servername localhost \
+    -CAfile "$WORK/kc.pem" -cert "$1" -key "$2" 2>/dev/null | sed -n '/^\r\{0,1\}$/,$p' | tr -d '\r' | tail -n +2
+}
+card_key() { echo "pkcs11:token=card-$1;object=$1;type=private?pin-value=$CARD_PIN"; }
+claims() { python3 -c "import json,sys,base64;t=json.load(sys.stdin)['access_token'].split('.')[1];t+='='*(-len(t)%4);print(json.dumps(json.loads(base64.urlsafe_b64decode(t))))"; }
+
+check_cases() {
+  # Main question: a FreeIPA card in nad-operators signs in.
+  local resp
+  resp=$(token_with "$WORK/op1.pem" "$(card_key op1)")
+  if echo "$resp" | grep -q '"access_token"'; then
+    local c; c=$(echo "$resp" | claims)
+    result "card-sign-in" PASS "op1 got a token"
+    local roles; roles=$(echo "$c" | python3 -c "import json,sys;print(sorted(set(json.load(sys.stdin).get('realm_access',{}).get('roles',[]))))")
+    [ "$roles" = "['nad-access', 'operator']" ] && result "operator-role-only" PASS "$roles" || result "operator-role-only" FAIL "$roles"
+    local life; life=$(echo "$c" | python3 -c "import json,sys;c=json.load(sys.stdin);print(c['exp']-c['iat'])")
+    [ "$life" -le 900 ] && result "token-15-min" PASS "${life}s" || result "token-15-min" FAIL "${life}s"
+    echo "$resp" | grep -q '"refresh_token"' && result "no-refresh-token" FAIL || result "no-refresh-token" PASS
+  else
+    result "card-sign-in" FAIL "$(echo "$resp" | head -c 300)"
+  fi
+
+  # Refusals.
+  expect_denied() { # case cert key
+    local r; r=$(token_with "$2" "$3")
+    if echo "$r" | grep -q '"access_token"'; then result "$1" FAIL "token issued"; else result "$1" PASS "$(echo "$r" | head -c 120)"; fi
+  }
+  expect_denied "no-nad-group-denied" "$WORK/nogroup1.pem" "$(card_key nogroup1)"
+  expect_denied "other-ca-denied" "$WORK/rogue.pem" "$WORK/rogue.key"
+  ipa_exec "ipa cert-revoke \$(openssl x509 -in /tmp/revoked1.pem -noout -serial | cut -d= -f2 | python3 -c 'import sys;print(int(sys.stdin.read().strip(),16))') --revocation-reason=1 >/dev/null"
+  expect_denied "revoked-ocsp-denied" "$WORK/revoked1.pem" "$(card_key revoked1)"
+  # Directory unreachable: fail closed (no cache, no password fallback).
+  docker pause ipa >/dev/null
+  expect_denied "directory-down-fails-closed" "$WORK/op1.pem" "$(card_key op1)"
+  docker unpause ipa >/dev/null
+
+  # Audit: Keycloak recorded the successes and failures.
+  local ev
+  ev=$(kcadm get events -r nad --fields type,userId,error --format csv --noquotes 2>/dev/null || true)
+  echo "$ev" > "$WORK/keycloak-events.csv"
+  if echo "$ev" | grep -q '^LOGIN,' && echo "$ev" | grep -q '^LOGIN_ERROR'; then
+    result "events-recorded" PASS "$(echo "$ev" | wc -l) events"
+  else
+    result "events-recorded" FAIL "$(echo "$ev" | head -5 | tr '\n' ' ')"
+  fi
+}
+
+# ---------------------------------------------------------------- run -------------------
+start_ipa
+setup_ipa_users
+for u in op1 nogroup1 revoked1; do make_card $u; done
+make_rogue_card
+start_keycloak
+configure_keycloak
+check_cases
+echo; echo "== results =="; cat "$WORK/results.txt"
+docker inspect --format '{{.Config.Image}} {{.Image}}' ipa kc | tee "$WORK/images.txt"
+exit $FAILED

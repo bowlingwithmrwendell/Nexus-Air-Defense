@@ -218,6 +218,12 @@ class ServicesTarget(Target):
         self._pull_events()
         return r["decision"]
 
+    # ---- display feed (A-4): frames to the console, independent of access control ---------
+    def display_rate_hz(self, from_ms: int, to_ms: int) -> float:
+        """Console frames per second the edge sent between two service-clock times."""
+        n = self._need("nexus-edge", "display_feed").call("display_frames", from_ms=int(from_ms), to_ms=int(to_ms))["frames"]
+        return n * 1000.0 / max(1, to_ms - from_ms)
+
     def pause_link_probe(self, paused: bool = True) -> None:
         """Failure case 1: the link monitor's own probe stops reporting."""
         self._need("nexus-edge", "backhaul_faults").call("pause_link_probe", paused=paused)

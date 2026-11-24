@@ -18,18 +18,27 @@ fn main() -> ExitCode {
 
 /// Test-only control channel (F-5). Present only in builds with `--features harness`.
 #[cfg(feature = "harness")]
+mod display;
+
+#[cfg(feature = "harness")]
 fn run_harness() -> ExitCode {
     let started = std::time::Instant::now();
     let shared = std::sync::Arc::new(std::sync::Mutex::new(link::Shared::new(started)));
     let probe = link::spawn_monitor(shared.clone(), started);
+    // A-4: the display feed has its own thread and its own lock, separate from access control.
+    let feed = std::sync::Arc::new(std::sync::Mutex::new(display::Feed::default()));
+    let screen = display::spawn(feed.clone(), started);
     let mut svc = Svc {
         shared: shared.clone(),
+        feed: feed.clone(),
     };
     let stdin = std::io::stdin();
     let result =
         nexus_harness_control::serve_from(&mut svc, stdin.lock(), std::io::stdout(), started);
     shared.lock().unwrap().stop = true;
+    feed.lock().unwrap().stop = true;
     let _ = probe.join();
+    let _ = screen.join();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -42,6 +51,7 @@ fn run_harness() -> ExitCode {
 #[cfg(feature = "harness")]
 struct Svc {
     shared: std::sync::Arc<std::sync::Mutex<link::Shared>>,
+    feed: std::sync::Arc<std::sync::Mutex<display::Feed>>,
 }
 
 #[cfg(feature = "harness")]
@@ -60,6 +70,7 @@ impl nexus_harness_control::Service for Svc {
             "events",
             "edge_sessions",
             "security_log",
+            "display_feed",
         ]
     }
     fn handle(
@@ -69,6 +80,19 @@ impl nexus_harness_control::Service for Svc {
     ) -> Option<Result<serde_json::Value, String>> {
         use serde_json::json;
         let num = |k: &str| req.get(k).and_then(serde_json::Value::as_f64);
+        // A-4: answered from the display feed alone, without the access-control lock.
+        if op == "display_frames" {
+            let from = req
+                .get("from_ms")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let to = req
+                .get("to_ms")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(u64::MAX);
+            let n = self.feed.lock().unwrap().frames_between(from, to);
+            return Some(Ok(json!({"frames": n})));
+        }
         let mut s = self.shared.lock().unwrap();
         Some(match op {
             // Every sign-in decision is logged, this one included (A-9).

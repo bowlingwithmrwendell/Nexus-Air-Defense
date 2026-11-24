@@ -842,6 +842,7 @@ name = "nexus-edge"
 version = "0.1.0"
 dependencies = [
  "nexus-harness-control",
+ "nexus-link-monitor",
  "nexus-schemas",
  "nexus-security",
  "serde_json",
@@ -863,6 +864,14 @@ dependencies = [
  "nexus-security",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "nexus-link-monitor"
+version = "0.1.0"
+dependencies = [
+ "nexus-schemas",
+ "serde_json",
 ]
 
 [[package]]

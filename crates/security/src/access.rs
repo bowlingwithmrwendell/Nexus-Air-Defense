@@ -138,7 +138,8 @@ fn uuid_v7(now: SystemTime) -> String {
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ` without a date library.
-fn rfc3339_utc(now: SystemTime) -> String {
+/// RFC 3339 UTC with milliseconds, as the blueprint schemas require.
+pub fn rfc3339_utc(now: SystemTime) -> String {
     let d = now.duration_since(UNIX_EPOCH).unwrap_or_default();
     let secs = d.as_secs();
     let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);

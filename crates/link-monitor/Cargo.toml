@@ -1,0 +1,13 @@
+[package]
+name = "nexus-link-monitor"
+description = "Edge link monitor (E-4, #61; blueprint 4.1, DD-03): decides HEALTHY / DEGRADED / ISOLATED from backhaul samples, fail closed, and builds system.health.v1 events."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+nexus-schemas.workspace = true

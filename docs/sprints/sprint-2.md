@@ -63,6 +63,8 @@ Checked on each story at planning (comment of Nov 23 on each issue). Five of six
 
 **Sprint goal: met.** Core tokens are checked at the edge over an mTLS message bus, revocations reach a connected edge within 1 second and ahead of telemetry, and the edge knows when it is cut off.
 
+> **Corrected Nov 24 (during Sprint 3, A-3):** the goal was **partly met**, not met. Nothing built in Sprint 2 checked a core sign-in token at the edge: no story covered it, and A-6's edge session table trusted its caller. The bus over mTLS, revocations within 1 s and islanding were delivered as stated. The edge token check was built in A-3 (#34, `crates/edge-access`).
+
 | Story | What it delivered | Points | PR |
 |---|---|---|---|
 | E-3 (#62) | NATS + JetStream over mutual TLS, edge leaf to core hub, in CI (ADR-002 spike results) | 5 | #119 |

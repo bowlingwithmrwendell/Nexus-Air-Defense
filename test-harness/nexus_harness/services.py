@@ -202,6 +202,22 @@ class ServicesTarget(Target):
     def set_latency(self, ms: int) -> None:
         self._need("nexus-edge", "backhaul_faults").call("set_latency", ms=float(ms))
 
+    # ---- edge sessions (A-3): sign-in, session mode and control at the edge --------------
+    # The harness signs in through a throwaway stand-in for the core's token key, built into
+    # harness builds only. The edge checks every token exactly as it checks a real core's.
+    def edge_login(self, principal: str, local: bool = True) -> str:
+        r = self._need("nexus-edge", "edge_sessions").call("edge_login", principal=principal, local=local)
+        self._pull_events()
+        return r["decision"]
+
+    def edge_session_mode(self, principal: str) -> str | None:
+        return self._need("nexus-edge", "edge_sessions").call("edge_session_mode", principal=principal)["mode"]
+
+    def edge_control(self, principal: str, action: str = "TRACK_OVERRIDE") -> str:
+        r = self._need("nexus-edge", "edge_sessions").call("edge_control", principal=principal, action=action)
+        self._pull_events()
+        return r["decision"]
+
     def pause_link_probe(self, paused: bool = True) -> None:
         """Failure case 1: the link monitor's own probe stops reporting."""
         self._need("nexus-edge", "backhaul_faults").call("pause_link_probe", paused=paused)

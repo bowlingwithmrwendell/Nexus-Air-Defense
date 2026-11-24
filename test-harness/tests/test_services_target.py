@@ -113,3 +113,41 @@ def test_production_build_refuses_the_harness_channel(svc, tmp_path):
         r = subprocess.run([f"{prod_dir}/{name}", "--harness"], capture_output=True, text=True, timeout=10)
         assert r.returncode == 2, (name, r.returncode)
         assert "not available in this build" in r.stderr
+
+
+def test_edge_sessions_go_read_only_on_islanding(svc):
+    # A-3: sessions open from core tokens; islanding drops control, never sight.
+    assert svc.edge_login("op.alvarez") == "ALLOW"
+    assert svc.edge_login("op.remote", local=False) == "ALLOW"
+    assert svc.edge_control("op.alvarez") == "ALLOW"
+    t0 = svc.now
+    svc.cut_backhaul()
+    svc.wait(300)
+    ro = svc.log.first("sessions_read_only", after=t0)
+    assert ro is not None and ro.t_ms - t0 <= 100, ro
+    assert ro.data["read_only"] == ["op.alvarez"] and ro.data["ended"] == ["op.remote"]
+    assert svc.edge_session_mode("op.alvarez") == "READ_ONLY"
+    assert svc.edge_session_mode("op.remote") is None
+    assert svc.edge_control("op.alvarez") == "DENY"
+    audit = svc.log.select("audit")[-1].data["payload"]
+    assert audit["threat_indicators"] == ["SESSION_READ_ONLY"]
+
+
+def test_isolated_edge_refuses_every_sign_in(svc):
+    svc.cut_backhaul()
+    svc.wait(100)
+    assert svc.edge_login("op.alvarez") == "DENY"
+    assert svc.log.select("audit")[-1].data["payload"]["threat_indicators"] == ["NO_CACHED_LOGIN"]
+    assert svc.edge_login("op.remote", local=False) == "DENY"
+
+
+def test_rejoining_restores_no_control(svc):
+    # A-8 preview: control comes back only with a new sign-in at the core.
+    assert svc.edge_login("op.alvarez") == "ALLOW"
+    svc.cut_backhaul()
+    svc.wait(100)
+    svc.restore_backhaul()
+    svc.wait(400)
+    assert svc.edge_status == "HEALTHY"
+    assert svc.edge_session_mode("op.alvarez") == "READ_ONLY"
+    assert svc.edge_control("op.alvarez") == "DENY"

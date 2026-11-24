@@ -154,7 +154,7 @@ fn cut_act_rejoin(w: &mut World) {
     let at = w.t_cut + Duration::from_secs(30);
     assert_eq!(w.e.control(OP, "TRACK_OVERRIDE", at).0, Decision::Allow);
     assert_eq!(w.e.control(OP, "ENGAGEMENT_HOLD", at).0, Decision::Allow);
-    w.e.rejoined();
+    w.e.rejoined(w.t_cut + Duration::from_secs(90));
 }
 
 fn after(w: &World, s: u64) -> SystemTime {

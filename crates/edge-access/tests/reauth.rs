@@ -59,7 +59,7 @@ fn rejoined() -> Edge {
     assert_eq!(d, Decision::Allow);
     let t_cut = t0 + Duration::from_secs(60);
     e.islanded(t_cut);
-    e.rejoined();
+    e.rejoined(SystemTime::now());
     Edge { e, t_cut, first }
 }
 
@@ -155,7 +155,7 @@ fn islanding_again_after_a_new_sign_in_drops_control_again() {
     e.islanded(later + Duration::from_secs(5));
     assert_eq!(e.mode("op.alvarez"), Some(Mode::ReadOnly));
     // The sign-in from before this second cut is now old too.
-    e.rejoined();
+    e.rejoined(SystemTime::now());
     let (d, ev) = open(
         &mut e,
         &token("op.alvarez", secs(t_cut) + 20, "eeee"),
@@ -174,11 +174,11 @@ fn the_token_already_held_is_not_a_new_sign_in_even_within_the_same_second() {
     open(&mut e, &token("op.alvarez", secs(t0), "aaaa"), t0);
     let t_cut = t0 + Duration::from_secs(60);
     e.islanded(t_cut);
-    e.rejoined();
+    e.rejoined(SystemTime::now());
     let same_second = token("op.alvarez", secs(t_cut), "bbbb");
     assert_eq!(open(&mut e, &same_second, t_cut).0, Decision::Allow);
     e.islanded(t_cut);
-    e.rejoined();
+    e.rejoined(SystemTime::now());
     let (d, ev) = open(&mut e, &same_second, t_cut);
     assert_eq!(d, Decision::Deny, "{ev}");
     assert_eq!(ev["threat_indicators"], json!(["SIGN_IN_NOT_NEW"]));

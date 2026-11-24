@@ -451,7 +451,7 @@ fn grants_end_when_the_edge_rejoins() {
         attempt(&mut s.e, "Test Operator 01", &a, s.t0).0,
         Decision::Allow
     );
-    s.e.rejoined();
+    s.e.rejoined(s.t0);
     let (d, ev) = s.e.control("Test Operator 01", "TRACK_OVERRIDE", s.t0);
     assert_eq!(d, Decision::Deny);
     assert_eq!(ev["threat_indicators"], json!(["SESSION_READ_ONLY"]));

@@ -218,6 +218,11 @@ class ServicesTarget(Target):
         self._pull_events()
         return r["decision"]
 
+    # ---- security log (A-9): every audit event, hash-chained, walked end to end ------------
+    def security_log(self) -> dict[str, Any]:
+        """Walks the edge's whole security log: records, checkpoints, and any break found."""
+        return self._need("nexus-edge", "security_log").call("security_log")
+
     # ---- display feed (A-4): frames to the console, independent of access control ---------
     def display_rate_hz(self, from_ms: int, to_ms: int) -> float:
         """Console frames per second the edge sent between two service-clock times."""

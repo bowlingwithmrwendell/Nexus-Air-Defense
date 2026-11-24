@@ -11,6 +11,8 @@ nexus-schemas.workspace = true
 nexus-security.workspace = true
 nexus-link-monitor.workspace = true
 nexus-edge-access = { path = "../../crates/edge-access" }
+# A-9: every access event goes into the hash-chained security log.
+nexus-worm-log = { path = "../../crates/worm-log" }
 serde_json.workspace = true
 nexus-harness-control = { workspace = true, optional = true }
 # Harness builds only: a throwaway stand-in for the core's token key, so the harness can sign

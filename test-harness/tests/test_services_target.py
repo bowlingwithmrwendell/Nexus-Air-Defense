@@ -158,6 +158,26 @@ def test_rejoining_restores_no_control_until_a_new_sign_in(svc):
     assert svc.edge_control("op.alvarez") == "ALLOW"
 
 
+def test_every_access_event_is_in_the_security_log(svc):
+    # A-9 (#155): sign-ins, refusals, mode changes, session ends and control attempts all go
+    # into the hash-chained log, with signed checkpoints on islanding and reconnect.
+    svc.edge_login("op.alvarez")
+    svc.edge_login("op.remote", local=False)
+    svc.edge_control("op.alvarez")
+    svc.cut_backhaul()
+    svc.wait(200)
+    svc.edge_login("op.late")                       # refused while isolated
+    svc.edge_control("op.alvarez")                  # refused: read-only
+    svc.restore_backhaul()
+    svc.wait(400)
+    svc.wait(10)
+    audits = svc.log.select("audit")
+    log = svc.security_log()
+    assert log["verified"], log
+    assert log["write_failures"] == 0
+    assert log["records"] == len(audits) >= 7, (log, len(audits))
+    assert log["checkpoints"] >= 2                   # islanding and reconnect
+
 def test_read_only_never_slows_the_display(svc):
     # A-4 (#26): with 200 sessions going read-only or ending at the cut, the console keeps
     # getting frames at >= 10 Hz (the feed runs at 20 Hz on its own thread and lock).

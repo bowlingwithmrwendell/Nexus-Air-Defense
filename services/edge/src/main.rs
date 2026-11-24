@@ -69,6 +69,7 @@ impl nexus_harness_control::Service for Svc {
             "backhaul_faults",
             "events",
             "edge_sessions",
+            "security_log",
             "display_feed",
         ]
     }
@@ -94,7 +95,12 @@ impl nexus_harness_control::Service for Svc {
         }
         let mut s = self.shared.lock().unwrap();
         Some(match op {
-            "login_gate" => login_gate(req),
+            // Every sign-in decision is logged, this one included (A-9).
+            "login_gate" => login_gate(req).map(|r| {
+                let t = link::now_ms(&s);
+                link::audit(&mut s, t, r["audit"].clone());
+                r
+            }),
             "edge_status" => Ok(json!({"status": s.monitor.status().as_str()})),
             "cut_backhaul" => {
                 s.link.connected = false;
@@ -150,9 +156,7 @@ impl nexus_harness_control::Service for Svc {
                     s.sessions
                         .open(principal, &token, link::DEVICE, origin, "10.20.4.17", now);
                 let t = link::now_ms(&s);
-                s.events.push(
-                    json!({"kind": "audit", "t_ms": t, "decision": d.as_str(), "payload": audit}),
-                );
+                link::audit(&mut s, t, audit);
                 Ok(json!({"decision": d.as_str()}))
             }
             "edge_session_mode" => {
@@ -174,11 +178,11 @@ impl nexus_harness_control::Service for Svc {
                 let now = std::time::SystemTime::now();
                 let (d, audit) = s.sessions.control(principal, action, now);
                 let t = link::now_ms(&s);
-                s.events.push(
-                    json!({"kind": "audit", "t_ms": t, "decision": d.as_str(), "payload": audit}),
-                );
+                link::audit(&mut s, t, audit);
                 Ok(json!({"decision": d.as_str()}))
             }
+            // A-9: walk the whole security log and check every link, hash and checkpoint.
+            "security_log" => Ok(s.log.check()),
             // Hands over every event raised since the last call, oldest first.
             "events" => Ok(json!({"events": std::mem::take(&mut s.events)})),
             _ => return None,
@@ -219,6 +223,8 @@ mod link {
         pub sessions: EdgeSessions,
         /// Harness stand-in for the core's token key (see Cargo.toml).
         pub test_core: TestCore,
+        /// A-9: every security.audit.v1 event, hash-chained with signed checkpoints.
+        pub log: SecurityLog,
     }
 
     impl Shared {
@@ -234,12 +240,95 @@ mod link {
                 started,
                 sessions: EdgeSessions::new(NODE_ID, check),
                 test_core,
+                log: SecurityLog::new(),
             }
         }
     }
 
     pub fn now_ms(s: &Shared) -> u64 {
         s.started.elapsed().as_millis() as u64
+    }
+
+    /// The one way an audit event leaves the edge (A-9): into the hash-chained security log,
+    /// and out to the harness. A log that cannot take it is reported, never skipped silently.
+    pub fn audit(s: &mut Shared, t_ms: u64, event: Value) {
+        s.log.append(t_ms, &event, &mut s.events);
+        s.events.push(json!({"kind": "audit", "t_ms": t_ms,
+            "decision": event["decision"].clone(), "payload": event}));
+    }
+
+    fn audit_locked(s: &mut std::sync::MutexGuard<'_, Shared>, t_ms: u64, event: Value) {
+        audit(s, t_ms, event);
+    }
+
+    /// Harness stand-in for the edge key store's checkpoint key, made fresh per run.
+    pub struct NodeKey(p256::ecdsa::SigningKey);
+
+    impl nexus_worm_log::CheckpointSigner for NodeKey {
+        fn sign(&self, m: &[u8]) -> Result<Vec<u8>, String> {
+            use p256::ecdsa::signature::Signer;
+            let sig: p256::ecdsa::Signature = self.0.sign(m);
+            Ok(sig.to_bytes().to_vec())
+        }
+    }
+
+    /// The edge's security log: the A-9 chain plus the entries it produced. In the field the
+    /// entries go to the append-only JetStream stream (nexus_worm_log::JetStreamLog); harness
+    /// builds keep them in memory so the harness can walk them.
+    pub struct SecurityLog {
+        chain: nexus_worm_log::Chain<NodeKey>,
+        key: p256::ecdsa::VerifyingKey,
+        entries: Vec<Value>,
+        failures: u64,
+    }
+
+    impl SecurityLog {
+        fn new() -> Self {
+            let mut b = [0u8; 32];
+            getrandom::fill(&mut b).expect("operating system random number generator");
+            let k = p256::ecdsa::SigningKey::from_slice(&b).expect("random P-256 key");
+            let key = *k.verifying_key();
+            Self {
+                chain: nexus_worm_log::Chain::new(NODE_ID, NodeKey(k)),
+                key,
+                entries: Vec::new(),
+                failures: 0,
+            }
+        }
+
+        fn append(&mut self, t_ms: u64, event: &Value, events: &mut Vec<Value>) {
+            match self.chain.append(event.clone()) {
+                Ok(es) => self
+                    .entries
+                    .extend(es.iter().map(nexus_worm_log::Entry::to_json)),
+                Err(e) => {
+                    self.failures += 1;
+                    events.push(json!({"kind": "alert", "t_ms": t_ms, "level": "WARNING",
+                        "message": format!("security log write failed: {e}")}));
+                }
+            }
+        }
+
+        pub fn checkpoint(&mut self, _t_ms: u64) {
+            if self.chain.seq() == 0 {
+                return;
+            }
+            match self.chain.checkpoint() {
+                Ok(c) => self.entries.push(c.to_json()),
+                Err(_) => self.failures += 1,
+            }
+        }
+
+        /// Walks the whole log (TC-4.4-08 style) and reports what it found.
+        pub fn check(&self) -> Value {
+            match nexus_worm_log::verify(&self.entries, NODE_ID, &self.key) {
+                Ok(r) => json!({"verified": true, "records": r.records,
+                    "checkpoints": r.checkpoints, "unsigned_tail": r.unsigned_tail,
+                    "write_failures": self.failures}),
+                Err(b) => json!({"verified": false, "break_at": b.at,
+                    "reason": b.reason.indicator(), "write_failures": self.failures}),
+            }
+        }
     }
 
     /// Throwaway core token key, made fresh per run. Never a production component.
@@ -299,22 +388,23 @@ mod link {
                         .push(json!({"kind": "sessions_read_only", "t_ms": c.at_ms,
                         "read_only": report.read_only, "ended": report.ended}));
                     for audit in report.audit {
-                        s.events.push(json!({"kind": "audit", "t_ms": c.at_ms,
-                            "decision": audit["decision"].clone(), "payload": audit}));
+                        audit_locked(&mut s, c.at_ms, audit);
                     }
+                    // ADR-004: a signed checkpoint on islanding.
+                    s.log.checkpoint(c.at_ms);
                 } else if c.from == Status::Isolated {
                     // Rejoining restores no control (A-8): sessions stay read-only. Every grant
                     // made while isolated is flagged for review (A-5b).
                     for audit in s.sessions.rejoined(SystemTime::now()) {
-                        s.events.push(json!({"kind": "audit", "t_ms": c.at_ms,
-                            "decision": audit["decision"].clone(), "payload": audit}));
+                        audit_locked(&mut s, c.at_ms, audit);
                     }
+                    // ADR-004: and on reconnect.
+                    s.log.checkpoint(c.at_ms);
                 }
             }
             // A-5b: a grant that runs out ends on the tick it expires.
             for audit in s.sessions.expire_grants(SystemTime::now()) {
-                s.events.push(json!({"kind": "audit", "t_ms": now_ms,
-                    "decision": audit["decision"].clone(), "payload": audit}));
+                audit_locked(&mut s, now_ms, audit);
             }
         })
     }

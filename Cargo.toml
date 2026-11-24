@@ -7,6 +7,7 @@ members = [
     "crates/harness-control",
     "crates/bus",
     "crates/keystore",
+    "crates/worm-log",
     "crates/link-monitor",
     "crates/posture",
     "crates/revocation",

@@ -1,0 +1,21 @@
+[package]
+name = "nexus-worm-log"
+description = "WORM security log (A-9, #30; ADR-004): every security.audit.v1 event hash-chained, checkpoints signed in the key store, written append-only to a JetStream stream with delete and purge denied, mirrored to the core and kept 3 years there."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexus-bus = { path = "../bus" }
+serde_json.workspace = true
+sha2 = "0.10"
+# Checkpoint signatures are checked with the same vetted library as A-6 and A-3 (R-2).
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+bytes = "1"
+
+[dev-dependencies]
+getrandom = "0.3"
+nexus-keystore = { path = "../keystore" }
+nexus-schemas.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

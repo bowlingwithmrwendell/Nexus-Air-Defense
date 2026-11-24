@@ -25,6 +25,7 @@ Nexus Air Defense ships with the strictest access rules. Logins are never cached
 - **FR-1.1 Multi-Sensor Ingestion**: Ingest radar tracks, ADS-B/IFF transponders, RF spectrum monitors, and environmental telemetry via deterministic low-latency message buses.
 - **FR-1.2 Local Edge Filtering & Correlation**: Deduplicate tracks, apply Kalman filtering for trajectory smoothing, and detect anomalies locally at the edge node within ≤ 50 ms.
 - **FR-1.3 Encrypted Backhaul**: Transmit compressed, AES-256-GCM encrypted telemetry payloads over dedicated private fiber/microwave links using mutual TLS (mTLS) with hardware-backed certificates (HSM/TPM).
+- **FR-1.4 Aeronautical Reference Data**: Maintain an air-gapped register of every US aerodrome in the FAA NASR publication, keyed by FAA location identifier, with ICAO code as a second key and IATA code kept as a display label only. Load it through a signed, two-person import each 28-day cycle; the core and every edge refuse any unsigned, altered or older bundle. Each edge keeps its last good copy while isolated. When the current cycle expires without a new import, the last data stays in use and consoles raise a Caution "Aeronautical data out of date". Used by FR-2.1 (protected zones) and FR-4.1 (map layer and labels).
 
 ### 2.2 Predictive Analytics & Threat Assessment
 
@@ -35,7 +36,7 @@ Nexus Air Defense ships with the strictest access rules. Logins are never cached
 
 - **FR-3.1 Integrated Directory & IAM**: Centralized air-gapped directory service (LDAP/OIDC) enforcing strict Role-Based Access Control (RBAC) and Attribute-Based Access Control (ABAC) across operators, engineers, and automated services.
 - **FR-3.2 Continuous Verification**: Every user session, API call, and inter-node RPC requires short-lived cryptographic tokens (≤ 15 min TTL) validated against device posture and hardware attestation.
-- **FR-3.3 Intrusion Detection & Automated Lockdown**: Unauthorized access attempts, anomalous privilege escalations, or tampered binaries immediately trigger automated node/session quarantine, write immutable WORM (Write-Once-Read-Many) security logs, and raise Priority-1 alarms on operator consoles.
+- **FR-3.3 Intrusion Detection & Automated Lockdown**: Unauthorized access attempts, anomalous privilege escalations, or tampered binaries immediately trigger automated node/session quarantine, write immutable WORM (Write-Once-Read-Many) security logs, and raise Priority-1 alarms on operator consoles. Security log records are kept for 3 years at the core; an edge keeps its records for at least 72 hours and until the core confirms it has them.
 
 ### 2.4 Operator Dashboards & Air Traffic / Tactical UI
 
@@ -122,10 +123,10 @@ Concurrent track capacity is not fixed and scales dynamically based on available
 
 ### 4.1 Edge Node Autonomous Islanding (Link-Loss Protocol)
 
-- **Trigger**: Backhaul packet loss > 5% for 500 ms, backhaul latency > 250 ms for 1 s, or complete WAN severance to Central Core.
+- **Trigger**: Backhaul packet loss > 5% for 500 ms, backhaul latency > 250 ms for 1 s, complete WAN severance to Central Core, or the link monitor itself reporting nothing for more than 50 ms.
 - **Action**: Edge node automatically transitions to ISOLATED autonomous mode within ≤ 100 ms. Local radar tracking, Kalman filtering, and local console displays continue uninterrupted in view-only mode; no cached credentials are used. All sessions drop to read-only on islanding, and control actions require the on-site hardware card plus supervisor co-sign (see Design Principle: Strict Access by Default). Telemetry is buffered in an encrypted local ring buffer (72-hour capacity) and reconciled via chronological replay once backhaul is restored.
 - On reconnect, the edge applies the core's revocation list before replaying telemetry or accepting any non-local session. Backhaul latency between 100 and 250 ms for 1 s or more marks the edge DEGRADED with a Caution alert, without islanding. An isolated edge rejoins only after latency stays at or below 100 ms for 10 s.
-- An edge isolated by a severed link or packet loss above 5 % rejoins once the link has been healthy (connected, loss ≤ 5 %) for 200 ms; the revocation list is applied first and sessions stay read-only until the operator signs in again.
+- An edge isolated by a severed link or packet loss above 5 % rejoins once the link has been healthy (connected, loss ≤ 5 %) for 200 ms without a break (any bad reading restarts the 200 ms); the revocation list is applied first and sessions stay read-only until the operator signs in again.
 
 ### 4.2 Regional Edge Cluster N+1 Failover
 

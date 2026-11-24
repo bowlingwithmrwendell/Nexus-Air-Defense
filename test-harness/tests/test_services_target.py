@@ -156,3 +156,25 @@ def test_rejoining_restores_no_control_until_a_new_sign_in(svc):
     assert svc.log.select("audit")[-1].data["payload"]["action"] == "SESSION_REAUTHENTICATED"
     assert svc.edge_session_mode("op.alvarez") == "CONTROL"
     assert svc.edge_control("op.alvarez") == "ALLOW"
+
+
+def test_read_only_never_slows_the_display(svc):
+    # A-4 (#26): with 200 sessions going read-only or ending at the cut, the console keeps
+    # getting frames at >= 10 Hz (the feed runs at 20 Hz on its own thread and lock).
+    for i in range(200):
+        assert svc.edge_login(f"op.{i:03d}", local=i % 2 == 0) == "ALLOW"
+    t0 = svc.now
+    svc.wait(1000)
+    before = svc.display_rate_hz(t0, t0 + 1000)
+    t_cut = svc.now
+    svc.cut_backhaul()
+    svc.wait(2000)
+    ro = svc.log.first("sessions_read_only", after=t_cut)
+    assert ro is not None and len(ro.data["read_only"]) == 100 and len(ro.data["ended"]) == 100
+    during = svc.display_rate_hz(t_cut, t_cut + 2000)
+    for i in range(0, 200, 2):
+        assert svc.edge_control(f"op.{i:03d}") == "DENY"        # control stops...
+    after = svc.display_rate_hz(t_cut + 2000, svc.now)
+    assert before >= 10 and during >= 10, (before, during)    # ...seeing never does
+    assert during >= 0.9 * before, (before, during)
+    assert after >= 10 or svc.now - (t_cut + 2000) < 200, after

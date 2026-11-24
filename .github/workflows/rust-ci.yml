@@ -146,6 +146,9 @@ jobs:
       - name: Build services with the test-only harness channel (F-5)
         run: cargo build --workspace --locked --features nexus-edge/harness,nexus-core/harness
 
+      - name: Unit tests that exist only in harness builds (display feed, A-4)
+        run: cargo test -p nexus-edge --locked --features harness
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

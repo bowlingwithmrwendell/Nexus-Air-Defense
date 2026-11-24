@@ -218,6 +218,11 @@ class ServicesTarget(Target):
         self._pull_events()
         return r["decision"]
 
+    # ---- security log (A-9): every audit event, hash-chained, walked end to end ------------
+    def security_log(self) -> dict[str, Any]:
+        """Walks the edge's whole security log: records, checkpoints, and any break found."""
+        return self._need("nexus-edge", "security_log").call("security_log")
+
     def pause_link_probe(self, paused: bool = True) -> None:
         """Failure case 1: the link monitor's own probe stops reporting."""
         self._need("nexus-edge", "backhaul_faults").call("pause_link_probe", paused=paused)

@@ -156,3 +156,24 @@ def test_rejoining_restores_no_control_until_a_new_sign_in(svc):
     assert svc.log.select("audit")[-1].data["payload"]["action"] == "SESSION_REAUTHENTICATED"
     assert svc.edge_session_mode("op.alvarez") == "CONTROL"
     assert svc.edge_control("op.alvarez") == "ALLOW"
+
+
+def test_every_access_event_is_in_the_security_log(svc):
+    # A-9 (#155): sign-ins, refusals, mode changes, session ends and control attempts all go
+    # into the hash-chained log, with signed checkpoints on islanding and reconnect.
+    svc.edge_login("op.alvarez")
+    svc.edge_login("op.remote", local=False)
+    svc.edge_control("op.alvarez")
+    svc.cut_backhaul()
+    svc.wait(200)
+    svc.edge_login("op.late")                       # refused while isolated
+    svc.edge_control("op.alvarez")                  # refused: read-only
+    svc.restore_backhaul()
+    svc.wait(400)
+    svc.wait(10)
+    audits = svc.log.select("audit")
+    log = svc.security_log()
+    assert log["verified"], log
+    assert log["write_failures"] == 0
+    assert log["records"] == len(audits) >= 7, (log, len(audits))
+    assert log["checkpoints"] >= 2                   # islanding and reconnect

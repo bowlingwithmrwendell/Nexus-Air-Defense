@@ -847,6 +847,7 @@ dependencies = [
  "nexus-link-monitor",
  "nexus-schemas",
  "nexus-security",
+ "nexus-worm-log",
  "p256",
  "serde_json",
 ]

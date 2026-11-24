@@ -161,6 +161,10 @@ jobs:
           python -m pip install --quiet -r requirements.txt
           python -m pytest --target=services -q -rps
 
+      - name: Sprint 3 demo as an acceptance check (fails if any step misbehaves)
+        working-directory: test-harness
+        run: python -m nexus_harness.demo_sprint3
+
       - name: Dependency vulnerability check
         run: |
           command -v cargo-audit || cargo install cargo-audit --locked

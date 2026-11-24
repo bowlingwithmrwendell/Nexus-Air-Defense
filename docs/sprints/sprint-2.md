@@ -148,6 +148,8 @@ Checked on each story at planning (comment of Nov 23 on each issue). Five of six
 | A-9 Every access event written to the WORM security log (#30) | 5 | ADR-004 is accepted |
 | **All of the above** | **32** | Velocity so far: 36, 26, 31 |
 
+> **Corrected at Sprint 3 Planning (Nov 24):** the points above are the stories' Dev estimates only. Each story is estimated as Dev + Test; with the totals the same eight items are **55 points** (A-3 8, A-8 3, A-4 3, A-5a 13, A-5b 5, A-7a 13, A-9 8, SP-1 2). The Product Owner kept all eight. See `sprint-3.md`.
+
 Also in the backlog: A-7b (#64, 3), A-10 (#31, 8), A-1c (#127, 5), R-1 … R-6 (#128–#133, 23), G-3 … G-6 (#54–#57).
 
 Points, final scope and the goal are set by the Product Owner at Sprint Planning. Tasks (sub-issues) are created at Sprint Planning only for the stories pulled in.

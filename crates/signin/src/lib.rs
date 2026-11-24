@@ -528,6 +528,14 @@ impl<S: TokenSigner> SignInService<S> {
 
 /// The card proved it holds the certificate's private key by signing the challenge.
 /// Cards are P-256 (PIV on FIPS keys, ADR-003); any other key type is refused.
+/// The common name a certificate **claims**, without checking it. For audit text only (A-5b:
+/// naming who tried to co-sign); never for an access decision.
+pub fn claimed_common_name(cert_der: &[u8]) -> Option<String> {
+    let (_, cert) = X509Certificate::from_der(cert_der).ok()?;
+    let cn = cert.subject().iter_common_name().next()?.as_str().ok()?;
+    Some(cn.to_string())
+}
+
 /// Checks the card's own signature (DER ECDSA) over `challenge` with the key in its certificate.
 pub fn verify_card_proof(
     cert_der: &[u8],

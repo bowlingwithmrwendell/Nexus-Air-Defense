@@ -244,6 +244,9 @@ pub struct EdgeSessions {
     cosign: Option<CoSign>,
     /// Grants made while isolated, by principal.
     grants: BTreeMap<String, Grant>,
+    /// A-5b: every grant (and renewal) of this isolation, with who received it, for the
+    /// review flags raised on reconnect.
+    grant_log: Vec<(Grant, LoginRequest)>,
     /// A-7a: the core's signed revocation lists, checked at the edge (A-6).
     revocations: Option<RevocationGuard>,
     /// A-7a: set on rejoin; cleared once a list signed after the cut is applied.
@@ -279,6 +282,7 @@ impl EdgeSessions {
             sessions: BTreeMap::new(),
             cosign: None,
             grants: BTreeMap::new(),
+            grant_log: Vec::new(),
             revocations: None,
             sync_pending: false,
             isolated_actions: Vec::new(),
@@ -421,6 +425,13 @@ impl EdgeSessions {
                 source_ip: "unknown".into(),
             },
         };
+        // A-5b: name both people in every event. The co-signer's name is only what their
+        // certificate claims; it is never used to decide anything.
+        let claimed = req
+            .supervisor_cert
+            .and_then(nexus_signin::claimed_common_name)
+            .unwrap_or_else(|| "none".into());
+        let refused_text = format!("CONTROL_REFUSED; co-signer claimed: {claimed}");
         let refusal = |ind: &str| {
             let ev = audit_event(
                 &actor,
@@ -428,7 +439,7 @@ impl EdgeSessions {
                 &resource,
                 Decision::Deny,
                 &["TWO_PERSON_CHECK_FAILED", ind],
-                "CONTROL_REFUSED",
+                &refused_text,
                 now,
             );
             (Decision::Deny, ev)
@@ -449,7 +460,12 @@ impl EdgeSessions {
         };
         match desk.check(&edge, &principal, req, now) {
             Ok(grant) => {
-                let response = cosign::grant_response(&grant, now);
+                // A-5b: renewing needs this same full co-sign; there is no other way to extend.
+                let renewal = self.grants.contains_key(&principal);
+                let mut response = cosign::grant_response(&grant, now);
+                if renewal {
+                    response = response.replacen("CONTROL_GRANTED", "CONTROL_RENEWED", 1);
+                }
                 let ev = audit_event(
                     &actor,
                     "CONTROL_GRANT",
@@ -459,6 +475,7 @@ impl EdgeSessions {
                     &response,
                     now,
                 );
+                self.grant_log.push((grant.clone(), actor.clone()));
                 self.grants.insert(principal, grant);
                 (Decision::Allow, ev)
             }
@@ -574,6 +591,7 @@ impl EdgeSessions {
         self.link = LinkState::Isolated;
         self.isolated_at = Some(unix(now));
         self.grants.clear();
+        self.grant_log.clear();
         self.isolated_actions.clear();
         let ids: Vec<String> = self.sessions.keys().cloned().collect();
         for id in ids {
@@ -617,7 +635,9 @@ impl EdgeSessions {
     /// The edge is back in touch with the core. **No session regains control here**: that
     /// needs a fresh sign-in at the core (A-8), passed to [`EdgeSessions::open`] with the
     /// same session id.
-    pub fn rejoined(&mut self) {
+    ///
+    /// Returns one review flag per grant made during the isolation (A-5b, feeds A-7b).
+    pub fn rejoined(&mut self, now: SystemTime) -> Vec<Value> {
         if self.link == LinkState::Isolated {
             // A-7a: revocations first. Only meaningful if this edge receives lists.
             self.sync_pending = self.revocations.is_some();
@@ -625,6 +645,64 @@ impl EdgeSessions {
         self.link = LinkState::Connected;
         // Isolated grants end with isolation; control now needs a new core sign-in (A-8).
         self.grants.clear();
+        let resource = format!("edge/{}/control-grant", self.edge_node);
+        std::mem::take(&mut self.grant_log)
+            .into_iter()
+            .map(|(g, actor)| {
+                audit_event(
+                    &actor,
+                    "CONTROL_GRANT_REVIEW",
+                    &resource,
+                    Decision::Allow,
+                    &["ISOLATED_GRANT_REVIEW"],
+                    &format!(
+                        "FLAGGED_FOR_REVIEW; co-signed by {}; expires_at={}",
+                        g.supervisor, g.expires_at
+                    ),
+                    now,
+                )
+            })
+            .collect()
+    }
+
+    /// Ends every grant that has run out (A-5b). Its session is read-only again at once; each
+    /// expiry is audited with both people. Call it on every tick.
+    pub fn expire_grants(&mut self, now: SystemTime) -> Vec<Value> {
+        let t = unix(now);
+        let done: Vec<String> = self
+            .grants
+            .iter()
+            .filter(|(_, g)| t >= g.expires_at)
+            .map(|(p, _)| p.clone())
+            .collect();
+        let resource = format!("edge/{}/control-grant", self.edge_node);
+        let mut out = vec![];
+        for p in done {
+            let g = self.grants.remove(&p).expect("listed above");
+            let actor = self
+                .grant_log
+                .iter()
+                .rev()
+                .find(|(lg, _)| lg.principal == p)
+                .map(|(_, a)| a.clone())
+                .unwrap_or_else(|| LoginRequest {
+                    principal: p.clone(),
+                    role: "unknown".into(),
+                    local: true,
+                    device_fingerprint: "unknown".into(),
+                    source_ip: "unknown".into(),
+                });
+            out.push(audit_event(
+                &actor,
+                "CONTROL_GRANT_EXPIRED",
+                &resource,
+                Decision::Deny,
+                &["GRANT_EXPIRED"],
+                &format!("SESSION_READ_ONLY; co-signed by {}", g.supervisor),
+                now,
+            ));
+        }
+        out
     }
 
     /// The session's mode, or `None` if there is no such session.

@@ -279,9 +279,18 @@ mod link {
                             "decision": audit["decision"].clone(), "payload": audit}));
                     }
                 } else if c.from == Status::Isolated {
-                    // Rejoining restores no control (A-8): sessions stay read-only.
-                    s.sessions.rejoined();
+                    // Rejoining restores no control (A-8): sessions stay read-only. Every grant
+                    // made while isolated is flagged for review (A-5b).
+                    for audit in s.sessions.rejoined(SystemTime::now()) {
+                        s.events.push(json!({"kind": "audit", "t_ms": c.at_ms,
+                            "decision": audit["decision"].clone(), "payload": audit}));
+                    }
                 }
+            }
+            // A-5b: a grant that runs out ends on the tick it expires.
+            for audit in s.sessions.expire_grants(SystemTime::now()) {
+                s.events.push(json!({"kind": "audit", "t_ms": now_ms,
+                    "decision": audit["decision"].clone(), "payload": audit}));
             }
         })
     }

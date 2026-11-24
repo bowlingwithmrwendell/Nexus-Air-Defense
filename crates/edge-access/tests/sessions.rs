@@ -378,7 +378,7 @@ fn rejoining_restores_no_control() {
     // The full A-8 story (#35) builds on this: rejoining changes no mode.
     let mut e = three();
     e.islanded(now());
-    e.rejoined();
+    e.rejoined(SystemTime::now());
     assert_eq!(e.mode("s-console"), Some(Mode::ReadOnly));
     assert_eq!(
         e.control("s-console", "TRACK_OVERRIDE", now()).0,

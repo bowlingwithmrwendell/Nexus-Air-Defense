@@ -8,6 +8,7 @@ members = [
     "crates/bus",
     "crates/edge-access",
     "crates/keystore",
+    "crates/worm-log",
     "crates/link-monitor",
     "crates/posture",
     "crates/revocation",

@@ -25,7 +25,8 @@
 //!   token. Anything else is `DENY`.
 //! * Seeing never stops: every open session, read-only included, can view.
 //! * Rejoining the core changes no mode. Sessions stay `READ_ONLY` until the operator signs
-//!   in again at the core (A-8, #35).
+//!   in again at the core (A-8, #35): a **new** token for the same person, issued after the
+//!   edge was cut off. Re-presenting an older token, or another person's, restores nothing.
 //! * Every open, refusal, mode change, end and control attempt returns a
 //!   `security.audit.v1` event.
 
@@ -73,6 +74,7 @@ pub struct TokenClaims {
     pub principal: String,
     pub role: String,
     pub device: String,
+    pub issued_at: u64,
     pub expires_at: u64,
     pub token_id: String,
 }
@@ -148,6 +150,7 @@ impl CoreTokenCheck {
             principal: text("sub")?,
             role: text("role")?,
             device,
+            issued_at: iat,
             expires_at: exp,
             token_id: text("jti")?,
         })
@@ -224,6 +227,9 @@ pub struct EdgeSessions {
     edge_node: String,
     check: CoreTokenCheck,
     link: LinkState,
+    /// When the edge last went isolated (Unix seconds). A sign-in that restores control
+    /// after rejoining must be newer than this (A-8).
+    isolated_at: Option<u64>,
     sessions: BTreeMap<String, Session>,
 }
 
@@ -233,6 +239,7 @@ impl EdgeSessions {
             edge_node: edge_node.into(),
             check,
             link: LinkState::Connected,
+            isolated_at: None,
             sessions: BTreeMap::new(),
         }
     }
@@ -283,13 +290,36 @@ impl EdgeSessions {
             };
             return refuse(&unknown, ind);
         }
-        if self.sessions.contains_key(session_id) {
-            return refuse(&unknown, "SESSION_ID_IN_USE");
-        }
         let claims = match self.check.verify(token, device_id, now) {
             Ok(c) => c,
             Err(r) => return refuse(&unknown, r.indicator()),
         };
+        // A-8: an existing session id is only taken over by its own person, with a sign-in
+        // made after the edge was last cut off (and not the token it already holds).
+        let mut action = "SESSION_OPEN";
+        if let Some(old) = self.sessions.get(session_id) {
+            let fresh = self.isolated_at.is_none_or(|t| claims.issued_at >= t)
+                && claims.token_id != old.claims.token_id;
+            // The same person with a new sign-in may also renew a session that has control.
+            let ind = if old.claims.principal != claims.principal {
+                Some("SESSION_ID_IN_USE")
+            } else if !fresh {
+                Some("SIGN_IN_NOT_NEW")
+            } else {
+                None
+            };
+            if let Some(ind) = ind {
+                let actor = LoginRequest {
+                    principal: claims.principal.clone(),
+                    role: claims.role.clone(),
+                    local: origin.is_local(),
+                    device_fingerprint: claims.device.clone(),
+                    source_ip: source_ip.into(),
+                };
+                return refuse(&actor, ind);
+            }
+            action = "SESSION_REAUTHENTICATED";
+        }
         let s = Session {
             claims,
             origin,
@@ -298,7 +328,7 @@ impl EdgeSessions {
         };
         let ev = audit_event(
             &s.actor(),
-            "SESSION_OPEN",
+            action,
             &resource,
             Decision::Allow,
             &[],
@@ -317,6 +347,7 @@ impl EdgeSessions {
             return report;
         }
         self.link = LinkState::Isolated;
+        self.isolated_at = Some(unix(now));
         let ids: Vec<String> = self.sessions.keys().cloned().collect();
         for id in ids {
             let resource = self.resource(&id);
@@ -357,7 +388,8 @@ impl EdgeSessions {
     }
 
     /// The edge is back in touch with the core. **No session regains control here**: that
-    /// needs a fresh sign-in at the core (A-8).
+    /// needs a fresh sign-in at the core (A-8), passed to [`EdgeSessions::open`] with the
+    /// same session id.
     pub fn rejoined(&mut self) {
         self.link = LinkState::Connected;
     }

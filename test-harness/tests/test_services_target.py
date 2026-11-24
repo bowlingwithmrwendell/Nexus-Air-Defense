@@ -141,8 +141,8 @@ def test_isolated_edge_refuses_every_sign_in(svc):
     assert svc.edge_login("op.remote", local=False) == "DENY"
 
 
-def test_rejoining_restores_no_control(svc):
-    # A-8 preview: control comes back only with a new sign-in at the core.
+def test_rejoining_restores_no_control_until_a_new_sign_in(svc):
+    # A-8 (#35): control comes back only with a new sign-in at the core.
     assert svc.edge_login("op.alvarez") == "ALLOW"
     svc.cut_backhaul()
     svc.wait(100)
@@ -151,3 +151,8 @@ def test_rejoining_restores_no_control(svc):
     assert svc.edge_status == "HEALTHY"
     assert svc.edge_session_mode("op.alvarez") == "READ_ONLY"
     assert svc.edge_control("op.alvarez") == "DENY"
+    # A-8: a new sign-in at the core restores control; the audit says so.
+    assert svc.edge_login("op.alvarez") == "ALLOW"
+    assert svc.log.select("audit")[-1].data["payload"]["action"] == "SESSION_REAUTHENTICATED"
+    assert svc.edge_session_mode("op.alvarez") == "CONTROL"
+    assert svc.edge_control("op.alvarez") == "ALLOW"

@@ -27,8 +27,15 @@
 //! * Rejoining the core changes no mode. Sessions stay `READ_ONLY` until the operator signs
 //!   in again at the core (A-8, #35): a **new** token for the same person, issued after the
 //!   edge was cut off. Re-presenting an older token, or another person's, restores nothing.
-//! * Every open, refusal, mode change, end and control attempt returns a
+//! * While isolated, control comes back **only** through the two-person co-sign (A-5a,
+//!   [`cosign`]): the operator's card plus an on-site supervisor's card, ≤ 15 minutes,
+//!   granted under the edge key store's signature.
+//! * Every open, refusal, mode change, end, grant and control attempt returns a
 //!   `security.audit.v1` event.
+
+pub mod cosign;
+
+pub use cosign::{request_bytes, CoSign, CoSignRequest, Grant, GrantSigner, MAX_GRANT_MINUTES};
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -89,13 +96,9 @@ impl CoreTokenCheck {
     /// `core_public_key`: as the key store gives it (DER OCTET STRING around the point) or the
     /// bare SEC1 point. Only the exact DER form is unwrapped (see A-6's 1-in-256 fix).
     pub fn new(core_public_key: &[u8]) -> Result<Self, String> {
-        let point = match core_public_key {
-            [0x04, 0x41, rest @ ..] if rest.len() == 65 && rest[0] == 0x04 => rest,
-            p => p,
-        };
-        let core_key = VerifyingKey::from_sec1_bytes(point)
-            .map_err(|_| "core public key is not a P-256 point".to_string())?;
-        Ok(Self { core_key })
+        Ok(Self {
+            core_key: point_key(core_public_key)?,
+        })
     }
 
     /// Verifies a token for use from `device_id` at `now`.
@@ -231,6 +234,10 @@ pub struct EdgeSessions {
     /// after rejoining must be newer than this (A-8).
     isolated_at: Option<u64>,
     sessions: BTreeMap<String, Session>,
+    /// A-5a: the co-sign desk. Without one, no grant is ever given (fail closed).
+    cosign: Option<CoSign>,
+    /// Grants made while isolated, by principal.
+    grants: BTreeMap<String, Grant>,
 }
 
 impl EdgeSessions {
@@ -241,6 +248,83 @@ impl EdgeSessions {
             link: LinkState::Connected,
             isolated_at: None,
             sessions: BTreeMap::new(),
+            cosign: None,
+            grants: BTreeMap::new(),
+        }
+    }
+
+    /// Adds the two-person co-sign desk (A-5a).
+    pub fn with_cosign(mut self, desk: CoSign) -> Self {
+        self.cosign = Some(desk);
+        self
+    }
+
+    /// A single-use challenge for both cards to sign. `None` if this edge has no co-sign desk.
+    pub fn cosign_challenge(&mut self, now: SystemTime) -> Option<[u8; 32]> {
+        self.cosign.as_mut().map(|d| d.challenge(now))
+    }
+
+    /// The two-person co-sign while isolated (A-5a). Grants control for ≤ 15 minutes or
+    /// refuses with `TWO_PERSON_CHECK_FAILED` and the reason. Always audited.
+    pub fn grant_control(
+        &mut self,
+        session_id: &str,
+        req: &CoSignRequest<'_>,
+        now: SystemTime,
+    ) -> (Decision, Value) {
+        let resource = format!("edge/{}/control-grant", self.edge_node);
+        let actor = match self.sessions.get(session_id) {
+            Some(s) => s.actor(),
+            None => LoginRequest {
+                principal: "unknown".into(),
+                role: "unknown".into(),
+                local: req.operator_on_site,
+                device_fingerprint: "unknown".into(),
+                source_ip: "unknown".into(),
+            },
+        };
+        let refusal = |ind: &str| {
+            let ev = audit_event(
+                &actor,
+                "CONTROL_GRANT",
+                &resource,
+                Decision::Deny,
+                &["TWO_PERSON_CHECK_FAILED", ind],
+                "CONTROL_REFUSED",
+                now,
+            );
+            (Decision::Deny, ev)
+        };
+        let Some(s) = self.sessions.get(session_id) else {
+            return refusal("NO_SESSION");
+        };
+        if self.link != LinkState::Isolated {
+            return refusal("EDGE_CONNECTED");
+        }
+        if !s.origin.is_local() {
+            return refusal("OPERATOR_NOT_ON_SITE");
+        }
+        let principal = s.claims.principal.clone();
+        let edge = self.edge_node.clone();
+        let Some(desk) = self.cosign.as_mut() else {
+            return refusal("COSIGN_UNAVAILABLE");
+        };
+        match desk.check(&edge, &principal, req, now) {
+            Ok(grant) => {
+                let response = cosign::grant_response(&grant, now);
+                let ev = audit_event(
+                    &actor,
+                    "CONTROL_GRANT",
+                    &resource,
+                    Decision::Allow,
+                    &[],
+                    &response,
+                    now,
+                );
+                self.grants.insert(principal, grant);
+                (Decision::Allow, ev)
+            }
+            Err(ind) => refusal(ind),
         }
     }
 
@@ -348,6 +432,7 @@ impl EdgeSessions {
         }
         self.link = LinkState::Isolated;
         self.isolated_at = Some(unix(now));
+        self.grants.clear();
         let ids: Vec<String> = self.sessions.keys().cloned().collect();
         for id in ids {
             let resource = self.resource(&id);
@@ -392,6 +477,8 @@ impl EdgeSessions {
     /// same session id.
     pub fn rejoined(&mut self) {
         self.link = LinkState::Connected;
+        // Isolated grants end with isolation; control now needs a new core sign-in (A-8).
+        self.grants.clear();
     }
 
     /// The session's mode, or `None` if there is no such session.
@@ -435,7 +522,19 @@ impl EdgeSessions {
             );
             return (Decision::Deny, ev);
         };
-        let refusal = if s.mode != Mode::Control {
+        let isolated_grant = self.link == LinkState::Isolated
+            && match (self.grants.get(&s.claims.principal), &self.cosign) {
+                (Some(g), Some(desk)) => {
+                    desk.grant_valid(g, &self.edge_node, &s.claims.principal, now)
+                }
+                _ => false,
+            };
+        let refusal = if isolated_grant {
+            None
+        } else if self.link == LinkState::Isolated && self.grants.contains_key(&s.claims.principal)
+        {
+            Some("GRANT_EXPIRED")
+        } else if s.mode != Mode::Control {
             Some("SESSION_READ_ONLY")
         } else if self.link == LinkState::Isolated {
             Some("EDGE_ISOLATED")
@@ -459,6 +558,16 @@ impl EdgeSessions {
         );
         (decision, ev)
     }
+}
+
+/// A P-256 key from the key store's public key (DER OCTET STRING or bare SEC1 point).
+/// Only the exact DER form is unwrapped (see A-6's 1-in-256 fix).
+pub(crate) fn point_key(public_key: &[u8]) -> Result<VerifyingKey, String> {
+    let point = match public_key {
+        [0x04, 0x41, rest @ ..] if rest.len() == 65 && rest[0] == 0x04 => rest,
+        p => p,
+    };
+    VerifyingKey::from_sec1_bytes(point).map_err(|_| "public key is not a P-256 point".to_string())
 }
 
 fn unix(t: SystemTime) -> u64 {

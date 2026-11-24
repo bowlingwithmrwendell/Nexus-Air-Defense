@@ -30,6 +30,11 @@
 //! * While isolated, control comes back **only** through the two-person co-sign (A-5a,
 //!   [`cosign`]): the operator's card plus an on-site supervisor's card, ≤ 15 minutes,
 //!   granted under the edge key store's signature.
+//! * On reconnect, verified revocations come first (A-7a, #29): until a revocation list
+//!   signed **after** the cut has been applied, no remote session or API token is accepted and
+//!   telemetry replay waits ([`EdgeSessions::may_replay`]). That list ends every revoked
+//!   person's sessions at once, and everything they did while the edge was cut off is flagged
+//!   `REVOKED_WHILE_ISOLATED` with a P1 alert to Security Operations.
 //! * Every open, refusal, mode change, end, grant and control attempt returns a
 //!   `security.audit.v1` event.
 
@@ -40,6 +45,7 @@ pub use cosign::{request_bytes, CoSign, CoSignRequest, Grant, GrantSigner, MAX_G
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nexus_revocation::RevocationGuard;
 use nexus_security::access::{audit_event, Decision, LinkState, LoginRequest};
 use nexus_security::MAX_GRANT_SECONDS;
 use p256::ecdsa::signature::Verifier;
@@ -238,6 +244,29 @@ pub struct EdgeSessions {
     cosign: Option<CoSign>,
     /// Grants made while isolated, by principal.
     grants: BTreeMap<String, Grant>,
+    /// A-7a: the core's signed revocation lists, checked at the edge (A-6).
+    revocations: Option<RevocationGuard>,
+    /// A-7a: set on rejoin; cleared once a list signed after the cut is applied.
+    sync_pending: bool,
+    /// A-7a: control actions allowed while isolated: (principal, Unix seconds, action).
+    isolated_actions: Vec<(String, u64, String)>,
+}
+
+/// What applying a revocation list did (A-7a).
+#[derive(Debug, Clone)]
+pub struct RevocationReport {
+    /// The list's sequence number, or the indicator it was refused with.
+    pub result: Result<u64, String>,
+    /// Whether the edge may now accept non-local sessions and replay telemetry.
+    pub synced: bool,
+    /// Sessions ended because their person is revoked.
+    pub ended: Vec<String>,
+    /// Actions taken while isolated by a now-revoked person: (principal, Unix seconds, action).
+    pub flagged: Vec<(String, u64, String)>,
+    /// P1 alerts for Security Operations, one per revoked person who acted while isolated.
+    pub alerts: Vec<Value>,
+    /// `security.audit.v1` events, in order.
+    pub audit: Vec<Value>,
 }
 
 impl EdgeSessions {
@@ -250,7 +279,116 @@ impl EdgeSessions {
             sessions: BTreeMap::new(),
             cosign: None,
             grants: BTreeMap::new(),
+            revocations: None,
+            sync_pending: false,
+            isolated_actions: Vec::new(),
         }
+    }
+
+    /// Adds the core's revocation lists (A-6) to this edge (A-7a).
+    pub fn with_revocations(mut self, guard: RevocationGuard) -> Self {
+        self.revocations = Some(guard);
+        self
+    }
+
+    /// Whether telemetry replay may start: connected, and revocations applied since rejoining.
+    pub fn may_replay(&self) -> bool {
+        self.link == LinkState::Connected && !self.sync_pending
+    }
+
+    /// Applies a signed revocation list from the core (A-6 format). Connected: ends revoked
+    /// sessions at once (A-6). After rejoining: this is the step that must come first (A-7a).
+    pub fn apply_revocations(&mut self, wire: &[u8], now: SystemTime) -> RevocationReport {
+        let mut report = RevocationReport {
+            result: Err("REVOCATION_GUARD_MISSING".into()),
+            synced: !self.sync_pending,
+            ended: vec![],
+            flagged: vec![],
+            alerts: vec![],
+            audit: vec![],
+        };
+        let Some(guard) = self.revocations.as_mut() else {
+            return report;
+        };
+        let applied = guard.apply(wire, now);
+        report.audit.extend(applied.audit);
+        match applied.result {
+            Ok(seq) => report.result = Ok(seq),
+            Err(r) => {
+                report.result = Err(r.indicator().into());
+                return report;
+            }
+        }
+        let issued_at = guard.held_list().map(|l| l.issued_at).unwrap_or(0);
+        // A list signed before the cut cannot know what was revoked while cut off.
+        if self.sync_pending && self.isolated_at.is_some_and(|t| issued_at < t) {
+            report.result = Err("REVOCATION_LIST_PREDATES_RECONNECT".into());
+        }
+        // End revoked people's sessions, whatever the link state.
+        let guard = self.revocations.as_ref().expect("checked above");
+        let revoked: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| guard.is_revoked(&s.claims.principal, ""))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in revoked {
+            let s = self.sessions.remove(&id).expect("listed above");
+            report.audit.push(audit_event(
+                &s.actor(),
+                "SESSION_END",
+                &format!("edge/{}/session/{id}", self.edge_node),
+                Decision::Quarantine,
+                &["CREDENTIAL_REVOKED"],
+                "SESSION_ENDED",
+                now,
+            ));
+            self.grants.remove(&s.claims.principal);
+            report.ended.push(id);
+        }
+        if report.result.is_err() {
+            return report;
+        }
+        // Flag what revoked people did while isolated.
+        let mut by_person: BTreeMap<String, usize> = BTreeMap::new();
+        for (who, at, action) in std::mem::take(&mut self.isolated_actions) {
+            if !guard.is_revoked(&who, "") {
+                continue;
+            }
+            let actor = LoginRequest {
+                principal: who.clone(),
+                role: "unknown".into(),
+                local: true,
+                device_fingerprint: "unknown".into(),
+                source_ip: "unknown".into(),
+            };
+            report.audit.push(audit_event(
+                &actor,
+                &action,
+                &format!("edge/{}/control", self.edge_node),
+                Decision::Quarantine,
+                &["REVOKED_WHILE_ISOLATED"],
+                &format!("ACTION_FLAGGED_FOR_REVIEW taken_at={at}"),
+                now,
+            ));
+            *by_person.entry(who.clone()).or_default() += 1;
+            report.flagged.push((who, at, action));
+        }
+        for (who, n) in by_person {
+            report.alerts.push(serde_json::json!({
+                "priority": "P1",
+                "to": "SECURITY_OPERATIONS",
+                "edge": self.edge_node,
+                "principal": who,
+                "reason": "REVOKED_WHILE_ISOLATED",
+                "actions": n,
+            }));
+        }
+        if self.link == LinkState::Connected {
+            self.sync_pending = false;
+        }
+        report.synced = !self.sync_pending;
+        report
     }
 
     /// Adds the two-person co-sign desk (A-5a).
@@ -374,6 +512,9 @@ impl EdgeSessions {
             };
             return refuse(&unknown, ind);
         }
+        if self.sync_pending && !origin.is_local() {
+            return refuse(&unknown, "REVOCATIONS_NOT_YET_APPLIED");
+        }
         let claims = match self.check.verify(token, device_id, now) {
             Ok(c) => c,
             Err(r) => return refuse(&unknown, r.indicator()),
@@ -433,6 +574,7 @@ impl EdgeSessions {
         self.link = LinkState::Isolated;
         self.isolated_at = Some(unix(now));
         self.grants.clear();
+        self.isolated_actions.clear();
         let ids: Vec<String> = self.sessions.keys().cloned().collect();
         for id in ids {
             let resource = self.resource(&id);
@@ -476,6 +618,10 @@ impl EdgeSessions {
     /// needs a fresh sign-in at the core (A-8), passed to [`EdgeSessions::open`] with the
     /// same session id.
     pub fn rejoined(&mut self) {
+        if self.link == LinkState::Isolated {
+            // A-7a: revocations first. Only meaningful if this edge receives lists.
+            self.sync_pending = self.revocations.is_some();
+        }
         self.link = LinkState::Connected;
         // Isolated grants end with isolation; control now needs a new core sign-in (A-8).
         self.grants.clear();
@@ -501,7 +647,12 @@ impl EdgeSessions {
     }
 
     /// Decides a control action (e.g. `TRACK_OVERRIDE`) for a session.
-    pub fn control(&self, session_id: &str, action: &str, now: SystemTime) -> (Decision, Value) {
+    pub fn control(
+        &mut self,
+        session_id: &str,
+        action: &str,
+        now: SystemTime,
+    ) -> (Decision, Value) {
         let resource = format!("edge/{}/control", self.edge_node);
         let Some(s) = self.sessions.get(session_id) else {
             let actor = LoginRequest {
@@ -556,6 +707,10 @@ impl EdgeSessions {
             response,
             now,
         );
+        if isolated_grant {
+            let who = s.claims.principal.clone();
+            self.isolated_actions.push((who, unix(now), action.into()));
+        }
         (decision, ev)
     }
 }

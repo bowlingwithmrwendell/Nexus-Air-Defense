@@ -25,6 +25,12 @@ REALM_KRB=NAD.TEST
 BASE_DN="dc=nad,dc=test"
 SOFTHSM_MODULE=/usr/lib/softhsm/libsofthsm2.so
 FAILED=0
+# GATEWAY=1: the A-1b build. Cards connect to the NAD sign-in gateway (GW_BIN), which is the only
+# way to Keycloak; Keycloak is not published outside the private network and reads the verified
+# card from the gateway's header. GATEWAY=0: the original spike (cards straight to Keycloak).
+GATEWAY="${GATEWAY:-0}"
+GW_BIN="${GW_BIN:-}"
+GW_IMAGE="${GW_IMAGE:-ubuntu:24.04}"
 
 rand() { openssl rand -hex 16; }
 ADMIN_PW="$(rand)"; DM_PW="$(rand)"; KC_PW="$(rand)"; CARD_PIN="$(rand | cut -c1-8)"; SO_PIN="$(rand | cut -c1-8)"
@@ -143,8 +149,10 @@ make_rogue_card() {
     -subj "/CN=Rogue CA" -keyout "$WORK/rogue-ca.key" -out "$WORK/rogue-ca.pem" 2>/dev/null
   openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
     -subj "/O=$REALM_KRB/CN=op1" -keyout "$WORK/rogue.key" -out "$WORK/rogue.csr" 2>/dev/null
+  # A realistic card from another CA: X.509 v3 with the same uses as a real card.
+  printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n' > "$WORK/rogue.ext"
   openssl x509 -req -in "$WORK/rogue.csr" -CA "$WORK/rogue-ca.pem" -CAkey "$WORK/rogue-ca.key" \
-    -CAcreateserial -days 1 -out "$WORK/rogue.pem" 2>/dev/null
+    -CAcreateserial -days 1 -extfile "$WORK/rogue.ext" -out "$WORK/rogue.pem" 2>/dev/null
 }
 
 # ---------------------------------------------------------------- 3. Keycloak -----------
@@ -155,6 +163,7 @@ start_keycloak() {
   mkdir -p "$WORK/kc-certs"
   cp "$WORK/kc.pem" "$WORK/kc.key" "$WORK/ipa-ca.pem" "$WORK/kc-certs/"
   chmod 644 "$WORK/kc-certs/"*
+  if [ "$GATEWAY" = 1 ]; then start_keycloak_behind_gateway; return; fi
   docker run -d --name kc --network nad -p 8443:8443 \
     -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD="$KC_PW" \
     -v "$WORK/kc-certs:/certs:ro" "$KC_IMAGE" start-dev \
@@ -167,6 +176,47 @@ start_keycloak() {
     sleep 3
   done
   docker logs kc 2>&1 | tail -60; echo "Keycloak did not start"; exit 1
+}
+
+# Keycloak with no published port: only containers on the "nad" network reach it. It takes the
+# card from the gateway's header (its "nginx" lookup reads a URL-encoded PEM) and still checks the
+# chain itself against the FreeIPA CA (defence in depth).
+start_keycloak_behind_gateway() {
+  docker run -d --name kc --network nad \
+    -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD="$KC_PW" \
+    -v "$WORK/kc-certs:/certs:ro" "$KC_IMAGE" start-dev \
+    --http-enabled=true --proxy-headers=xforwarded --truststore-paths=/certs/ipa-ca.pem \
+    --spi-x509cert-lookup--provider=nginx \
+    --spi-x509cert-lookup--nginx--ssl-client-cert=ssl-client-cert \
+    --spi-x509cert-lookup--nginx--ssl-cert-chain-prefix=ssl-client-cert-chain \
+    --spi-x509cert-lookup--nginx--certificate-chain-length=1 \
+    --spi-events-listener--jboss-logging--success-level=info --spi-events-listener--jboss-logging--error-level=warn >/dev/null
+  for _ in $(seq 1 60); do
+    docker logs kc 2>&1 | grep -q "Listening on:" && { echo "Keycloak up (private network only)"; return; }
+    sleep 3
+  done
+  docker logs kc 2>&1 | tail -60; echo "Keycloak did not start"; exit 1
+}
+
+start_gateway() {
+  [ -x "$GW_BIN" ] || { echo "GW_BIN not set or not executable"; exit 1; }
+  mkdir -p "$WORK/gw"; cp "$GW_BIN" "$WORK/gw/nexus-signin-gateway"
+  local kc_ip
+  kc_ip=$(docker inspect -f '{{(index .NetworkSettings.Networks "nad").IPAddress}}' kc)
+  docker run -d --name gw --network nad -p 8443:8443 \
+    -v "$WORK/gw:/gw:ro" -v "$WORK/kc-certs:/certs:ro" \
+    -e NAD_GW_LISTEN=0.0.0.0:8443 -e NAD_GW_NODE=core-signin-01 \
+    -e NAD_GW_CERT=/certs/kc.pem -e NAD_GW_KEY=/certs/kc.key -e NAD_GW_CARD_CA=/certs/ipa-ca.pem \
+    -e NAD_GW_UPSTREAM="$kc_ip:8080" -e NAD_GW_UPSTREAM_HOST=localhost:8443 \
+    -e NAD_GW_TOKEN_PATH=/realms/nad/protocol/openid-connect/token \
+    "$GW_IMAGE" /gw/nexus-signin-gateway >/dev/null
+  # Wait for its "listening" line, not a test connection: the gateway audits every connection,
+  # a readiness probe included.
+  for _ in $(seq 1 30); do
+    docker logs gw 2>&1 >/dev/null | grep -q "listening on" && { echo "gateway up"; return; }
+    sleep 1
+  done
+  docker logs gw 2>&1 | tail -30; echo "gateway did not start"; exit 1
 }
 
 kcadm() { docker exec -i kc /opt/keycloak/bin/kcadm.sh "$@"; }
@@ -332,6 +382,8 @@ check_cases() {
   docker logs kc 2>&1 | grep -iE "type=\"?LOGIN|x509|x\.509|certificate|ocsp|revoked|access_denied" \
     | grep -viE "Initializing|Truststore|feature|profile|listening" | cut -c1-260 | tail -40 || true
 
+  if [ "$GATEWAY" = 1 ]; then check_gateway; fi
+
   # Audit: Keycloak recorded the successes and failures.
   local ev
   ev=$(kcadm get events -r nad --fields type,userId,error,details --format csv --noquotes 2>/dev/null || true)
@@ -347,6 +399,48 @@ check_cases() {
   fi
 }
 
+# A-1b build checks: the gateway is the only way in, and it audited every attempt above.
+check_gateway() {
+  # A client with no card forges the certificate header: refused, never a token.
+  local forged body r
+  forged=$(python3 -c "import sys,urllib.parse;print(urllib.parse.quote(open(sys.argv[1]).read(),safe=''))" "$WORK/op1.pem")
+  body="grant_type=password&client_id=nad-console"
+  r=$(curl -s --max-time 10 --cacert "$WORK/kc.pem" -H "ssl-client-cert: $forged" \
+        -d "$body" https://localhost:8443/realms/nad/protocol/openid-connect/token || true)
+  if echo "$r" | grep -q '"access_token"'; then result "forged-header-denied" FAIL "token issued"
+  else result "forged-header-denied" PASS "$(echo "$r" | why)"; fi
+
+  # Keycloak is not reachable from outside the private network.
+  if [ -z "$(docker port kc)" ] && ! curl -s --max-time 3 http://localhost:8080/ >/dev/null 2>&1; then
+    result "keycloak-only-via-gateway" PASS "no published port"
+  else
+    result "keycloak-only-via-gateway" FAIL "$(docker port kc)"
+  fi
+
+  # One gateway audit record per attempt, in order, each valid security.audit.v1.
+  docker logs gw 2>/dev/null > "$WORK/gateway-audit.jsonl"
+  echo "--- gateway audit records"; cat "$WORK/gateway-audit.jsonl"
+  local got
+  got=$(python3 - "$WORK/gateway-audit.jsonl" <<'PY'
+import json, sys
+need = {"schema_version","audit_id","timestamp_utc","actor","action","resource","decision","threat_indicators","automated_response_taken"}
+out = []
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if not line:
+        continue
+    e = json.loads(line)
+    assert set(e) == need, sorted(set(e) ^ need)
+    out.append(e["decision"] + ":" + (e["threat_indicators"][0] if e["threat_indicators"] else "-")
+               + ":" + e["actor"]["principal_id"])
+print(" ".join(out))
+PY
+)
+  local want="ALLOW:-:op1 DENY:NO_NAD_ROLE:nogroup1 DENY:CARD_CERT_WRONG_ISSUER:op1 DENY:CARD_CERT_REVOKED:revoked1 DENY:REVOCATION_CHECK_FAILED:op1 DENY:CARD_CERT_MISSING:unknown"
+  if [ "$got" = "$want" ]; then result "gateway-audits-every-attempt" PASS "6 of 6 attempts"
+  else result "gateway-audits-every-attempt" FAIL "got: $got | want: $want"; fi
+}
+
 # ---------------------------------------------------------------- run -------------------
 start_ipa
 setup_ipa_users
@@ -354,7 +448,9 @@ for u in op1 nogroup1 revoked1; do make_card $u; done
 make_rogue_card
 start_keycloak
 configure_keycloak
+if [ "$GATEWAY" = 1 ]; then start_gateway; fi
 check_cases
 echo; echo "== results =="; cat "$WORK/results.txt"
-docker inspect --format '{{.Config.Image}} {{.Image}}' ipa kc | tee "$WORK/images.txt"
+containers=(ipa kc); [ "$GATEWAY" = 1 ] && containers+=(gw)
+docker inspect --format '{{.Config.Image}} {{.Image}}' "${containers[@]}" | tee "$WORK/images.txt"
 exit $FAILED

@@ -13,6 +13,7 @@ members = [
     "crates/test-pki",
     "services/edge",
     "services/core",
+    "services/signin-gateway",
 ]
 
 [workspace.package]

@@ -217,8 +217,10 @@ impl TrustStore {
         })
     }
 
-    /// Checks a card certificate at `now`. Returns `(principal, role)`.
-    fn check_card(&self, cert_der: &[u8], now: i64) -> Result<(String, String), Refusal> {
+    /// Checks a card certificate at `now` (Unix seconds). Returns `(principal, role)`.
+    /// Also used at the edge for the isolated two-person co-sign (A-5a), so there is one
+    /// card check, not two (R-2).
+    pub fn check_card(&self, cert_der: &[u8], now: i64) -> Result<(String, String), Refusal> {
         check_issuer_allowed(cert_der).map_err(issuer_refusal)?;
         let (_, ca) =
             X509Certificate::from_der(&self.ca_der).map_err(|_| Refusal::CertUnreadable)?;
@@ -526,7 +528,12 @@ impl<S: TokenSigner> SignInService<S> {
 
 /// The card proved it holds the certificate's private key by signing the challenge.
 /// Cards are P-256 (PIV on FIPS keys, ADR-003); any other key type is refused.
-fn verify_card_proof(cert_der: &[u8], challenge: &[u8], signature: &[u8]) -> Result<(), Refusal> {
+/// Checks the card's own signature (DER ECDSA) over `challenge` with the key in its certificate.
+pub fn verify_card_proof(
+    cert_der: &[u8],
+    challenge: &[u8],
+    signature: &[u8],
+) -> Result<(), Refusal> {
     let (_, cert) = X509Certificate::from_der(cert_der).map_err(|_| Refusal::CertUnreadable)?;
     let key = VerifyingKey::from_public_key_der(cert.public_key().raw)
         .map_err(|_| Refusal::CardProofInvalid)?;

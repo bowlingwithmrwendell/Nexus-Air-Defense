@@ -254,6 +254,19 @@ impl RevocationGuard {
         self.held.as_ref().map(|l| l.seq)
     }
 
+    /// The list held, if any (A-7a reads when it was issued).
+    pub fn held_list(&self) -> Option<&RevocationList> {
+        self.held.as_ref()
+    }
+
+    /// Whether the held list revokes this principal (any card) or this card serial.
+    /// `false` when no list is held: callers that must fail closed check [`Self::held_seq`].
+    pub fn is_revoked(&self, principal: &str, card_serial: &str) -> bool {
+        self.held
+            .as_ref()
+            .is_some_and(|l| is_revoked(l, principal, &card_serial.to_ascii_lowercase()))
+    }
+
     /// Checks and applies a list from the core. A refused list changes nothing.
     pub fn apply(&mut self, wire: &[u8], now: SystemTime) -> Applied {
         let resource = format!("edge/{}/revocation-list", self.edge_node);

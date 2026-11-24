@@ -289,7 +289,13 @@ configure_keycloak() {
   set_req deny-access-authenticator REQUIRED >/dev/null
   kcadm create "authentication/executions/$cond/config" -r nad -s alias=no-nad-role \
     -s 'config={"condUserRole":"nad-access","negate":"true"}' >/dev/null
+  # Pin the card issuer to the FreeIPA CA (Keycloak's own check, behind the gateway's): even if
+  # the truststore ever holds another CA, only FreeIPA-issued cards are accepted.
+  local ca_dn
+  ca_dn=$(openssl x509 -in "$WORK/ipa-ca.pem" -noout -subject -nameopt RFC2253 | sed 's/^subject=//')
+  echo "card issuer pinned to: $ca_dn"
   kcadm create "authentication/executions/$x509/config" -r nad -s alias=nad-x509 -s 'config={
+    "x509-cert-auth.casubjectdn":"'"$ca_dn"'",
     "x509-cert-auth.mapping-source-selection":"Match SubjectDN using regular expression",
     "x509-cert-auth.regular-expression":"CN=(.*?)(?:,|$)",
     "x509-cert-auth.mapper-selection":"Username or Email",
@@ -383,6 +389,13 @@ check_cases() {
     | grep -viE "Initializing|Truststore|feature|profile|listening" | cut -c1-260 | tail -40 || true
 
   if [ "$GATEWAY" = 1 ]; then check_gateway; fi
+
+  # Keycloak warns on every sign-in while the card issuer is not pinned.
+  if docker logs kc 2>&1 | grep -q "x509-cert-auth.casubjectdn' is empty"; then
+    result "card-issuer-pinned" FAIL "Keycloak reports the card issuer is not pinned"
+  else
+    result "card-issuer-pinned" PASS "no warning from Keycloak"
+  fi
 
   # Audit: Keycloak recorded the successes and failures.
   local ev

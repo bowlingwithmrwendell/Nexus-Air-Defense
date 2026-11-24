@@ -42,6 +42,8 @@ Also merged during the sprint: #49 (board-history snapshots for Sprint 0, closin
 |---|---|
 | Points committed | 26 (A-1a 8, E-1 3, E-2 5, E-6 5, G-1 3, G-2 2) |
 | **Points completed (velocity)** | **26** (Sprint 0: 36) |
+
+> **Restated Nov 24 (Sprint 3 Review):** on the full Dev + Test basis used from Sprint 2 on, Sprint 1 is **31** points. A-1a's estimate is Dev 8 + Test 5 = 13, and it was counted here at its Dev figure, 8. The 26 above is kept as recorded.
 | Stories completed | 6 of 6 |
 | Task sub-issues closed | 16 (#74–#89) |
 | Pull requests merged for sprint stories | 7 (#68, #69, #73, #90, #91, #92, #94), each with both CI checks green at merge |

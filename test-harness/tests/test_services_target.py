@@ -46,11 +46,43 @@ def test_clock_is_real_time_and_moves_forward(svc):
 
 
 def test_missing_capability_is_a_named_skip_not_a_pass(svc):
-    # The edge service has no islanding yet (Feature 2), so the harness must say so.
-    with pytest.raises(Unsupported, match="edge_status on nexus-edge"):
-        _ = svc.edge_status
-    with pytest.raises(Unsupported, match="backhaul cut"):
-        svc.cut_backhaul()
+    # The edge service has no cluster roles yet (E-7), and no service fails nodes over, so
+    # the harness must say so rather than pass.
+    with pytest.raises(Unsupported, match="cluster_roles on nexus-edge"):
+        _ = svc.vip_owner
+    with pytest.raises(Unsupported, match="BMC power control"):
+        svc.power_off("edge-a")
+
+
+def test_edge_islands_through_its_own_monitor(svc):
+    # E-4: the fault goes in through the control channel; the decision is the service's own.
+    assert svc.edge_status == "HEALTHY"
+    t0 = svc.now
+    svc.cut_backhaul()
+    svc.wait(300)
+    iso = svc.first_status("ISOLATED", after=t0)
+    assert iso is not None and iso.data["cause"] == "WAN_SEVERED"
+    assert svc.edge_status == "ISOLATED"
+    svc.restore_backhaul()
+    svc.wait(400)
+    assert svc.edge_status == "HEALTHY"
+
+
+def test_silent_link_probe_islands_the_edge(svc):
+    # Product Owner failure case 1: if the monitor itself goes quiet, fail closed.
+    t0 = svc.now
+    svc.pause_link_probe()
+    svc.wait(300)
+    iso = svc.first_status("ISOLATED", after=t0)
+    assert iso is not None and iso.data["cause"] == "MONITOR_SILENT"
+    assert iso.t_ms - t0 <= 100
+
+
+def test_service_refuses_bad_fault_values(svc):
+    from nexus_harness.services import ServiceError
+
+    with pytest.raises(ServiceError, match="pct must be 0-100"):
+        svc.set_loss(150)
 
 
 def test_long_real_time_wait_is_a_named_skip(svc):

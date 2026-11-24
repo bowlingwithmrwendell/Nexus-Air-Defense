@@ -49,9 +49,20 @@ pub trait Service {
 pub fn serve<S: Service, R: BufRead, W: Write>(
     svc: &mut S,
     input: R,
-    mut output: W,
+    output: W,
 ) -> std::io::Result<()> {
-    let started = Instant::now();
+    serve_from(svc, input, output, Instant::now())
+}
+
+/// Like [`serve`], but `now` and `wait` count from `started`. A service that runs its own
+/// timed work on another thread (the edge link monitor, E-4) passes the same `Instant` to
+/// both, so the times the harness reads and the times on events share one clock.
+pub fn serve_from<S: Service, R: BufRead, W: Write>(
+    svc: &mut S,
+    input: R,
+    mut output: W,
+    started: Instant,
+) -> std::io::Result<()> {
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {

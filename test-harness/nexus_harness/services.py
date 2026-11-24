@@ -151,6 +151,24 @@ class ServicesTarget(Target):
             # Real time cannot be fast-forwarded: soak and 72 h buffer runs belong on staging.
             raise Unsupported(f"real-time wait of {int(ms)} ms (services limit {MAX_WAIT_MS} ms)")
         self._need("nexus-edge", "clock").call("wait", ms=int(ms))
+        self._pull_events()
+
+    # ---- events: status changes, health records and alerts raised inside the services ----
+    def _pull_events(self) -> None:
+        """Copies every event the edge raised since the last pull into `self.log`.
+
+        Events carry the service's own time (`t_ms`, same clock as `now`), so a test measures
+        when the service changed state, not when the harness happened to ask.
+        """
+        if "events" not in self.capabilities("nexus-edge"):
+            return
+        for ev in self.services["nexus-edge"].call("events")["events"]:
+            data = {k: v for k, v in ev.items() if k not in ("kind", "t_ms")}
+            self.log.emit(int(ev["t_ms"]), "nexus-edge", ev["kind"], **data)
+
+    def first_status(self, status: str, after: int):
+        self._pull_events()
+        return super().first_status(status, after)
 
     # ---- edge cluster: answered only once the edge service reports the capability --------
     @property
@@ -168,3 +186,22 @@ class ServicesTarget(Target):
     @property
     def edge_status(self) -> str:
         return self._need("nexus-edge", "edge_status").call("edge_status")["status"]
+
+    # ---- backhaul faults (E-4): a test link inside the edge service ----------------------
+    # On staging the same tests drive the real interface (nexus_harness.faults); here the
+    # fault is applied to the link the edge's monitor reads, so its real decision logic runs.
+    def cut_backhaul(self) -> None:
+        self._need("nexus-edge", "backhaul_faults").call("cut_backhaul")
+
+    def restore_backhaul(self) -> None:
+        self._need("nexus-edge", "backhaul_faults").call("restore_backhaul")
+
+    def set_loss(self, pct: float) -> None:
+        self._need("nexus-edge", "backhaul_faults").call("set_loss", pct=float(pct))
+
+    def set_latency(self, ms: int) -> None:
+        self._need("nexus-edge", "backhaul_faults").call("set_latency", ms=float(ms))
+
+    def pause_link_probe(self, paused: bool = True) -> None:
+        """Failure case 1: the link monitor's own probe stops reporting."""
+        self._need("nexus-edge", "backhaul_faults").call("pause_link_probe", paused=paused)

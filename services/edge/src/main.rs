@@ -20,7 +20,7 @@ fn main() -> ExitCode {
 #[cfg(feature = "harness")]
 fn run_harness() -> ExitCode {
     let started = std::time::Instant::now();
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(link::Shared::new()));
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(link::Shared::new(started)));
     let probe = link::spawn_monitor(shared.clone(), started);
     let mut svc = Svc {
         shared: shared.clone(),
@@ -53,7 +53,13 @@ impl nexus_harness_control::Service for Svc {
         nexus_schemas::ALL.iter().map(|(id, _)| *id).collect()
     }
     fn capabilities(&self) -> Vec<&'static str> {
-        vec!["login_gate", "edge_status", "backhaul_faults", "events"]
+        vec![
+            "login_gate",
+            "edge_status",
+            "backhaul_faults",
+            "events",
+            "edge_sessions",
+        ]
     }
     fn handle(
         &mut self,
@@ -96,6 +102,59 @@ impl nexus_harness_control::Service for Svc {
                     .unwrap_or(true);
                 Ok(json!({}))
             }
+            // A-3: sign in, ask a session's mode, try a control action.
+            "edge_login" => {
+                let principal = req
+                    .get("principal")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let local = req
+                    .get("local")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                if principal.is_empty() {
+                    return Some(Err("principal is required".into()));
+                }
+                let token = s.test_core.mint(principal, link::DEVICE);
+                let origin = if local {
+                    nexus_edge_access::Origin::Console
+                } else {
+                    nexus_edge_access::Origin::Remote
+                };
+                let now = std::time::SystemTime::now();
+                let (d, audit) =
+                    s.sessions
+                        .open(principal, &token, link::DEVICE, origin, "10.20.4.17", now);
+                let t = link::now_ms(&s);
+                s.events.push(
+                    json!({"kind": "audit", "t_ms": t, "decision": d.as_str(), "payload": audit}),
+                );
+                Ok(json!({"decision": d.as_str()}))
+            }
+            "edge_session_mode" => {
+                let principal = req
+                    .get("principal")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                Ok(json!({"mode": s.sessions.mode(principal).map(|m| m.as_str())}))
+            }
+            "edge_control" => {
+                let principal = req
+                    .get("principal")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let action = req
+                    .get("action")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("TRACK_OVERRIDE");
+                let now = std::time::SystemTime::now();
+                let (d, audit) = s.sessions.control(principal, action, now);
+                let t = link::now_ms(&s);
+                s.events.push(
+                    json!({"kind": "audit", "t_ms": t, "decision": d.as_str(), "payload": audit}),
+                );
+                Ok(json!({"decision": d.as_str()}))
+            }
             // Hands over every event raised since the last call, oldest first.
             "events" => Ok(json!({"events": std::mem::take(&mut s.events)})),
             _ => return None,
@@ -109,6 +168,7 @@ impl nexus_harness_control::Service for Svc {
 /// logic it will feed is the same `nexus_link_monitor::LinkMonitor` used here.
 #[cfg(feature = "harness")]
 mod link {
+    use nexus_edge_access::{CoreTokenCheck, EdgeSessions};
     use nexus_link_monitor::{
         health_event, Change, LinkMonitor, NodeFigures, Sample, Status, Thresholds,
     };
@@ -121,23 +181,76 @@ mod link {
     /// Probe period. 5 ms keeps a full cut well inside the 100 ms islanding limit.
     pub const TICK: Duration = Duration::from_millis(5);
 
+    /// Device id the harness signs in from.
+    pub const DEVICE: &str = "edge-a-console";
+
     pub struct Shared {
         pub link: Sample,
         pub probe_paused: bool,
         pub monitor: LinkMonitor,
         pub events: Vec<Value>,
         pub stop: bool,
+        pub started: Instant,
+        /// A-3: the edge's sessions, checked against the core's public key.
+        pub sessions: EdgeSessions,
+        /// Harness stand-in for the core's token key (see Cargo.toml).
+        pub test_core: TestCore,
     }
 
     impl Shared {
-        pub fn new() -> Self {
+        pub fn new(started: Instant) -> Self {
+            let test_core = TestCore::new();
+            let check = CoreTokenCheck::new(&test_core.public_key()).expect("test core key");
             Self {
                 link: Sample::GOOD,
                 probe_paused: false,
                 monitor: LinkMonitor::new(Thresholds::default(), 0),
                 events: Vec::new(),
                 stop: false,
+                started,
+                sessions: EdgeSessions::new(NODE_ID, check),
+                test_core,
             }
+        }
+    }
+
+    pub fn now_ms(s: &Shared) -> u64 {
+        s.started.elapsed().as_millis() as u64
+    }
+
+    /// Throwaway core token key, made fresh per run. Never a production component.
+    pub struct TestCore(p256::ecdsa::SigningKey);
+
+    impl TestCore {
+        fn new() -> Self {
+            let mut b = [0u8; 32];
+            getrandom::fill(&mut b).expect("operating system random number generator");
+            Self(p256::ecdsa::SigningKey::from_slice(&b).expect("random P-256 key"))
+        }
+        fn public_key(&self) -> Vec<u8> {
+            self.0.verifying_key().to_sec1_bytes().to_vec()
+        }
+        /// A token in the core's format (A-1a): claims signed raw r||s, 15 minutes.
+        pub fn mint(&self, principal: &str, device: &str) -> String {
+            use p256::ecdsa::signature::Signer;
+            let iat = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let mut jti = [0u8; 16];
+            getrandom::fill(&mut jti).expect("operating system random number generator");
+            // Keys in sorted order, as the core writes them.
+            let claims = json!({
+                "aud": "nexus-core", "device": device, "exp": iat + 900, "iat": iat,
+                "jti": nexus_edge_access::hex(&jti), "role": "operator", "sub": principal,
+            });
+            let raw = serde_json::to_vec(&claims).expect("claims serialise");
+            let sig: p256::ecdsa::Signature = self.0.sign(&raw);
+            format!(
+                "nad1.{}.{}",
+                nexus_edge_access::hex(&raw),
+                nexus_edge_access::hex(&sig.to_bytes())
+            )
         }
     }
 
@@ -155,6 +268,20 @@ mod link {
             let sample = (!s.probe_paused).then_some(s.link);
             if let Some(c) = s.monitor.tick(now_ms, sample) {
                 record(&mut s.events, &c);
+                // A-3: islanding makes every session safe in the same tick (≤ 100 ms).
+                if c.to == Status::Isolated {
+                    let report = s.sessions.islanded(SystemTime::now());
+                    s.events
+                        .push(json!({"kind": "sessions_read_only", "t_ms": c.at_ms,
+                        "read_only": report.read_only, "ended": report.ended}));
+                    for audit in report.audit {
+                        s.events.push(json!({"kind": "audit", "t_ms": c.at_ms,
+                            "decision": audit["decision"].clone(), "payload": audit}));
+                    }
+                } else if c.from == Status::Isolated {
+                    // Rejoining restores no control (A-8): sessions stay read-only.
+                    s.sessions.rejoined();
+                }
             }
         })
     }

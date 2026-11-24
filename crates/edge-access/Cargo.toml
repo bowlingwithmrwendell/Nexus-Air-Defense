@@ -1,0 +1,25 @@
+[package]
+name = "nexus-edge-access"
+description = "Edge sessions (A-3, #34): sessions open only from a core-signed token checked at the edge; on islanding every console session goes read-only and remote sessions and API tokens end; every change audited."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexus-security.workspace = true
+serde_json.workspace = true
+# The edge checks the core's token signature with the same vetted library as A-6 (R-2).
+# It holds only the core's PUBLIC key.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+
+[dev-dependencies]
+getrandom = "0.3"
+nexus-schemas.workspace = true
+nexus-keystore = { path = "../keystore" }
+# Compatibility: tokens from the real core sign-in service (A-1a) must verify at the edge.
+nexus-signin = { path = "../signin" }
+nexus-posture = { path = "../posture" }
+nexus-test-pki.workspace = true
+nexus-security = { workspace = true, features = ["test-ca"] }
+sha2 = "0.10"

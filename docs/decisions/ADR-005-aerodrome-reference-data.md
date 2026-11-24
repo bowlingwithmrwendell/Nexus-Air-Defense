@@ -1,6 +1,6 @@
 # ADR-005 — US aerodrome reference data
 
-**Spike:** SP-1 (#93, task #116) · **Status:** PROPOSED — awaiting Product Owner review · **Date:** 2026-11-23
+**Spike:** SP-1 (#93, task #116) · **Status:** ACCEPTED — 2026-11-24, Product Owner · **Date:** 2026-11-23
 **Depends on:** ADR-002 (NATS), E-2 (key store), A-6 (signed lists, refuse older) · **Rules applied:** free tools and data only · air-gapped · strict access by default · checked against FAA sources (G-2 R-1)
 
 ## Why this exists
@@ -88,8 +88,10 @@ Use in FR-2.1 incursion detection is sized with the FR-2.1 stories, which do not
 
 ## Product Owner review
 
-- [ ] **1. Approve the answers above** (LID as key, NASR as source, edge keeps a copy, no change to `telemetry.track.v1`), or note changes: ______
-- [ ] **2. Import rule:** data officer + supervisor co-sign (proposed), or another rule: ______
-- [ ] **3. Military fields not in NASR:** out of scope for now / need a military source (new spike)
-- [ ] **4. Blueprint wording:** approve the FR-1.4 text above. You add it to the Google Doc master first, then it goes into `Architecture.MD` (task #117)
-- [ ] **5. Stories R-1 to R-6:** create in the backlog as sized (task #117)
+- [x] **1. Answers approved** as written: FAA LID as key, ICAO second, IATA display only; FAA NASR as source; edge keeps its own copy; `telemetry.track.v1` unchanged
+- [x] **2. Import rule:** data officer + supervisor co-sign (two-person import)
+- [x] **3. Military fields not in NASR:** out of scope for now
+- [x] **4. Blueprint wording:** FR-1.4 approved as drafted above. **Wendell adds it to the Google Doc master first**, then it goes into `Architecture.MD`
+- [x] **5. Stories R-1 to R-6:** create in the backlog as sized (23 pts)
+
+> **Record note (2026-11-24):** this ADR merged on 2026-11-23 (#122) before review. The Product Owner decided on 2026-11-24 by accepting the recommended defaults.

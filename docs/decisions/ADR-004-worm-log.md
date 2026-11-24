@@ -1,6 +1,6 @@
 # ADR-004 — Where the WORM security log lives
 
-**Story:** E-5 (#63) · **Status:** PROPOSED — awaiting Product Owner decision · **Date:** 2026-11-23
+**Story:** E-5 (#63) · **Status:** ACCEPTED — 2026-11-24, Product Owner · **Date:** 2026-11-23
 **Depends on:** ADR-002 (NATS + JetStream), ADR-003 (HSM/TPM keys) · **Needed by:** A-9 and every story whose acceptance criteria say "logged"
 **Rules applied:** Strict access by default · free tools only · air-gapped · checked against vendor documentation and a real server (G-2 R-1)
 
@@ -94,6 +94,8 @@ Even at ten times that rate, 72 hours fits on about 21 GB of the edge's encrypte
 
 ## Decision (Product Owner)
 
-- [ ] **Storage:** approve B (JetStream deny-delete + hash chain + core mirror), or choose another option: ______
-- [ ] **Retention at the core:** ______ (for example 1 year, 3 years or 7 years; the blueprint does not say)
-- [ ] **Object-lock archive at the core:** not now / later if required by a customer or regulator
+- [x] **Storage:** B, as recommended: JetStream stream with deny-delete and deny-purge, hash chain with HSM/TPM-signed checkpoints, core mirror per edge
+- [x] **Retention at the core:** **3 years** (`max_age`). The edge keeps records ≥ 72 h and until the core has confirmed them
+- [x] **Object-lock archive at the core:** not now; revisit only if a customer or regulator requires WORM media
+
+> **Record note (2026-11-24):** this ADR merged on 2026-11-23 (#121) with these boxes empty, although E-5's acceptance criteria asked for the decision in the same PR. The Product Owner decided on 2026-11-24 by accepting the recommended defaults. This note records that order rather than rewriting history.

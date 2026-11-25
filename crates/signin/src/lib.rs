@@ -183,6 +183,15 @@ pub struct Outcome<T> {
     pub audit: Value,
 }
 
+/// Longest isolation an edge is built for (Architecture 4.1: 72-hour buffer).
+pub const ISOLATION_COVER: std::time::Duration = std::time::Duration::from_secs(72 * 3600);
+/// Margin on top (ADR-006): clock drift, and a list issued just before the cut.
+pub const CA_LIST_MARGIN: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+/// How long the CA's revocation list must stay valid (ADR-006, A-7c): 78 hours. The CA is set
+/// to this (A-1c). The edge's check does not change: a list past its `next_update` is refused.
+pub const CA_LIST_VALIDITY: std::time::Duration =
+    std::time::Duration::from_secs(ISOLATION_COVER.as_secs() + CA_LIST_MARGIN.as_secs());
+
 /// The CA root that card certificates must chain to, plus its current revocation list.
 pub struct TrustStore {
     ca_der: Vec<u8>,
@@ -215,6 +224,18 @@ impl TrustStore {
             crl_next_update: next,
             ca_der: ca_der.to_vec(),
         })
+    }
+
+    /// When the held revocation list stops being trusted (Unix seconds).
+    pub fn list_next_update(&self) -> i64 {
+        self.crl_next_update
+    }
+
+    /// Whether the held list, at `now` (Unix seconds), would still be valid after a full
+    /// [`ISOLATION_COVER`]. The core checks this before sending a list to its edges (ADR-006);
+    /// a list that falls short raises a caution there. It never changes the edge's check.
+    pub fn list_covers_isolation(&self, now: i64) -> bool {
+        self.crl_next_update - now >= ISOLATION_COVER.as_secs() as i64
     }
 
     /// Checks a card certificate at `now` (Unix seconds). Returns `(principal, role)`.

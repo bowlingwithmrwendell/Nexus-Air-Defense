@@ -85,7 +85,8 @@ fn stale_revocation_list_refuses_everyone() {
     // Fail closed: if revocations might be missing, nobody signs in.
     let (pki, tpm) = (TestPki::generate().unwrap(), SoftTpm::new());
     let mut svc = service(&pki, &tpm);
-    let later = now() + Duration::from_secs(2 * 24 * 3600);
+    // Just past the list's validity (78 h since ADR-006; was 24 h).
+    let later = now() + nexus_signin::CA_LIST_VALIDITY + Duration::from_secs(120);
     let out = sign_in(&mut svc, &pki.operator, &tpm, later);
     assert_eq!(out.result.err(), Some(Refusal::RevocationListStale));
 }

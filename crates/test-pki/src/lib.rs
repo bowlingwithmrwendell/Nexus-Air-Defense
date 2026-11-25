@@ -43,6 +43,10 @@ use time::{Duration, OffsetDateTime};
 
 /// Organization name on every certificate made here. Must match
 /// `nexus_security::issuer::TEST_CA_ORGANIZATION` (checked by a test).
+/// How long each revocation list stays valid (ADR-006, A-7c): 72 h of isolation plus a 6 h
+/// margin, the same as the real CA is set to. Test cards are valid longer than this.
+pub const CRL_VALIDITY_HOURS: i64 = 78;
+
 pub const TEST_CA_ORGANIZATION: &str = "Nexus Air Defense TEST CA - test builds only";
 
 /// Error from the test PKI.
@@ -114,7 +118,7 @@ impl TestPki {
         let (ca, issuer) = new_ca("ca", "NAD Test CA", now)?;
         let (rogue_ca, rogue_issuer) = new_ca("rogue_ca", "NAD Rogue CA (not trusted)", now)?;
 
-        let valid = (now - Duration::minutes(5), now + Duration::days(1));
+        let valid = (now - Duration::minutes(5), now + Duration::days(7));
         let operator = card(&issuer, "operator", "operator", "Test Operator 01", valid)?;
         let supervisor = card(
             &issuer,
@@ -224,6 +228,19 @@ impl TestPki {
         })
     }
 
+    /// The standard revocation list, but valid for `hours` instead of [`CRL_VALIDITY_HOURS`]
+    /// (A-7c tests: a CA still on a short default).
+    pub fn crl_valid_for_hours(&self, hours: i64) -> Result<Vec<u8>, Error> {
+        Ok(sign_crl_valid_for(
+            &self.issuer,
+            self.revoked_serials(),
+            OffsetDateTime::now_utc(),
+            hours,
+        )?
+        .der()
+        .to_vec())
+    }
+
     /// A new revocation list from the test CA listing exactly `serials` (DER), e.g. to test
     /// a revocation pushed during a run (A-6).
     pub fn crl_revoking(&self, serials: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
@@ -319,7 +336,7 @@ fn new_ca(
     let mut params = base_params(
         common_name,
         "ca",
-        (now - Duration::minutes(5), now + Duration::days(2)),
+        (now - Duration::minutes(5), now + Duration::days(30)),
     );
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
     params.key_usages = vec![
@@ -373,9 +390,18 @@ fn sign_crl(
     serials: &[Vec<u8>],
     now: OffsetDateTime,
 ) -> Result<rcgen::CertificateRevocationList, Error> {
+    sign_crl_valid_for(issuer, serials, now, CRL_VALIDITY_HOURS)
+}
+
+fn sign_crl_valid_for(
+    issuer: &CertifiedIssuer<'static, KeyPair>,
+    serials: &[Vec<u8>],
+    now: OffsetDateTime,
+    hours: i64,
+) -> Result<rcgen::CertificateRevocationList, Error> {
     CertificateRevocationListParams {
         this_update: now - Duration::minutes(1),
-        next_update: now + Duration::days(1),
+        next_update: now + Duration::hours(hours),
         crl_number: SerialNumber::from_slice(&now.unix_timestamp().to_be_bytes()),
         issuing_distribution_point: None,
         revoked_certs: serials

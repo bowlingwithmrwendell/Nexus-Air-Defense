@@ -1,12 +1,13 @@
 # Schemas — single source of truth
 
-The three blueprint data schemas (`Architecture.MD` section 3) live **only here**.
+The blueprint data schemas (`Architecture.MD` section 3) and the aerodrome reference bundle (FR-1.4) live **only here**.
 
 | File | Blueprint | Used by |
 |---|---|---|
 | `telemetry.track.v1.json` | 3.1 Airspace track telemetry | edge → core telemetry stream |
 | `system.health.v1.json` | 3.2 Node health | health stream, failover decisions |
 | `security.audit.v1.json` | 3.3 Security audit event | WORM security log |
+| `aero.reference.v1.json` | FR-1.4 Aeronautical reference data (ADR-005) | `nasr-bundle` (R-1) → signed import (R-2) → edges (R-3) |
 
 - **Rust services** embed these files at build time through `crates/schemas` (`include_str!`).
 - **Test harness** reads them from disk through `test-harness/nexus_harness/schemas`.

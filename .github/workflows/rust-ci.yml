@@ -157,6 +157,8 @@ jobs:
         working-directory: test-harness
         env:
           NEXUS_PROD_BIN_DIR: ${{ github.workspace }}/prod-bin
+          # Tools built above must be found: a missing one fails instead of skipping (R-1).
+          NEXUS_REQUIRE_BINARIES: "1"
         run: |
           python -m pip install --quiet -r requirements.txt
           python -m pytest --target=services -q -rps

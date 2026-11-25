@@ -1,6 +1,6 @@
 [package]
 name = "nexus-schemas"
-description = "The three blueprint data schemas (Architecture.MD section 3), embedded from <repo>/schemas"
+description = "The blueprint data schemas (Architecture.MD section 3) and aero.reference.v1, embedded from <repo>/schemas"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

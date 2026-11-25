@@ -1,4 +1,5 @@
-//! The three blueprint data schemas (Architecture.MD section 3).
+//! The blueprint data schemas (Architecture.MD section 3) and the aerodrome reference bundle
+//! (FR-1.4, ADR-005).
 //!
 //! The JSON Schema files live once, in `<repo>/schemas/`. This crate embeds those
 //! same files at compile time, and the Python test harness reads them from disk,
@@ -11,11 +12,15 @@ pub const SYSTEM_HEALTH_V1: &str = include_str!("../../../schemas/system.health.
 /// `security.audit.v1` — security and zero-trust audit event (blueprint 3.3).
 pub const SECURITY_AUDIT_V1: &str = include_str!("../../../schemas/security.audit.v1.json");
 
+/// `aero.reference.v1` — one FAA NASR cycle of US aerodromes (FR-1.4, ADR-005; R-1).
+pub const AERO_REFERENCE_V1: &str = include_str!("../../../schemas/aero.reference.v1.json");
+
 /// Every schema as `(id, raw JSON)`.
-pub const ALL: [(&str, &str); 3] = [
+pub const ALL: [(&str, &str); 4] = [
     ("telemetry.track.v1", TELEMETRY_TRACK_V1),
     ("system.health.v1", SYSTEM_HEALTH_V1),
     ("security.audit.v1", SECURITY_AUDIT_V1),
+    ("aero.reference.v1", AERO_REFERENCE_V1),
 ];
 
 /// Parse a schema by id. Returns `None` for an unknown id.

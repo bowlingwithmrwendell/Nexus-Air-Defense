@@ -136,7 +136,7 @@ Average of all five: **39.8**. Sprint 4 committed less than Sprint 3 on purpose 
 
 | Item | Status |
 |---|---|
-| **Feature 1 — Secure Operator Access (#11)** | **Every story under all four sub-features is done** (1.1: 5/5 · 1.2: 6/6 · 1.3: 5/5 · 1.4: 4/4). Product Owner to decide: close Feature 1 and its sub-features, or keep one open for the production host roles A-1c left for later |
+| **Feature 1 — Secure Operator Access (#11)** | **Every story under all four sub-features is done** (1.1: 5/5 · 1.2: 6/6 · 1.3: 5/5 · 1.4: 4/4). **Product Owner, 2026-11-25: close Feature 1 and its four sub-features at the Sprint 4 close.** Production host roles for the sign-in site will be a new story when deployment starts |
 | Feature 2 — Edge Sensing & Islanding (#13) | 2 of 3 children done; Sub-feature 2.1 (#195) holds R-1. Sensor ingestion, Kalman filtering and the encrypted backhaul (FR-1.1 to FR-1.3) have no stories yet |
 | Features 3 and 4 (#12, #14) | Not yet decomposed |
 | Feature 5 — AI Governance (#51) | 2 of 6 done; G-3 to G-6 sized (13 points) |
@@ -184,4 +184,4 @@ Average of all five: **39.8**. Sprint 4 committed less than Sprint 3 on purpose 
 
 **Proposed Sprint 5 goal (Product Owner to set):** live tracks on screen and aerodrome data safely in. SP-2, N-1, N-2, N-4, N-10, C-1, C-2, R-2, R-3, G-3, G-4 (49 points).
 
-Decided in refinement: ASTERIX sensor input; buffer keeps the newest on overflow; Sub-features 2.2, 2.3 and 4.1 created for the new stories; console in plain TypeScript and canvas. Estimates await approval.
+Decided in refinement: ASTERIX sensor input; buffer keeps the newest on overflow; Sub-features 2.2 (#199), 2.3 (#200) and 4.1 (#201) created; console in plain TypeScript and canvas; estimates approved. Stories #202–#215 created.

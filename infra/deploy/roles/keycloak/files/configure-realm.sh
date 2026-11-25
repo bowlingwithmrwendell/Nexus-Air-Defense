@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # A-1c: configures the "nad" realm from code (ported from the A-1b spike, which proved each step).
-# Idempotent: a realm marked as configured is left alone; a realm without the mark (an earlier
-# run stopped part-way) is deleted and rebuilt, so the result is always complete.
+# Idempotent: a complete realm is left alone; a realm missing its last step (an earlier run
+# stopped part-way) is deleted and rebuilt, so the result is always complete.
 set -euo pipefail
 kcadm() { docker exec -i kc /opt/keycloak/bin/kcadm.sh "$@"; }
 kcadm config credentials --server http://localhost:8080 --realm master --user admin --password "$KC_PW" >/dev/null
-MARK=nadConfiguredV1
-if kcadm get realms/nad --fields attributes >/tmp/nad-realm.json 2>/dev/null; then
-  if grep -q "$MARK" /tmp/nad-realm.json; then echo "already configured"; exit 0; fi
+# Marker: the last step below (the card flow bound to the nad-console client). Keycloak drops
+# custom realm attributes, so the realm's own final setting is the proof it is complete.
+if kcadm get realms/nad --fields realm >/dev/null 2>&1; then
+  if kcadm get clients -r nad -q clientId=nad-console --fields authenticationFlowBindingOverrides 2>/dev/null \
+       | grep -q '"direct_grant"'; then
+    echo "already configured"; exit 0
+  fi
   kcadm delete realms/nad
 fi
 
@@ -95,5 +99,4 @@ fi
   done
   flow=$(kcadm get authentication/flows -r nad | python3 -c "import json,sys;print(next(f['id'] for f in json.load(sys.stdin) if f['alias']=='nad-card'))")
   kcadm update "clients/$cid" -r nad -s "authenticationFlowBindingOverrides.direct_grant=$flow"
-  kcadm update realms/nad -s "attributes.$MARK=true"
 echo configured

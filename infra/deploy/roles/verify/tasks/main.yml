@@ -17,9 +17,10 @@
 
 - name: The CA revocation list is valid at least 72 h (ADR-006 wants 78 h)
   ansible.builtin.shell: |
-    docker exec ipa bash -c 'curl -sf http://localhost/ipa/crl/MasterCRL.bin -o /tmp/crl.der ||
-      curl -sfk https://localhost:8443/ca/ee/ca/getCRL?op=getCRL\&crlIssuingPoint=MasterCRL -o /tmp/crl.der'
-    next=$(docker exec ipa openssl crl -inform DER -in /tmp/crl.der -noout -nextupdate | cut -d= -f2)
+    # The list FreeIPA publishes (the file the CRL web address serves).
+    f=/var/lib/ipa/pki-ca/publish/MasterCRL.bin
+    next=$(docker exec ipa openssl crl -inform DER -in $f -noout -nextupdate | cut -d= -f2)
+    [ -n "$next" ] || { echo "could not read the CA revocation list"; exit 1; }
     left=$(( $(date -d "$next" +%s) - $(date +%s) ))
     echo "next update: $next ($((left/3600)) h away)"
     [ "$left" -ge $((72*3600)) ]

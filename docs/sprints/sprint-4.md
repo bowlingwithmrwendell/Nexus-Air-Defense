@@ -1,6 +1,6 @@
 # Sprint 4 — Planning, Review and Retrospective
 
-**Sprint:** 4 (Secure Operator Access: the isolated site, proven end to end) · **Dates:** Nov 24 – Dec 7, 2026 (Sprint 3 closed early, Nov 24) · **Status:** ALL WORK DONE (46 of 46, Nov 25) · review and retrospective drafted for the Product Owner to close
+**Sprint:** 4 (Secure Operator Access: the isolated site, proven end to end) · **Dates:** Nov 24 – Dec 7, 2026 (Sprint 3 closed early, Nov 24) · **Status:** CLOSED (Nov 25) · 46 of 46 · Product Owner merged the review and retrospective as written (#197)
 **Product Owner / Scrum Master:** Wendell Killette · **Board:** Nexus Air Defense — Delivery · **Planned:** Nov 24, 2026
 
 ## Sprint goal
@@ -65,7 +65,7 @@ All seven stories have acceptance criteria, estimates on the Dev + Test basis, A
 
 ## Review: what was delivered
 
-*Drafted from the sprint record on Nov 25 for the Product Owner to review and close.*
+*Drafted from the sprint record on Nov 25; the Product Owner closed the sprint with it as written (#197).*
 
 **Sprint goal: met.** The isolated site is proven through the running edge service: co-sign and reconnect (TC-G-01), the security log on the append-only stream, revocation lists that last a 72-hour isolation, and automatic breach containment. Both foundation items landed too: the sign-in site is built from code, and the first aerodrome data is in.
 
@@ -144,7 +144,7 @@ Average of all five: **39.8**. Sprint 4 committed less than Sprint 3 on purpose 
 
 ## Retrospective
 
-*Drafted from the sprint record for the Product Owner to edit and close.*
+*Drafted from the sprint record; the Product Owner closed the sprint with this retrospective as written (no edits).*
 
 ### What went well
 

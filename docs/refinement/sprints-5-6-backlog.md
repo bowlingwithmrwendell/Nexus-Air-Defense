@@ -1,6 +1,6 @@
 # Refinement — a healthy backlog for Sprints 5 and 6
 
-**Date:** 2026-11-25 · **Status:** PROPOSED, for the Product Owner · **Drafted by:** Claude (estimates proposed, not yet approved)
+**Date:** 2026-11-25 · **Status:** PROPOSED · questions 1–5 answered by the Product Owner (2026-11-25); estimates awaiting approval · **Drafted by:** Claude (estimates proposed, not yet approved)
 **Goal set by the Product Owner (2026-11-25):** enough Ready work for **two sprints of about 50 points each**, refined before Sprint 4 closes and Sprint 5 starts.
 **Covers:** Feature 2 — Edge Sensing & Islanding (#13), a first slice of Feature 4 — Operator Console (#14), and the stories already sized (R-2 to R-6, G-3 to G-6).
 
@@ -118,7 +118,18 @@ Demo at the Sprint 5 Review: simulated radar and ADS-B in, live Kalman tracks on
 
 Every dependency is met inside or before the sprint that needs it.
 
-# Questions for the Product Owner (stories are not Ready until answered)
+# Product Owner decisions (2026-11-25)
+
+| # | Question | Decision |
+|---|---|---|
+| 1 | Sensor input format | **ASTERIX** (CAT048 radar, CAT021 ADS-B); SP-2 proves the decoder on synthetic data |
+| 2 | Buffer overflow policy | **Keep the newest:** drop the oldest records, log every drop with its time range, Warning alert; tracking and display never stop |
+| 3 | Where the Feature 2 stories sit | **As proposed:** N-1 to N-4, N-9, N-10 → Sub-feature 2.1 (#195); new Sub-feature 2.2 — Islanding buffer and replay (N-5, N-6); new Sub-feature 2.3 — Edge failover (N-7, N-8) |
+| 4 | Console stories | **As proposed:** new Sub-feature 4.1 — Tactical display and alerts (C-1 to C-3) |
+| 5 | Console building blocks | **Plain TypeScript and HTML canvas**, no UI framework |
+| 6 | Estimates | *Awaiting approval* |
+
+# Questions as put to the Product Owner
 
 1. **Sensor input format** (affects N-1). Options:
    - **A. ASTERIX** (CAT048 radar, CAT021 ADS-B): the real air-surveillance standard; specs are free from EUROCONTROL. More work now, no rewrite later. *(Recommended, decided by the SP-2 spike)*

@@ -172,23 +172,16 @@ Average of all five: **39.8**. Sprint 4 committed less than Sprint 3 on purpose 
 
 ## Sprint 5 (proposed, for Sprint Planning)
 
-**Proposed goal (Product Owner to set):** aerodrome data reaches the isolated site safely, and the AI governance controls are in place, while Feature 2 is broken into stories for the sprints that follow.
+> **Product Owner, 2026-11-25:** refine first, then close Sprint 4, then start Sprint 5, and build a healthy backlog of **two sprints of about 50 points each**. The refinement is in `docs/refinement/sprints-5-6-backlog.md` (#198).
 
-| Candidate | Points | Why now |
-|---|---|---|
-| R-2 Signed two-person import at the core (#129) | 5 | R-1 makes the bundle; nothing may cross the air gap unsigned |
-| R-3 Push to edges; Caution when the cycle expires (#130) | 3 | Edges must hold their own copy through a 72 h isolation |
-| R-4 Class B/C/D airspace polygons (#131) | 5 | FR-2.1 needs zones to flag incursions against |
-| R-5 IATA display labels (#132) | 2 | Small; display only |
-| G-3 Named human approver for every AI-assisted merge (#54) | 2 | P1 |
-| G-4 AI tool data boundary and secret scanning (#55) | 3 | P1 |
-| G-5 Model card and lifecycle for in-product ML (#56) | 5 | P2; before FR-2.1 models exist |
-| G-6 Map controls to NIST AI RMF and DoD RAI (#57) | 3 | P2 |
-| **Ready total** | **28** | |
-| Refinement: break Feature 2 (FR-1.1 to FR-1.3, FR-2.1) into stories | to size | The 45–55 range needs more ready work; Feature 2 is next in the blueprint |
+| Source | Points |
+|---|---|
+| Aerodrome R-2 to R-6 | 18 |
+| AI governance G-3 to G-6 | 13 |
+| Feature 2: SP-2, N-1 to N-10 | 59 |
+| Feature 4 first slice: C-1 to C-3 | 18 |
+| **Backlog for Sprints 5 and 6** | **108** (Sprint 5: 49 · Sprint 6: 51 · slack 8) |
 
-R-6 (console airfield layer, 3 points) waits for the Feature 4 console stories.
+**Proposed Sprint 5 goal (Product Owner to set):** live tracks on screen and aerodrome data safely in. SP-2, N-1, N-2, N-4, N-10, C-1, C-2, R-2, R-3, G-3, G-4 (49 points).
 
-Ready work is **28 points**, below the 45–55 range. Two ways to plan:
-1. **Commit 28** and spend the rest of the time on refinement of Feature 2, adding stories once they meet the Definition of Ready.
-2. **Hold a refinement session before planning**, size the first Feature 2 stories, then commit 45–55 points.
+Decided in refinement: ASTERIX sensor input; buffer keeps the newest on overflow; Sub-features 2.2, 2.3 and 4.1 created for the new stories; console in plain TypeScript and canvas. Estimates await approval.

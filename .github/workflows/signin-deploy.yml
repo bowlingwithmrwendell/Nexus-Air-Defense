@@ -81,6 +81,25 @@ jobs:
           DEPLOYED: "1"
         run: WORK="$NAD_WORK" GW_BIN="$NAD_GW_BIN" bash infra/spike-a1b/run.sh
 
+      - name: Diagnostics in the log when the checks fail (no secrets)
+        if: failure()
+        run: |
+          kc() { docker exec kc /opt/keycloak/bin/kcadm.sh "$@"; }
+          echo "--- realm script runs"; cat "$NAD_WORK/realm-check.txt" || true
+          echo "--- Keycloak command line"; docker inspect -f '{{join .Args " "}}' kc || true
+          echo "--- nad-card flow"
+          kc get authentication/flows/nad-card/executions -r nad 2>&1 \
+            | python3 -c 'import json,sys;[print(e.get("level"),e.get("requirement"),e.get("displayName"),e.get("providerId","")) for e in json.load(sys.stdin)]' || true
+          echo "--- direct grant binding"; kc get clients -r nad -q clientId=nad-console --fields clientId,authenticationFlowBindingOverrides 2>&1 || true
+          for u in op1 nogroup1; do
+            id=$(kc get users -r nad -q username=$u -q exact=true --fields id --format csv --noquotes 2>/dev/null | head -1)
+            echo "--- $u ($id) effective realm roles"; kc get "users/$id/role-mappings/realm/composite" -r nad --fields name 2>&1 | tr -d '\n '; echo
+            echo "--- $u groups"; kc get "users/$id/groups" -r nad --fields name 2>&1 | tr -d '\n '; echo
+          done
+          echo "--- default roles"; kc get roles/default-roles-nad/composites -r nad --fields name 2>&1 | tr -d '\n '; echo
+          echo "--- FreeIPA nad-operators members"; docker exec ipa bash -c 'ldapsearch -LLL -x -H ldap://localhost -b cn=nad-operators,cn=groups,cn=accounts,dc=nad,dc=test member' 2>&1 | tail -5 || true
+          echo "--- Keycloak warnings"; docker logs kc 2>&1 | grep -E "WARN|ERROR" | tail -40 || true
+
       - name: Keep results and the gateway audit records
         if: always()
         run: |

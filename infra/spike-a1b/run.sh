@@ -79,6 +79,14 @@ ipa_diagnostics() {
   echo "--- host"; docker info --format 'cgroup={{.CgroupVersion}} driver={{.CgroupDriver}} runtime={{.DefaultRuntime}}' || true
 }
 
+add_test_users() { # the three test people (DEPLOYED=1: the group already exists)
+  ipa_exec "ipa user-add op1 --first=Test --last=Operator >/dev/null
+            ipa group-add-member nad-operators --users=op1 >/dev/null
+            ipa user-add nogroup1 --first=No --last=Group >/dev/null
+            ipa user-add revoked1 --first=Revoked --last=Operator >/dev/null
+            ipa group-add-member nad-operators --users=revoked1 >/dev/null"
+}
+
 setup_ipa_users() {
   ipa_exec "ipa group-add nad-operators --desc='NAD operators' >/dev/null
             ipa user-add op1 --first=Test --last=Operator >/dev/null
@@ -455,13 +463,24 @@ PY
 }
 
 # ---------------------------------------------------------------- run -------------------
-start_ipa
-setup_ipa_users
+# DEPLOYED=1 (A-1c): the stack is already up, built by infra/deploy from code. Only the test
+# people, their cards and the checks run here; nothing is started or configured by this script.
+if [ "${DEPLOYED:-0}" = 1 ]; then
+  ADMIN_PW="${NAD_IPA_ADMIN_PW:?}"; GATEWAY=1
+  cp "$WORK/certs/kc.pem" "$WORK/kc.pem"
+  add_test_users
+  docker exec ipa cat /etc/ipa/ca.crt > "$WORK/ipa-ca.pem"
+else
+  start_ipa
+  setup_ipa_users
+fi
 for u in op1 nogroup1 revoked1; do make_card $u; done
 make_rogue_card
-start_keycloak
-configure_keycloak
-if [ "$GATEWAY" = 1 ]; then start_gateway; fi
+if [ "${DEPLOYED:-0}" != 1 ]; then
+  start_keycloak
+  configure_keycloak
+  if [ "$GATEWAY" = 1 ]; then start_gateway; fi
+fi
 check_cases
 echo; echo "== results =="; cat "$WORK/results.txt"
 containers=(ipa kc); [ "$GATEWAY" = 1 ] && containers+=(gw)

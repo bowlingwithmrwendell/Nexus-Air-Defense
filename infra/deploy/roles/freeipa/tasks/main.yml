@@ -1,0 +1,97 @@
+# FreeIPA: directory, card CA (P-256 card profile) and the CA's revocation list lifetime.
+- name: FreeIPA container (installs once; later runs find it running)
+  ansible.builtin.shell: |
+    if docker inspect ipa >/dev/null 2>&1; then echo exists; exit 0; fi
+    mkdir -p "{{ nad_work }}/ipa-data"
+    docker run -dt --name ipa -h ipa.{{ nad_domain }} --network nad --network-alias ipa-ca.{{ nad_domain }} \
+      --read-only --tmpfs /run --tmpfs /tmp --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+      {{ '--cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw' if ci_only_host_cgroupns | bool else '' }} \
+      -v "{{ nad_work }}/ipa-data:/data" "{{ nad_ipa_image }}" \
+      ipa-server-install -U -r {{ nad_realm_krb }} -n {{ nad_domain }} --no-ntp --no-host-dns \
+        -a "$IPA_PW" -p "$DM_PW" >/dev/null
+    echo created
+  environment:
+    IPA_PW: "{{ ipa_admin_pw }}"
+    DM_PW: "{{ ipa_dm_pw }}"
+  register: ipa_run
+  changed_when: "'created' in ipa_run.stdout"
+  no_log: true
+
+- name: Wait for FreeIPA to finish installing
+  ansible.builtin.shell: docker logs ipa 2>&1 | grep -q "FreeIPA server configured."
+  register: ipa_up
+  until: ipa_up.rc == 0
+  retries: 120
+  delay: 10
+  changed_when: false
+
+- name: Operators group, P-256 card profile and its CA ACL (each created once)
+  ansible.builtin.shell: |
+    docker exec -i -e PW ipa bash -c '
+      echo "$PW" | kinit admin >/dev/null
+      made=""
+      ipa group-show nad-operators >/dev/null 2>&1 || { ipa group-add nad-operators --desc="NAD operators" >/dev/null; made="$made group"; }
+      if ! ipa certprofile-show nadCardP256 >/dev/null 2>&1; then
+        ipa certprofile-show caIPAserviceCert --out=/tmp/base.cfg >/dev/null
+        sed -e "s/^profileId=.*/profileId=nadCardP256/" -e "s/^desc=.*/desc=NAD smart card, P-256/" \
+            -e "s/^name=.*/name=NAD smart card P-256/" \
+            -e "s/constraint.params.keyType=.*/constraint.params.keyType=EC/" \
+            -e "s/constraint.params.keyParameters=.*/constraint.params.keyParameters=nistp256/" \
+            /tmp/base.cfg > /tmp/card.cfg
+        ipa certprofile-import nadCardP256 --file=/tmp/card.cfg --desc="NAD smart card, P-256" --store=TRUE >/dev/null
+        made="$made profile"
+      fi
+      if ! ipa caacl-show nadCardUsers >/dev/null 2>&1; then
+        ipa caacl-add nadCardUsers --usercat=all >/dev/null
+        ipa caacl-add-profile nadCardUsers --certprofiles=nadCardP256 >/dev/null
+        ipa caacl-add-ca nadCardUsers --cas=ipa >/dev/null
+        made="$made acl"
+      fi
+      echo "made:$made"'
+  environment:
+    PW: "{{ ipa_admin_pw }}"
+  register: ipa_cfg
+  changed_when: ipa_cfg.stdout | trim != 'made:'
+  no_log: true
+
+# ADR-006 (A-7c): a new list every hour, each valid 78 h.
+- name: CA revocation list lifetime (ADR-006)
+  ansible.builtin.shell: |
+    docker exec ipa bash -c '
+      f=/var/lib/pki/pki-tomcat/conf/ca/CS.cfg; [ -f "$f" ] || f=/etc/pki/pki-tomcat/ca/CS.cfg
+      want="ca.crl.MasterCRL.autoUpdateInterval=60
+    ca.crl.MasterCRL.nextUpdateGracePeriod=4620"
+      changed=0
+      while read -r line; do
+        key=${line%%=*}
+        if ! grep -qx "$line" "$f"; then
+          sed -i "/^${key//./\\.}=/d" "$f"; echo "$line" >> "$f"; changed=1
+        fi
+      done <<< "$(echo "$want" | sed "s/^ *//")"
+      if [ $changed = 1 ]; then systemctl restart pki-tomcatd@pki-tomcat; echo restarted; fi'
+  register: crl_cfg
+  changed_when: "'restarted' in crl_cfg.stdout"
+
+# The settings only apply to the next list; make one now so the site never runs on the old one.
+- name: Issue a fresh CA revocation list after the change
+  ansible.builtin.shell: |
+    docker exec ipa bash -c '
+      for i in $(seq 1 90); do
+        curl -sk -o /dev/null https://localhost:8443/ca/admin/ca/getStatus && break; sleep 2
+      done
+      curl -sfk --cert /var/lib/ipa/ra-agent.pem --key /var/lib/ipa/ra-agent.key \
+        -d crlIssuingPoint=MasterCRL -d waitForUpdate=true \
+        https://localhost:8443/ca/agent/ca/updateCRL >/dev/null'
+  when: crl_cfg is changed
+
+- name: The FreeIPA CA certificate, for Keycloak and the gateway
+  ansible.builtin.shell: |
+    mkdir -p "{{ nad_work }}/certs"
+    docker exec ipa cat /etc/ipa/ca.crt > "{{ nad_work }}/certs/ipa-ca.pem.new"
+    if cmp -s "{{ nad_work }}/certs/ipa-ca.pem.new" "{{ nad_work }}/certs/ipa-ca.pem"; then
+      rm "{{ nad_work }}/certs/ipa-ca.pem.new"; echo same
+    else
+      mv "{{ nad_work }}/certs/ipa-ca.pem.new" "{{ nad_work }}/certs/ipa-ca.pem"; chmod 644 "{{ nad_work }}/certs/ipa-ca.pem"; echo new
+    fi
+  register: ca_copy
+  changed_when: "'new' in ca_copy.stdout"

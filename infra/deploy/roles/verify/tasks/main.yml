@@ -1,0 +1,31 @@
+# Checks that the site is built the way the blueprint says. Read-only: never changes anything.
+- name: Keycloak runs in production mode
+  ansible.builtin.shell: docker inspect -f '{{ "{{" }}join .Args " "{{ "}}" }}' kc
+  register: kc_args
+  changed_when: false
+  failed_when: >-
+    kc_args.rc != 0 or not (kc_args.stdout.split() | first == 'start')
+    or 'start-dev' in kc_args.stdout
+
+- name: Keycloak and FreeIPA have no published port (only the gateway does)
+  ansible.builtin.shell: |
+    for c in kc kc-db ipa; do
+      p=$(docker inspect -f '{{ "{{" }}json .HostConfig.PortBindings{{ "}}" }}' $c)
+      case "$p" in "{}"|"null") ;; *) echo "$c publishes $p"; exit 1;; esac
+    done
+  changed_when: false
+
+- name: The CA revocation list is valid at least 72 h (ADR-006 wants 78 h)
+  ansible.builtin.shell: |
+    docker exec ipa bash -c 'curl -sf http://localhost/ipa/crl/MasterCRL.bin -o /tmp/crl.der ||
+      curl -sfk https://localhost:8443/ca/ee/ca/getCRL?op=getCRL\&crlIssuingPoint=MasterCRL -o /tmp/crl.der'
+    next=$(docker exec ipa openssl crl -inform DER -in /tmp/crl.der -noout -nextupdate | cut -d= -f2)
+    left=$(( $(date -d "$next" +%s) - $(date +%s) ))
+    echo "next update: $next ($((left/3600)) h away)"
+    [ "$left" -ge $((72*3600)) ]
+  register: crl_left
+  changed_when: false
+
+- name: Report
+  ansible.builtin.debug:
+    msg: "{{ crl_left.stdout }}"

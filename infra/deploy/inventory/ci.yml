@@ -1,0 +1,21 @@
+# CI test site: one GitHub runner plays a core region. FreeIPA, Keycloak and PostgreSQL run as
+# containers on it. Everything marked ci_only is a shortcut a throwaway runner needs and a real
+# site must never have; preflight refuses to deploy a site that is not marked as CI with any of
+# them switched on.
+all:
+  hosts:
+    core-ci:
+      ansible_connection: local
+  vars:
+    nad_site_kind: ci
+    nad_domain: nad.test
+    nad_realm_krb: NAD.TEST
+    nad_base_dn: "dc=nad,dc=test"
+    nad_work: "{{ lookup('env', 'NAD_WORK') }}"
+    nad_ipa_image: quay.io/freeipa/freeipa-server:almalinux-9
+    nad_kc_image: quay.io/keycloak/keycloak:26.8.1
+    nad_db_image: docker.io/library/postgres:16
+    nad_gw_image: docker.io/library/ubuntu:24.04
+    nad_gw_bin: "{{ lookup('env', 'NAD_GW_BIN') }}"
+    # ci_only: FreeIPA's systemd needs the host cgroup namespace inside a container.
+    ci_only_host_cgroupns: true

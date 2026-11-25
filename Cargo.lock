@@ -852,6 +852,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-asterix"
+version = "0.1.0"
+
+[[package]]
 name = "nexus-bus"
 version = "0.1.0"
 dependencies = [

@@ -1,6 +1,6 @@
 # Refinement — a healthy backlog for Sprints 5 and 6
 
-**Date:** 2026-11-25 · **Status:** PROPOSED · questions 1–5 answered by the Product Owner (2026-11-25); estimates awaiting approval · **Drafted by:** Claude (estimates proposed, not yet approved)
+**Date:** 2026-11-25 · **Status:** APPROVED by the Product Owner (2026-11-25) · stories created · **Drafted by:** Claude (estimates proposed, not yet approved)
 **Goal set by the Product Owner (2026-11-25):** enough Ready work for **two sprints of about 50 points each**, refined before Sprint 4 closes and Sprint 5 starts.
 **Covers:** Feature 2 — Edge Sensing & Islanding (#13), a first slice of Feature 4 — Operator Console (#14), and the stories already sized (R-2 to R-6, G-3 to G-6).
 
@@ -127,7 +127,19 @@ Every dependency is met inside or before the sprint that needs it.
 | 3 | Where the Feature 2 stories sit | **As proposed:** N-1 to N-4, N-9, N-10 → Sub-feature 2.1 (#195); new Sub-feature 2.2 — Islanding buffer and replay (N-5, N-6); new Sub-feature 2.3 — Edge failover (N-7, N-8) |
 | 4 | Console stories | **As proposed:** new Sub-feature 4.1 — Tactical display and alerts (C-1 to C-3) |
 | 5 | Console building blocks | **Plain TypeScript and HTML canvas**, no UI framework |
-| 6 | Estimates | *Awaiting approval* |
+| 6 | Estimates | **Approved as proposed** (77 points for the 14 new items) |
+
+## Issues created (2026-11-25)
+
+| Sub-feature | Stories |
+|---|---|
+| 2.1 — Telemetry Ingestion & Edge Processing (#195) | SP-2 #202 · N-1 #203 · N-2 #204 · N-3 #205 · N-4 #206 · N-9 #211 · N-10 #212 · R-1 #128 (done) · R-2 #129 · R-3 #130 · R-4 #131 · R-5 #132 · R-6 #133 |
+| **2.2 — Islanding buffer and replay (#199, new)** | N-5 #207 · N-6 #208 |
+| **2.3 — Edge failover (#200, new)** | N-7 #209 · N-8 #210 |
+| **4.1 — Tactical display and alerts (#201, new)** | C-1 #213 · C-2 #214 · C-3 #215 |
+| Feature 5 — AI Governance (#51) | G-3 #54 · G-4 #55 · G-5 #56 · G-6 #57 (unchanged) |
+
+R-2 to R-6 were moved under Sub-feature 2.1 with R-1, where the Product Owner placed FR-1.4. Tasks are created at Sprint Planning.
 
 # Questions as put to the Product Owner
 

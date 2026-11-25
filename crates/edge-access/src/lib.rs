@@ -50,7 +50,7 @@ use nexus_security::access::{audit_event, Decision, LinkState, LoginRequest};
 use nexus_security::MAX_GRANT_SECONDS;
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// Token format version prefix (must match the core, `nexus-signin`).
 pub const TOKEN_PREFIX: &str = "nad1";
@@ -254,7 +254,20 @@ pub struct EdgeSessions {
     /// A-7a: set on rejoin; cleared once a list signed after the cut is applied.
     sync_pending: bool,
     /// A-7a: control actions allowed while isolated: (principal, Unix seconds, action).
-    isolated_actions: Vec<(String, u64, String)>,
+    isolated_actions: Vec<IsolatedAction>,
+    /// When the edge last rejoined (A-7b: the isolation window in the P1).
+    rejoined_at: Option<u64>,
+}
+
+/// One control action taken under an isolated grant, with both cards that allowed it.
+#[derive(Debug, Clone)]
+struct IsolatedAction {
+    principal: String,
+    at: u64,
+    action: String,
+    operator_serial: String,
+    supervisor: String,
+    supervisor_serial: String,
 }
 
 /// What applying a revocation list did (A-7a).
@@ -289,6 +302,7 @@ impl EdgeSessions {
             audit_down: false,
             sync_pending: false,
             isolated_actions: Vec::new(),
+            rejoined_at: None,
         }
     }
 
@@ -356,40 +370,86 @@ impl EdgeSessions {
         if report.result.is_err() {
             return report;
         }
-        // Flag what revoked people did while isolated.
-        let mut by_person: BTreeMap<String, usize> = BTreeMap::new();
-        for (who, at, action) in std::mem::take(&mut self.isolated_actions) {
-            if !guard.is_revoked(&who, "") {
+        // Flag what was done while isolated under a credential now revoked: the operator's
+        // person or card, or the supervisor's person or card that co-signed it (A-7b).
+        let window = json!({"from": self.isolated_at, "to": self.rejoined_at});
+        let mut by_person: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for a in std::mem::take(&mut self.isolated_actions) {
+            let op = guard.is_revoked(&a.principal, &a.operator_serial);
+            let sup = guard.is_revoked(&a.supervisor, &a.supervisor_serial);
+            if !op && !sup {
                 continue;
             }
             let actor = LoginRequest {
-                principal: who.clone(),
+                principal: a.principal.clone(),
                 role: "unknown".into(),
                 local: true,
                 device_fingerprint: "unknown".into(),
                 source_ip: "unknown".into(),
             };
+            let whose = if op {
+                "OPERATOR_REVOKED"
+            } else {
+                "COSIGNER_REVOKED"
+            };
             report.audit.push(audit_event(
                 &actor,
-                &action,
+                &a.action,
                 &format!("edge/{}/control", self.edge_node),
                 Decision::Quarantine,
-                &["REVOKED_WHILE_ISOLATED"],
-                &format!("ACTION_FLAGGED_FOR_REVIEW taken_at={at}"),
+                &["REVOKED_WHILE_ISOLATED", whose],
+                &format!(
+                    "ACTION_FLAGGED_FOR_REVIEW taken_at={}; co-signed by {}",
+                    a.at, a.supervisor
+                ),
                 now,
             ));
-            *by_person.entry(who.clone()).or_default() += 1;
-            report.flagged.push((who, at, action));
+            let entry = json!({"action": a.action, "at": a.at, "by": a.principal,
+                "cosigned_by": a.supervisor});
+            for (revoked, card) in [
+                (op, (&a.principal, &a.operator_serial)),
+                (sup, (&a.supervisor, &a.supervisor_serial)),
+            ] {
+                if revoked {
+                    by_person
+                        .entry(format!("{}|{}", card.0, card.1))
+                        .or_default()
+                        .push(entry.clone());
+                }
+            }
+            report.flagged.push((a.principal, a.at, a.action));
         }
-        for (who, n) in by_person {
-            report.alerts.push(serde_json::json!({
+        for (key, actions) in by_person {
+            let (who, serial) = key.split_once('|').unwrap_or((&key, ""));
+            let alert = json!({
                 "priority": "P1",
                 "to": "SECURITY_OPERATIONS",
                 "edge": self.edge_node,
                 "principal": who,
+                "card_serial": serial,
                 "reason": "REVOKED_WHILE_ISOLATED",
-                "actions": n,
-            }));
+                "isolation": window,
+                "actions": actions.len(),
+                "flagged": actions,
+            });
+            // The alert itself goes into the tamper-proof log (A-7b): nobody can quietly drop it.
+            let actor = LoginRequest {
+                principal: who.into(),
+                role: "unknown".into(),
+                local: false,
+                device_fingerprint: "unknown".into(),
+                source_ip: "unknown".into(),
+            };
+            report.audit.push(audit_event(
+                &actor,
+                "P1_ALERT",
+                &format!("edge/{}/alerts", self.edge_node),
+                Decision::Quarantine,
+                &["REVOKED_WHILE_ISOLATED", "P1_SECURITY_OPERATIONS"],
+                &format!("P1_RAISED {alert}"),
+                now,
+            ));
+            report.alerts.push(alert);
         }
         if self.link == LinkState::Connected {
             self.sync_pending = false;
@@ -673,6 +733,7 @@ impl EdgeSessions {
             self.sync_pending = self.revocations.is_some();
         }
         self.link = LinkState::Connected;
+        self.rejoined_at = Some(unix(now));
         // Isolated grants end with isolation; control now needs a new core sign-in (A-8).
         self.grants.clear();
         let resource = format!("edge/{}/control-grant", self.edge_node);
@@ -820,7 +881,15 @@ impl EdgeSessions {
         );
         if isolated_grant && decision == Decision::Allow {
             let who = s.claims.principal.clone();
-            self.isolated_actions.push((who, unix(now), action.into()));
+            let g = self.grants.get(&who).expect("isolated_grant checked it");
+            self.isolated_actions.push(IsolatedAction {
+                principal: who.clone(),
+                at: unix(now),
+                action: action.into(),
+                operator_serial: g.operator_serial.clone(),
+                supervisor: g.supervisor.clone(),
+                supervisor_serial: g.supervisor_serial.clone(),
+            });
         }
         (decision, ev)
     }

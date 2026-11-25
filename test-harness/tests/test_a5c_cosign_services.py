@@ -160,3 +160,7 @@ def test_reconnect_applies_a_list_signed_after_the_cut_first(svc, cards):
     flagged = [e for e in svc.log.select("audit")
                if "REVOKED_WHILE_ISOLATED" in e.data["payload"]["threat_indicators"]]
     assert flagged, "the isolated action by the revoked operator was not flagged"
+    # A-7b: the P1 itself is in the audit trail, so it lands in the tamper-proof log.
+    assert any(e.data["payload"]["action"] == "P1_ALERT" for e in svc.log.select("audit"))
+    log = svc.security_log()
+    assert log["verified"] and log["records"] == len(svc.log.select("audit")), log

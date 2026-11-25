@@ -77,6 +77,9 @@ pub fn request_bytes(
 pub struct Grant {
     pub principal: String,
     pub supervisor: String,
+    /// Serials of the two cards that made this grant (A-7b: either may be revoked later).
+    pub operator_serial: String,
+    pub supervisor_serial: String,
     pub edge: String,
     pub expires_at: u64,
     pub challenge: String,
@@ -89,8 +92,10 @@ impl Grant {
             "challenge": self.challenge,
             "edge": self.edge,
             "expires_at": self.expires_at,
+            "operator_serial": self.operator_serial,
             "principal": self.principal,
             "supervisor": self.supervisor,
+            "supervisor_serial": self.supervisor_serial,
             "type": "nad-isolated-control-grant-v1",
         }))
         .expect("grant serialises")
@@ -195,6 +200,8 @@ impl CoSign {
         let mut grant = Grant {
             principal: op,
             supervisor: sup,
+            operator_serial: nexus_signin::card_serial(req.operator_cert).unwrap_or_default(),
+            supervisor_serial: nexus_signin::card_serial(sup_cert).unwrap_or_default(),
             edge: edge.into(),
             expires_at: unix(now) + req.minutes.min(MAX_GRANT_MINUTES) * 60,
             challenge: crate::hex(&req.challenge),

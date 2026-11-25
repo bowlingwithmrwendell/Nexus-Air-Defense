@@ -549,6 +549,18 @@ impl<S: TokenSigner> SignInService<S> {
 
 /// The card proved it holds the certificate's private key by signing the challenge.
 /// Cards are P-256 (PIV on FIPS keys, ADR-003); any other key type is refused.
+/// A certificate's serial number as lowercase hex, the form revocation lists use (A-6).
+/// Read without checking the certificate; callers check it first (A-7b).
+pub fn card_serial(cert_der: &[u8]) -> Option<String> {
+    let (_, cert) = X509Certificate::from_der(cert_der).ok()?;
+    Some(
+        cert.raw_serial()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
 /// The common name a certificate **claims**, without checking it. For audit text only (A-5b:
 /// naming who tried to co-sign); never for an access decision.
 pub fn claimed_common_name(cert_der: &[u8]) -> Option<String> {

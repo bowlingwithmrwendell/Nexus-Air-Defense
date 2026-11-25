@@ -25,12 +25,14 @@ jobs:
   signin-deploy:
     runs-on: ubuntu-24.04
     timeout-minutes: 75
-    env:
-      NAD_WORK: ${{ runner.temp }}/nad
-      NAD_GW_BIN: ${{ github.workspace }}/target/release/nexus-signin-gateway
-      ANSIBLE_CONFIG: ${{ github.workspace }}/infra/deploy/ansible.cfg
     steps:
       - uses: actions/checkout@v4
+
+      - name: Paths for this run
+        run: |
+          echo "NAD_WORK=$RUNNER_TEMP/nad" >> "$GITHUB_ENV"
+          echo "NAD_GW_BIN=$GITHUB_WORKSPACE/target/release/nexus-signin-gateway" >> "$GITHUB_ENV"
+          echo "ANSIBLE_CONFIG=$GITHUB_WORKSPACE/infra/deploy/ansible.cfg" >> "$GITHUB_ENV"
 
       - name: Install Rust (stable)
         run: rustup toolchain install stable --profile minimal && rustup default stable
@@ -77,9 +79,7 @@ jobs:
       - name: Card sign-in checks against the deployed site
         env:
           DEPLOYED: "1"
-          WORK: ${{ runner.temp }}/nad
-          GW_BIN: ${{ github.workspace }}/target/release/nexus-signin-gateway
-        run: bash infra/spike-a1b/run.sh
+        run: WORK="$NAD_WORK" GW_BIN="$NAD_GW_BIN" bash infra/spike-a1b/run.sh
 
       - name: Keep results and the gateway audit records
         if: always()

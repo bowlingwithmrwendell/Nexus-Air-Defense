@@ -1,7 +1,9 @@
 # Sprint 3 — Planning, Review and Retrospective
 
-**Sprint:** 3 (Secure Operator Access: isolated-mode access) · **Dates:** Nov 24 – Dec 7, 2026 (Sprint 2 closed early, Nov 24) · **Status:** ALL COMMITTED WORK DONE (Nov 24); sprint close is the Product Owner's decision
+**Sprint:** 3 (Secure Operator Access: isolated-mode access) · **Dates:** Nov 24 – Dec 7, 2026 (Sprint 2 closed early, Nov 24. **Closed early, Nov 24**: all committed work Done) · **Status:** CLOSED
 **Product Owner / Scrum Master:** Wendell Killette · **Board:** Nexus Air Defense — Delivery · **Planned:** Nov 24, 2026
+
+> **Closed early (Product Owner, Nov 24).** All 55 committed points are Done and merged (Review: #167). Sprint 4 runs **Nov 24 – Dec 7, 2026**; see `sprint-4.md`. Nothing carries over.
 
 ## Sprint goal
 
@@ -142,7 +144,7 @@ xychart-beta
 
 ## Retrospective
 
-*Draft observations from the sprint record — Product Owner to edit or add.*
+*Drafted from the sprint record. The Product Owner closed the sprint on Nov 24 with this retrospective as written (no edits).*
 
 ### What went well
 
@@ -168,6 +170,8 @@ xychart-beta
 4. Still open from Sprint 1: decide on automating parent status on the board.
 
 ## Sprint 4 (proposed, for Sprint Planning)
+
+> **Planned Nov 24.** The Product Owner chose the "prove the isolated site" scope (46 points). The committed plan is in `sprint-4.md`; this section is kept as proposed.
 
 **Proposed goal (Product Owner to set):** an isolated site is proven end to end. The co-sign and reconnect paths run through the real edge service, the edge writes its log to the append-only stream, and breach containment works.
 

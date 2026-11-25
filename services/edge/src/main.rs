@@ -80,6 +80,7 @@ impl nexus_harness_control::Service for Svc {
             "display_feed",
             "cosign",
             "core_revocations",
+            "containment",
         ]
     }
     fn handle(
@@ -222,6 +223,12 @@ impl nexus_harness_control::Service for Svc {
                 Ok(link::push_revocations(&mut s, t, stale))
             }
             "may_replay" => Ok(json!({"may_replay": s.sessions.may_replay()})),
+            // A-10: the three breach triggers, and what containment leaves behind.
+            "run_binary" => breach::run_binary(&mut s, req),
+            "present_cert" => breach::present_cert(&mut s, req),
+            "verify_request" => breach::verify_request(&mut s, req),
+            "probe" => Ok(breach::probe(&s, req)),
+            "snapshot" => Ok(breach::snapshot_info(&s, req)),
             // Hands over every event raised since the last call, oldest first.
             "events" => Ok(json!({"events": std::mem::take(&mut s.events)})),
             _ => return None,
@@ -267,6 +274,15 @@ mod link {
         pub log: SecurityLog,
         /// A-5c: harness stand-in for the core's revocation authority (A-6).
         pub core_lists: CoreLists,
+        /// A-10: the CA root the core last sent (peer certificates are checked against it).
+        pub ca_der: Option<Vec<u8>>,
+        /// A-10: hosts (or host:port) cut off by containment. Harness stand-in for the
+        /// network enforcement point.
+        pub quarantined: std::collections::BTreeSet<String>,
+        /// A-10: binaries hosts may run, by SHA-256.
+        pub allowlist: nexus_containment::BinaryAllowlist,
+        /// A-10: memory snapshots taken, by host: (SHA-256, size).
+        pub snapshots: std::collections::BTreeMap<String, (String, usize)>,
     }
 
     /// The core's side of the revocation lists, as the edge would receive them. Harness only:
@@ -338,6 +354,17 @@ mod link {
                     last: vec![],
                     before_cut: vec![],
                 },
+                ca_der: None,
+                quarantined: Default::default(),
+                // Binaries an edge host may run, by SHA-256: the ones the harness names for a
+                // test (comma-separated). In the field the list comes with the signed release.
+                allowlist: nexus_containment::BinaryAllowlist::new(
+                    std::env::var("NEXUS_EDGE_ALLOWED_SHA256")
+                        .unwrap_or_default()
+                        .split(',')
+                        .filter(|h| !h.is_empty()),
+                ),
+                snapshots: Default::default(),
             };
             // The edge starts holding the core's current list, as it would in the field.
             push_revocations(&mut s, 0, false);
@@ -665,11 +692,17 @@ mod link {
         }
         /// A token in the core's format (A-1a): claims signed raw r||s, 15 minutes.
         pub fn mint(&self, principal: &str, device: &str) -> String {
+            self.mint_at(principal, device, 0)
+        }
+
+        /// The same token, issued `ago_s` seconds ago (A-10: a token past its life).
+        pub fn mint_at(&self, principal: &str, device: &str, ago_s: u64) -> String {
             use p256::ecdsa::signature::Signer;
             let iat = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_secs();
+                .as_secs()
+                - ago_s;
             let mut jti = [0u8; 16];
             getrandom::fill(&mut jti).expect("operating system random number generator");
             // Keys in sorted order, as the core writes them.
@@ -805,7 +838,7 @@ mod link {
         }
     }
 
-    fn unhex(v: Option<&Value>, what: &str) -> Result<Vec<u8>, String> {
+    pub fn unhex(v: Option<&Value>, what: &str) -> Result<Vec<u8>, String> {
         let s = v
             .and_then(Value::as_str)
             .ok_or(format!("{what} is required"))?;
@@ -831,6 +864,7 @@ mod link {
         let ca = unhex(req.get("ca_der"), "ca_der")?;
         let crl = unhex(req.get("crl_der"), "crl_der")?;
         let trust = nexus_signin::TrustStore::new(&ca, &crl).map_err(|r| r.indicator())?;
+        s.ca_der = Some(ca.clone());
         let desk = CoSign::new(trust, Box::new(SoftKey::random()))?;
         let check = CoreTokenCheck::new(&s.test_core.public_key()).expect("test core key");
         let sessions = std::mem::replace(&mut s.sessions, EdgeSessions::new(NODE_ID, check));
@@ -904,6 +938,214 @@ mod link {
             };
             events.push(json!({"kind": "alert", "t_ms": t, "level": level,
                                "message": format!("{NODE_ID} {} ({})", c.to.as_str(), c.cause.as_str())}));
+        }
+    }
+}
+
+/// A-10 (#31): breach containment in harness builds. The triggers and the containment
+/// sequence are the library's (`nexus-containment`); this module supplies the actions with
+/// harness stand-ins and reports what happened.
+#[cfg(feature = "harness")]
+mod breach {
+    use super::link::{self, Shared};
+    use nexus_containment::{contain, Actions, Incident, Trigger};
+    use serde_json::{json, Value};
+    use std::time::SystemTime;
+
+    struct EdgeActions<'a>(&'a mut Shared);
+
+    impl Actions for EdgeActions<'_> {
+        fn revoke_tokens(&mut self, principal: Option<&str>, _host: &str) -> Result<usize, String> {
+            let Some(p) = principal else {
+                return Ok(0);
+            };
+            // The core revokes; a connected edge applies the new list at once (A-6).
+            let r = link::core_revoke(self.0, &json!({"principal": p}))?;
+            Ok(r["edge"]["ended"].as_array().map_or(0, Vec::len))
+        }
+        fn segment(&mut self, host: &str, port: Option<u16>) -> Result<(), String> {
+            let key = port.map_or_else(|| host.to_string(), |p| format!("{host}:{p}"));
+            self.0.quarantined.insert(key);
+            Ok(())
+        }
+        fn snapshot(&mut self, host: &str) -> Result<Vec<u8>, String> {
+            // Harness stand-in for the memory-capture tool: this process's own memory map and
+            // status, as they are at the moment of containment.
+            let mut b = format!("host={host}\n").into_bytes();
+            for f in ["/proc/self/status", "/proc/self/maps"] {
+                b.extend(std::fs::read(f).map_err(|e| format!("{f}: {e}"))?);
+            }
+            Ok(b)
+        }
+    }
+
+    fn run(s: &mut Shared, incident: Incident) -> Value {
+        let now = SystemTime::now();
+        let o = contain(&mut EdgeActions(s), &incident, now);
+        let t = link::now_ms(s);
+        for a in o.audit {
+            link::audit(s, t, a);
+        }
+        if let (Some(h), Some(b)) = (&o.snapshot_sha256, &o.snapshot) {
+            s.snapshots
+                .insert(incident.host.clone(), (h.clone(), b.len()));
+        }
+        s.events.push(
+            json!({"kind": "contained", "t_ms": t, "host": incident.host,
+            "complete": o.complete, "trigger": incident.trigger.indicator()}),
+        );
+        let mut alert = o.alert.clone();
+        alert["kind"] = json!("alert");
+        alert["t_ms"] = json!(t);
+        alert["level"] = json!("CRITICAL");
+        alert["message"] = json!(format!(
+            "P1 breach on {}: {} ({}){}",
+            incident.host,
+            incident.trigger.indicator(),
+            incident.trigger.detail(),
+            if o.complete {
+                ""
+            } else {
+                "; CONTAINMENT INCOMPLETE"
+            }
+        ));
+        s.events.push(alert);
+        json!({"contained": true, "complete": o.complete, "alert": o.alert})
+    }
+
+    fn text<'a>(req: &'a Value, k: &str) -> &'a str {
+        req.get(k).and_then(Value::as_str).unwrap_or("")
+    }
+
+    fn principal(req: &Value) -> Option<String> {
+        req.get("principal")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+    }
+
+    fn host(req: &Value) -> Result<String, String> {
+        match text(req, "host") {
+            "" => Err("host is required".into()),
+            h => Ok(h.to_string()),
+        }
+    }
+
+    /// TC-4.4-03: a host is about to run a binary.
+    pub fn run_binary(s: &mut Shared, req: &Value) -> Result<Value, String> {
+        let host = host(req)?;
+        let contents = link::unhex(req.get("contents"), "contents")?;
+        Ok(match s.allowlist.check(&contents) {
+            Ok(()) => json!({"ran": true, "contained": false}),
+            Err(trigger) => {
+                let mut r = run(
+                    s,
+                    Incident {
+                        trigger,
+                        host,
+                        port: None,
+                        principal: principal(req),
+                    },
+                );
+                r["ran"] = json!(false);
+                r
+            }
+        })
+    }
+
+    /// TC-4.4-01: a peer presents its certificate (mTLS), checked against the core's CA root.
+    pub fn present_cert(s: &mut Shared, req: &Value) -> Result<Value, String> {
+        let host = host(req)?;
+        let cert = link::unhex(req.get("cert_der"), "cert_der")?;
+        let ca = s
+            .ca_der
+            .clone()
+            .ok_or("no CA root: send core_trust_update first")?;
+        let port = req.get("port").and_then(Value::as_u64).map(|p| p as u16);
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        Ok(
+            match nexus_containment::check_peer_certificate(&cert, &ca, now) {
+                Ok(()) => json!({"connected": true, "contained": false}),
+                Err(trigger) => {
+                    let mut r = run(
+                        s,
+                        Incident {
+                            trigger,
+                            host,
+                            port,
+                            principal: principal(req),
+                        },
+                    );
+                    r["connected"] = json!(false);
+                    r
+                }
+            },
+        )
+    }
+
+    /// TC-4.4-02: a request reaches the edge with a token; the edge's own token check decides.
+    /// `expired: true` sends a token past its 15-minute life.
+    pub fn verify_request(s: &mut Shared, req: &Value) -> Result<Value, String> {
+        let host = host(req)?;
+        let who = principal(req).ok_or("principal is required")?;
+        let expired = req.get("expired").and_then(Value::as_bool).unwrap_or(false);
+        let token = s
+            .test_core
+            .mint_at(&who, link::DEVICE, if expired { 1000 } else { 0 });
+        let now = SystemTime::now();
+        let (d, audit) = s.sessions.open(
+            &format!("{who}@{host}"),
+            &token,
+            link::DEVICE,
+            nexus_edge_access::Origin::Api,
+            "10.20.4.30",
+            now,
+        );
+        let t = link::now_ms(s);
+        let reason = audit["threat_indicators"][0].as_str().map(str::to_string);
+        link::audit(s, t, audit);
+        if d == nexus_security::access::Decision::Allow {
+            return Ok(json!({"decision": "ALLOW", "contained": false}));
+        }
+        let reason: &'static str = match reason.as_deref() {
+            Some("TOKEN_EXPIRED") => "TOKEN_EXPIRED",
+            Some("TOKEN_SIGNATURE_INVALID") => "TOKEN_SIGNATURE_INVALID",
+            _ => "VERIFICATION_FAILED",
+        };
+        let mut r = run(
+            s,
+            Incident {
+                trigger: Trigger::FailedVerification(reason),
+                host,
+                port: None,
+                principal: Some(who),
+            },
+        );
+        r["decision"] = json!("DENY");
+        Ok(r)
+    }
+
+    /// TC-4.4-05: can `from` reach `to`? Only a quarantined host (or port) is cut off.
+    pub fn probe(s: &Shared, req: &Value) -> Value {
+        let (from, to) = (text(req, "from"), text(req, "to"));
+        // A whole host cut off blocks everything to and from it; a cut port blocks only that
+        // port on that host.
+        let cut = |h: &str| s.quarantined.contains(h);
+        let port_cut = req
+            .get("port")
+            .and_then(Value::as_u64)
+            .is_some_and(|p| s.quarantined.contains(&format!("{to}:{p}")));
+        json!({"reachable": !(cut(from) || cut(to) || port_cut)})
+    }
+
+    /// TC-4.4-06: what the analyst checks: the snapshot's hash and size.
+    pub fn snapshot_info(s: &Shared, req: &Value) -> Value {
+        match s.snapshots.get(text(req, "host")) {
+            Some((h, n)) => json!({"complete": *n > 0, "sha256": h, "bytes": n}),
+            None => json!({"complete": false}),
         }
     }
 }

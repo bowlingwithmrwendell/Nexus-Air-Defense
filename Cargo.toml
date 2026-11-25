@@ -14,6 +14,7 @@ members = [
     "crates/revocation",
     "crates/signin",
     "crates/test-pki",
+    "crates/containment",
     "services/edge",
     "services/core",
     "services/signin-gateway",

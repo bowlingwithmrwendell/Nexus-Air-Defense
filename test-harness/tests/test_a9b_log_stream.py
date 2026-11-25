@@ -40,10 +40,10 @@ def _free_port() -> int:
 class Nats:
     """A local JetStream server that can be stopped and started again on the same store."""
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, required: bool) -> None:
         binary = os.environ.get("NATS_SERVER") or shutil.which("nats-server")
         if not binary:
-            if os.environ.get("CI"):
+            if required:
                 pytest.fail("CI must run the A-9b stream tests: nats-server not found")
             pytest.skip("nats-server not installed")
         self.binary = binary
@@ -84,8 +84,10 @@ class Nats:
 
 
 @pytest.fixture
-def nats(tmp_path):
-    n = Nats(tmp_path)
+def nats(tmp_path, request):
+    # Required in CI's services run (rust-ci installs nats-server); a skip anywhere else.
+    required = bool(os.environ.get("CI")) and request.config.getoption("--target") == "services"
+    n = Nats(tmp_path, required)
     yield n
     n.stop()
 

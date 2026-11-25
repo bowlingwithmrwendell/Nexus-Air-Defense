@@ -19,8 +19,13 @@ nexus-harness-control = { workspace = true, optional = true }
 # in. The real core signs tokens in its key store (A-1a); the edge only ever checks them.
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"], optional = true }
 getrandom = { version = "0.3", optional = true }
+# A-5c harness builds only: the card trust store (co-sign) and a stand-in for the core's
+# revocation authority, so TC-G-01 runs through this service. Both are already in the edge
+# through nexus-edge-access; naming them here lets the harness channel build their inputs.
+nexus-signin = { path = "../../crates/signin", optional = true }
+nexus-revocation = { path = "../../crates/revocation", optional = true }
 
 [features]
 # Test-only control channel for the Python harness (F-5). OFF by default: a normal build
 # refuses `--harness` and exits, so the channel can never be switched on in the field.
-harness = ["dep:nexus-harness-control", "nexus-security/test-ca", "dep:p256", "dep:getrandom"]
+harness = ["dep:nexus-harness-control", "nexus-security/test-ca", "dep:p256", "dep:getrandom", "dep:nexus-signin", "dep:nexus-revocation"]

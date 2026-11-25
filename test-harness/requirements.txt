@@ -1,3 +1,5 @@
 pytest>=8.0
 PyYAML>=6.0
 jsonschema>=4.20
+# A-5c: the test card readers sign with the throwaway test cards (Apache-2.0 / BSD)
+cryptography>=42

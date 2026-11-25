@@ -49,8 +49,9 @@ pub fn spawn(feed: Arc<Mutex<Feed>>, started: Instant) -> std::thread::JoinHandl
                 // Fell behind (machine under load): resume the schedule from now.
                 next = now;
             }
-            let t = started.elapsed().as_millis() as u64;
             let mut f = feed.lock().unwrap();
+            // Stamp the frame once the lock is held, as the link monitor does (bug #216).
+            let t = started.elapsed().as_millis() as u64;
             if f.stop {
                 return;
             }

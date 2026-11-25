@@ -726,8 +726,10 @@ mod link {
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || loop {
             std::thread::sleep(TICK);
-            let now_ms = started.elapsed().as_millis() as u64;
             let mut s = shared.lock().unwrap();
+            // Read the clock only once the lock is held (bug #216): read before, a tick that
+            // waited for the lock stamped islanding earlier than the cut that caused it.
+            let now_ms = started.elapsed().as_millis() as u64;
             if s.stop {
                 return;
             }
@@ -938,6 +940,44 @@ mod link {
             };
             events.push(json!({"kind": "alert", "t_ms": t, "level": level,
                                "message": format!("{NODE_ID} {} ({})", c.to.as_str(), c.cause.as_str())}));
+        }
+    }
+
+    /// Bug #216: islanding must never be stamped earlier than the cut that caused it.
+    #[cfg(test)]
+    mod tick_time {
+        use super::*;
+
+        #[test]
+        fn islanding_is_stamped_after_the_cut_even_when_the_lock_is_busy() {
+            let started = Instant::now();
+            let shared = Arc::new(Mutex::new(Shared::new(started).expect("edge state")));
+            let monitor = spawn_monitor(shared.clone(), started);
+            std::thread::sleep(Duration::from_millis(30)); // healthy, monitor ticking
+
+            // Hold the lock long enough that the monitor thread is waiting for it, then cut.
+            let t_cut = {
+                let mut s = shared.lock().unwrap();
+                std::thread::sleep(Duration::from_millis(40));
+                s.link.connected = false;
+                now_ms(&s)
+            };
+            std::thread::sleep(Duration::from_millis(60));
+
+            let mut s = shared.lock().unwrap();
+            s.stop = true;
+            let isolated = s
+                .events
+                .iter()
+                .find(|e| e["kind"] == "sessions_read_only")
+                .and_then(|e| e["t_ms"].as_u64())
+                .expect("the edge islanded");
+            drop(s);
+            monitor.join().unwrap();
+            assert!(
+                isolated >= t_cut,
+                "islanding stamped {isolated} ms, before the cut at {t_cut} ms"
+            );
         }
     }
 }

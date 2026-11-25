@@ -294,8 +294,8 @@ configure_keycloak() {
   x509=$(set_req direct-grant-auth-x509-username REQUIRED)
   set_req nad-card-gate CONDITIONAL >/dev/null
   cond=$(set_req conditional-user-role REQUIRED)
-  deny=$(set_req deny-access-authenticator REQUIRED)
   local gate deny order want
+  deny=$(set_req deny-access-authenticator REQUIRED)
   gate=$(echo "$ex" | python3 -c "import json,sys;print(next(e['id'] for e in json.load(sys.stdin) if e.get('displayName')=='nad-card-gate'))")
   # Order is a security rule, not a detail: the card must name the user BEFORE the role gate
   # runs, or the gate has no user to check and is skipped. Keycloak on PostgreSQL does not keep

@@ -16,6 +16,7 @@ members = [
     "crates/test-pki",
     "crates/containment",
     "crates/aero-reference",
+    "crates/asterix",
     "services/edge",
     "services/core",
     "services/signin-gateway",

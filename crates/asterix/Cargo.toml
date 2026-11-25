@@ -1,0 +1,11 @@
+[package]
+name = "nexus-asterix"
+description = "SP-2 (#202): ASTERIX CAT048 (radar) and CAT021 (ADS-B) decoder and encoder for the items the edge uses (ADR-007)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No dependencies: the byte layout is small and fixed, and every item is checked against the
+# EUROCONTROL specification in ADR-007 (G-2 R-6: nothing new to vet).
+[dependencies]

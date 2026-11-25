@@ -1,4 +1,4 @@
-"""F-4: the three blueprint schemas live in one place (<repo>/schemas) and are
+"""F-4: the blueprint schemas (and aero.reference.v1) live in one place (<repo>/schemas) and are
 shared by the harness and the Rust services (crates/schemas)."""
 from __future__ import annotations
 

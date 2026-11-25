@@ -54,6 +54,7 @@ All seven stories have acceptance criteria, estimates on the Dev + Test basis, A
 - **A-7c:** the edge's fail-closed check does not change. Only the lists the core issues last longer. Any change that would weaken an access rule goes to the Product Owner first.
 - **A-10:** "micro-segment the host" and "memory snapshot" are built and proven against the harness, on simulated hosts. A real network enforcement point arrives with the deployment stories.
 - **R-1:** the NASR cycle file comes from the FAA. If this workspace cannot download it, the Product Owner attaches the file (public domain). **Open:** R-1's parent sub-feature for FR-1.4 does not exist yet. The Product Owner decides where FR-1.4 sits in the hierarchy before R-1 starts.
+  **Resolved 2026-11-25:** the Product Owner placed FR-1.4 under 2.1 Telemetry Ingestion & Edge Processing; Sub-feature 2.1 (#195) was created under Feature 2 (#13) with R-1 beneath it. The Product Owner attached the 2026-10-01 NASR subscription the same day.
 
 ## Carried from the Sprint 3 retrospective
 

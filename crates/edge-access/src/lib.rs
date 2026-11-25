@@ -249,6 +249,8 @@ pub struct EdgeSessions {
     grant_log: Vec<(Grant, LoginRequest)>,
     /// A-7a: the core's signed revocation lists, checked at the edge (A-6).
     revocations: Option<RevocationGuard>,
+    /// A-9b: the security log cannot be written. No new control until it can (fail closed).
+    audit_down: bool,
     /// A-7a: set on rejoin; cleared once a list signed after the cut is applied.
     sync_pending: bool,
     /// A-7a: control actions allowed while isolated: (principal, Unix seconds, action).
@@ -284,6 +286,7 @@ impl EdgeSessions {
             grants: BTreeMap::new(),
             grant_log: Vec::new(),
             revocations: None,
+            audit_down: false,
             sync_pending: false,
             isolated_actions: Vec::new(),
         }
@@ -395,6 +398,17 @@ impl EdgeSessions {
         report
     }
 
+    /// A-9b: whether the security log can be written. While it cannot, every control action
+    /// and every co-sign is refused with `AUDIT_LOG_UNAVAILABLE`; viewing is not affected.
+    pub fn set_audit_available(&mut self, available: bool) {
+        self.audit_down = !available;
+    }
+
+    /// Whether control is blocked because the security log cannot be written (A-9b).
+    pub fn audit_available(&self) -> bool {
+        !self.audit_down
+    }
+
     /// Adds the two-person co-sign desk (A-5a).
     pub fn with_cosign(mut self, desk: CoSign) -> Self {
         self.cosign = Some(desk);
@@ -447,6 +461,9 @@ impl EdgeSessions {
         let Some(s) = self.sessions.get(session_id) else {
             return refusal("NO_SESSION");
         };
+        if self.audit_down {
+            return refusal("AUDIT_LOG_UNAVAILABLE");
+        }
         if self.link != LinkState::Isolated {
             return refusal("EDGE_CONNECTED");
         }
@@ -758,7 +775,10 @@ impl EdgeSessions {
                 }
                 _ => false,
             };
-        let refusal = if isolated_grant {
+        let refusal = if self.audit_down {
+            // A-9b: an action that cannot be recorded is not taken.
+            Some("AUDIT_LOG_UNAVAILABLE")
+        } else if isolated_grant {
             None
         } else if self.link == LinkState::Isolated && self.grants.contains_key(&s.claims.principal)
         {
@@ -785,7 +805,7 @@ impl EdgeSessions {
             response,
             now,
         );
-        if isolated_grant {
+        if isolated_grant && decision == Decision::Allow {
             let who = s.claims.principal.clone();
             self.isolated_actions.push((who, unix(now), action.into()));
         }

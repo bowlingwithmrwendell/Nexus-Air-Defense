@@ -131,6 +131,18 @@ impl<S: CheckpointSigner> Chain<S> {
         }
     }
 
+    /// Continues a chain already in storage (A-9b: after a restart). `seq` and `last_hash`
+    /// come from [`resume_point`], which checks the stored log first.
+    pub fn resume(node: &str, signer: S, seq: u64, last_hash: &str) -> Self {
+        Self {
+            node: node.into(),
+            signer,
+            seq,
+            last_hash: last_hash.into(),
+            since_checkpoint: 0,
+        }
+    }
+
     pub fn seq(&self) -> u64 {
         self.seq
     }
@@ -275,6 +287,18 @@ pub fn verify(entries: &[Value], node: &str, node_key: &VerifyingKey) -> Result<
         unsigned_tail: expected - 1 - signed_upto,
         last_hash,
     })
+}
+
+/// Where to continue a stored log: `(last record's seq, its hash)`, or `(0, GENESIS)` for an
+/// empty one. Walks and checks the whole log first; a log that does not check out is never
+/// continued (A-9b: fail closed).
+pub fn resume_point(
+    entries: &[Value],
+    node: &str,
+    node_key: &VerifyingKey,
+) -> Result<(u64, String), Break> {
+    let r = verify(entries, node, node_key)?;
+    Ok((r.records, r.last_hash))
 }
 
 /// Node key from the key store's public key (DER OCTET STRING or bare SEC1 point).

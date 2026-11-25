@@ -41,7 +41,7 @@ class ServiceError(RuntimeError):
 class _Channel:
     """One running service and its JSON-lines control channel."""
 
-    def __init__(self, binary: Path) -> None:
+    def __init__(self, binary: Path, env: dict[str, str] | None = None) -> None:
         if not binary.is_file():
             raise Unsupported(
                 f"service binary {binary} (build with: cargo build --workspace "
@@ -55,7 +55,8 @@ class _Channel:
             stderr=subprocess.PIPE,
             text=True,
             bufsize=1,
-            env={"PATH": os.environ.get("PATH", "")},  # nothing else leaks into the service
+            # Nothing else leaks into the service; a test may name extra settings explicitly.
+            env={"PATH": os.environ.get("PATH", ""), **(env or {})},
         )
         self._next_id = 0
         self._finalizer = weakref.finalize(self, _stop, self.proc)
@@ -107,26 +108,40 @@ def _stop(proc: subprocess.Popen) -> None:
 class ServicesTarget(Target):
     kind = "services"
 
-    def __init__(self, bin_dir: str | Path | None = None, tracks: int | None = None) -> None:
+    def __init__(self, bin_dir: str | Path | None = None, tracks: int | None = None,
+                 edge_env: dict[str, str] | None = None) -> None:
         if tracks is not None:
             raise Unsupported("track load injection")
         bin_dir = Path(bin_dir or os.environ.get("NEXUS_BIN_DIR") or REPO_ROOT / "target" / "debug")
         if not bin_dir.is_absolute():
             bin_dir = REPO_ROOT / bin_dir
         self.log = EventLog()
+        self._bin_dir = bin_dir
+        self._edge_env = dict(edge_env or {})
         self.services: dict[str, _Channel] = {}
         self.info: dict[str, dict[str, Any]] = {}
         try:
             for name in SERVICES:
-                ch = _Channel(bin_dir / name)
-                self.services[name] = ch
-                hello = ch.call("hello")
-                if hello.get("protocol") != PROTOCOL_VERSION:
-                    raise ServiceError(f"{name}: protocol {hello.get('protocol')}, harness expects {PROTOCOL_VERSION}")
-                self.info[name] = hello
+                self._start(name)
         except BaseException:
             self.close()
             raise
+
+    def _start(self, name: str) -> None:
+        ch = _Channel(self._bin_dir / name, self._edge_env if name == "nexus-edge" else None)
+        self.services[name] = ch
+        hello = ch.call("hello")
+        if hello.get("protocol") != PROTOCOL_VERSION:
+            raise ServiceError(f"{name}: protocol {hello.get('protocol')}, harness expects {PROTOCOL_VERSION}")
+        self.info[name] = hello
+
+    def restart_edge(self, edge_env: dict[str, str] | None = None) -> None:
+        """Stops the edge service and starts it again (A-9b). Its clock and events start over."""
+        self.services["nexus-edge"].close()
+        if edge_env is not None:
+            self._edge_env = dict(edge_env)
+        self.log = EventLog()
+        self._start("nexus-edge")
 
     # ---- plumbing ------------------------------------------------------------------------
     def capabilities(self, service: str) -> set[str]:

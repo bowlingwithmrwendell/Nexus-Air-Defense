@@ -1,0 +1,14 @@
+# Template for a real core region. Copy, fill in, keep out of the repo if it names real hosts.
+# FreeIPA runs on dedicated hosts (ADR-003), not in a container; no ci_only setting may be on.
+all:
+  hosts:
+    ipa-01.core.example:
+    signin-01.core.example:
+  vars:
+    nad_site_kind: production
+    nad_domain: core.example
+    nad_realm_krb: CORE.EXAMPLE
+    nad_base_dn: "dc=core,dc=example"
+    ci_only_host_cgroupns: false
+    # ci_only: the install's memory check misreads the runner's limits inside a container (as in A-1b).
+    ci_only_skip_mem_check: false

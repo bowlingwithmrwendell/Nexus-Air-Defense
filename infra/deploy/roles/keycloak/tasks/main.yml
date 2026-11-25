@@ -1,0 +1,61 @@
+# Keycloak in production mode (`start` with PostgreSQL, never `start-dev`), reachable only on
+# the private network: the sign-in gateway is the only way in.
+- name: PostgreSQL for Keycloak
+  ansible.builtin.shell: |
+    if docker inspect kc-db >/dev/null 2>&1; then echo exists; exit 0; fi
+    docker run -d --name kc-db --network nad -e POSTGRES_DB=keycloak -e POSTGRES_USER=keycloak \
+      -e POSTGRES_PASSWORD="$DB_PW" -v "{{ nad_work }}/kc-db:/var/lib/postgresql/data" \
+      "{{ nad_db_image }}" >/dev/null
+    for _ in $(seq 1 60); do docker exec kc-db pg_isready -U keycloak >/dev/null 2>&1 && break; sleep 2; done
+    echo created
+  environment:
+    DB_PW: "{{ kc_db_pw }}"
+  register: db_run
+  changed_when: "'created' in db_run.stdout"
+  no_log: true
+
+- name: Keycloak, production mode, no published port
+  ansible.builtin.shell: |
+    if docker inspect kc >/dev/null 2>&1; then echo exists; exit 0; fi
+    docker run -d --name kc --network nad \
+      -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD="$KC_PW" \
+      -e KC_DB=postgres -e KC_DB_URL=jdbc:postgresql://kc-db:5432/keycloak \
+      -e KC_DB_USERNAME=keycloak -e KC_DB_PASSWORD="$DB_PW" \
+      -v "{{ nad_work }}/certs:/certs:ro" "{{ nad_kc_image }}" start \
+      --hostname=https://localhost:8443 --http-enabled=true --proxy-headers=xforwarded \
+      --truststore-paths=/certs/ipa-ca.pem \
+      --spi-x509cert-lookup--provider=nginx \
+      --spi-x509cert-lookup--nginx--ssl-client-cert=ssl-client-cert \
+      --spi-x509cert-lookup--nginx--ssl-cert-chain-prefix=ssl-client-cert-chain \
+      --spi-x509cert-lookup--nginx--certificate-chain-length=1 \
+      --spi-events-listener--jboss-logging--success-level=info \
+      --spi-events-listener--jboss-logging--error-level=warn >/dev/null
+    echo created
+  environment:
+    KC_PW: "{{ kc_admin_pw }}"
+    DB_PW: "{{ kc_db_pw }}"
+  register: kc_run
+  changed_when: "'created' in kc_run.stdout"
+  no_log: true
+
+- name: Wait for Keycloak
+  ansible.builtin.shell: docker logs kc 2>&1 | grep -q "Listening on:"
+  register: kc_up
+  until: kc_up.rc == 0
+  retries: 60
+  delay: 5
+  changed_when: false
+
+- name: Realm, roles, directory, client and the card flow (once; a half-made realm is rebuilt)
+  ansible.builtin.script:
+    cmd: "{{ role_path }}/files/configure-realm.sh"
+  environment:
+    KC_PW: "{{ kc_admin_pw }}"
+    IPA_PW: "{{ ipa_admin_pw }}"
+    NAD_DOMAIN: "{{ nad_domain }}"
+    NAD_BASE_DN: "{{ nad_base_dn }}"
+    NAD_CA_PEM: "{{ nad_work }}/certs/ipa-ca.pem"
+    NAD_WORK: "{{ nad_work }}"
+  register: realm
+  changed_when: realm.stdout_lines | last == 'configured'
+  no_log: true

@@ -1,0 +1,119 @@
+# A-1c (#127): build the sign-in site from code (infra/deploy, Ansible) on a free GitHub runner,
+# prove a second run changes nothing, then run the A-1b card sign-in checks against what was built.
+name: signin-deploy
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - infra/deploy/**
+      - infra/spike-a1b/**
+      - services/signin-gateway/**
+      - .github/workflows/signin-deploy.yml
+  push:
+    branches: [main]
+    paths:
+      - infra/deploy/**
+      - infra/spike-a1b/**
+      - services/signin-gateway/**
+      - .github/workflows/signin-deploy.yml
+
+permissions:
+  contents: read
+
+jobs:
+  signin-deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Paths for this run
+        run: |
+          echo "NAD_WORK=$RUNNER_TEMP/nad" >> "$GITHUB_ENV"
+          echo "NAD_GW_BIN=$GITHUB_WORKSPACE/target/release/nexus-signin-gateway" >> "$GITHUB_ENV"
+          echo "ANSIBLE_CONFIG=$GITHUB_WORKSPACE/infra/deploy/ansible.cfg" >> "$GITHUB_ENV"
+
+      - name: Install Rust (stable)
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Build the sign-in gateway (production setting, no test CA)
+        run: |
+          cargo build --release --locked -p nexus-signin-gateway
+          if cargo tree -p nexus-signin-gateway -e features,normal -i nexus-security --locked | grep -q 'nexus-security feature "test-ca"'; then
+            echo "::error::the gateway build enables the test CA"; exit 1
+          fi
+
+      - name: Install Ansible (ansible-core, free) and virtual-card tools
+        run: |
+          pipx install ansible-core==2.17.*
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq softhsm2 opensc pkcs11-provider
+
+      - name: Throwaway secrets for this run only (never stored, masked in the log)
+        run: |
+          mkdir -p "$NAD_WORK"
+          for v in NAD_IPA_ADMIN_PW NAD_IPA_DM_PW NAD_KC_ADMIN_PW NAD_KC_DB_PW; do
+            s=$(openssl rand -hex 16); echo "::add-mask::$s"; echo "$v=$s" >> "$GITHUB_ENV"
+          done
+
+      - name: Fails closed without its secrets
+        run: |
+          cd infra/deploy
+          if env -u NAD_KC_DB_PW ansible-playbook site.yml > "$RUNNER_TEMP/nosecret.log" 2>&1; then
+            echo "::error::the deploy ran without NAD_KC_DB_PW"; exit 1
+          fi
+          grep -q "NAD_KC_DB_PW" "$RUNNER_TEMP/nosecret.log" && echo "refused, as it should"
+          docker ps -a --format '{{.Names}}' | grep -qx ipa && { echo "::error::it started something"; exit 1; } || true
+
+      - name: Deploy (first run)
+        run: cd infra/deploy && ansible-playbook site.yml
+
+      - name: Deploy again (must change nothing)
+        run: |
+          cd infra/deploy
+          ansible-playbook site.yml | tee "$RUNNER_TEMP/second.log"
+          grep -E '^core-ci +: .*changed=0 .*failed=0' "$RUNNER_TEMP/second.log" \
+            || { echo "::error::the second run changed something"; exit 1; }
+
+      - name: Card sign-in checks against the deployed site
+        env:
+          DEPLOYED: "1"
+        run: WORK="$NAD_WORK" GW_BIN="$NAD_GW_BIN" bash infra/spike-a1b/run.sh
+
+      - name: Diagnostics in the log when the checks fail (no secrets)
+        if: failure()
+        run: |
+          kc() { docker exec kc /opt/keycloak/bin/kcadm.sh "$@"; }
+          echo "--- realm script runs"; cat "$NAD_WORK/realm-check.txt" || true
+          echo "--- Keycloak command line"; docker inspect -f '{{join .Args " "}}' kc || true
+          echo "--- nad-card flow"
+          kc get authentication/flows/nad-card/executions -r nad 2>&1 \
+            | python3 -c 'import json,sys;[print(e.get("level"),e.get("requirement"),e.get("displayName"),e.get("providerId","")) for e in json.load(sys.stdin)]' || true
+          echo "--- direct grant binding"; kc get clients -r nad -q clientId=nad-console --fields clientId,authenticationFlowBindingOverrides 2>&1 || true
+          for u in op1 nogroup1; do
+            id=$(kc get users -r nad -q username=$u -q exact=true --fields id --format csv --noquotes 2>/dev/null | head -1)
+            echo "--- $u ($id) effective realm roles"; kc get "users/$id/role-mappings/realm/composite" -r nad --fields name 2>&1 | tr -d '\n '; echo
+            echo "--- $u groups"; kc get "users/$id/groups" -r nad --fields name 2>&1 | tr -d '\n '; echo
+          done
+          echo "--- default roles"; kc get roles/default-roles-nad/composites -r nad --fields name 2>&1 | tr -d '\n '; echo
+          echo "--- FreeIPA nad-operators members"; docker exec ipa bash -c 'ldapsearch -LLL -x -H ldap://localhost -b cn=nad-operators,cn=groups,cn=accounts,dc=nad,dc=test member' 2>&1 | tail -5 || true
+          echo "--- Keycloak warnings"; docker logs kc 2>&1 | grep -E "WARN|ERROR" | tail -40 || true
+
+      - name: Keep results and the gateway audit records
+        if: always()
+        run: |
+          mkdir -p evidence
+          cp "$NAD_WORK/results.txt" "$NAD_WORK/gateway-audit.jsonl" "$RUNNER_TEMP/second.log" "$NAD_WORK/realm-check.txt" evidence/ 2>/dev/null || true
+          docker logs kc > evidence/keycloak.log 2>&1 || true
+          docker logs ipa > evidence/freeipa.log 2>&1 || true
+          docker exec ipa tail -200 /var/log/ipaserver-install.log > evidence/ipaserver-install.log 2>&1 \
+            || tail -200 "$NAD_WORK/ipa-data/var/log/ipaserver-install.log" > evidence/ipaserver-install.log 2>&1 || true
+          docker ps -a > evidence/containers.txt 2>&1 || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: signin-deploy-evidence
+          path: evidence/
+          retention-days: 90

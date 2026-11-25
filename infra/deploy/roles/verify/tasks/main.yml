@@ -1,0 +1,42 @@
+# Checks that the site is built the way the blueprint says. Read-only: never changes anything.
+- name: Keycloak runs in production mode
+  ansible.builtin.shell: docker inspect -f '{{ "{{" }}join .Args " "{{ "}}" }}' kc
+  register: kc_args
+  changed_when: false
+  failed_when: >-
+    kc_args.rc != 0 or not (kc_args.stdout.split() | first == 'start')
+    or 'start-dev' in kc_args.stdout
+
+- name: Keycloak and FreeIPA have no published port (only the gateway does)
+  ansible.builtin.shell: |
+    for c in kc kc-db ipa; do
+      p=$(docker inspect -f '{{ "{{" }}json .HostConfig.PortBindings{{ "}}" }}' $c)
+      case "$p" in "{}"|"null") ;; *) echo "$c publishes $p"; exit 1;; esac
+    done
+  changed_when: false
+
+- name: Card flow order - the card names the user before the role gate runs
+  ansible.builtin.shell: |
+    docker exec kc /opt/keycloak/bin/kcadm.sh get authentication/flows/nad-card/executions -r nad \
+      | python3 -c "import json,sys;print(' > '.join(str(e['level'])+':'+(e.get('providerId') or e.get('displayName')) for e in json.load(sys.stdin)))"
+  register: flow_order
+  changed_when: false
+  failed_when: >-
+    flow_order.rc != 0 or flow_order.stdout | trim !=
+    '0:direct-grant-auth-x509-username > 0:nad-card-gate > 1:conditional-user-role > 1:deny-access-authenticator'
+
+- name: The CA revocation list is valid at least 72 h (ADR-006 wants 78 h)
+  ansible.builtin.shell: |
+    # The list FreeIPA publishes (the file the CRL web address serves).
+    f=/var/lib/ipa/pki-ca/publish/MasterCRL.bin
+    next=$(docker exec ipa openssl crl -inform DER -in $f -noout -nextupdate | cut -d= -f2)
+    [ -n "$next" ] || { echo "could not read the CA revocation list"; exit 1; }
+    left=$(( $(date -d "$next" +%s) - $(date +%s) ))
+    echo "next update: $next ($((left/3600)) h away)"
+    [ "$left" -ge $((72*3600)) ]
+  register: crl_left
+  changed_when: false
+
+- name: Report
+  ansible.builtin.debug:
+    msg: "{{ crl_left.stdout }}"

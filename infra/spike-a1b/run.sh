@@ -79,6 +79,14 @@ ipa_diagnostics() {
   echo "--- host"; docker info --format 'cgroup={{.CgroupVersion}} driver={{.CgroupDriver}} runtime={{.DefaultRuntime}}' || true
 }
 
+add_test_users() { # the three test people (DEPLOYED=1: the group already exists)
+  ipa_exec "ipa user-add op1 --first=Test --last=Operator >/dev/null
+            ipa group-add-member nad-operators --users=op1 >/dev/null
+            ipa user-add nogroup1 --first=No --last=Group >/dev/null
+            ipa user-add revoked1 --first=Revoked --last=Operator >/dev/null
+            ipa group-add-member nad-operators --users=revoked1 >/dev/null"
+}
+
 setup_ipa_users() {
   ipa_exec "ipa group-add nad-operators --desc='NAD operators' >/dev/null
             ipa user-add op1 --first=Test --last=Operator >/dev/null
@@ -286,7 +294,22 @@ configure_keycloak() {
   x509=$(set_req direct-grant-auth-x509-username REQUIRED)
   set_req nad-card-gate CONDITIONAL >/dev/null
   cond=$(set_req conditional-user-role REQUIRED)
-  set_req deny-access-authenticator REQUIRED >/dev/null
+  local gate deny order want
+  deny=$(set_req deny-access-authenticator REQUIRED)
+  gate=$(echo "$ex" | python3 -c "import json,sys;print(next(e['id'] for e in json.load(sys.stdin) if e.get('displayName')=='nad-card-gate'))")
+  # Order is a security rule, not a detail: the card must name the user BEFORE the role gate
+  # runs, or the gate has no user to check and is skipped. Keycloak on PostgreSQL does not keep
+  # creation order, so set it explicitly, then read it back and stop if it is wrong.
+  set_prio() { kcadm update authentication/flows/nad-card/executions -r nad -b "{\"id\":\"$1\",\"requirement\":\"$2\",\"priority\":$3}" >/dev/null; }
+  set_prio "$x509" REQUIRED 10
+  set_prio "$gate" CONDITIONAL 20
+  set_prio "$cond" REQUIRED 10
+  set_prio "$deny" REQUIRED 20
+  order=$(kcadm get authentication/flows/nad-card/executions -r nad | python3 -c "import json,sys;print(' > '.join(str(e['level'])+':'+(e.get('providerId') or e.get('displayName')) for e in json.load(sys.stdin)))")
+  want="0:direct-grant-auth-x509-username > 0:nad-card-gate > 1:conditional-user-role > 1:deny-access-authenticator"
+  if [ "$order" != "$want" ]; then
+    echo "card flow order is wrong: $order" >&2; exit 1
+  fi
   kcadm create "authentication/executions/$cond/config" -r nad -s alias=no-nad-role \
     -s 'config={"condUserRole":"nad-access","negate":"true"}' >/dev/null
   # Pin the card issuer to the FreeIPA CA (Keycloak's own check, behind the gateway's): even if
@@ -455,13 +478,24 @@ PY
 }
 
 # ---------------------------------------------------------------- run -------------------
-start_ipa
-setup_ipa_users
+# DEPLOYED=1 (A-1c): the stack is already up, built by infra/deploy from code. Only the test
+# people, their cards and the checks run here; nothing is started or configured by this script.
+if [ "${DEPLOYED:-0}" = 1 ]; then
+  ADMIN_PW="${NAD_IPA_ADMIN_PW:?}"; GATEWAY=1
+  cp "$WORK/certs/kc.pem" "$WORK/kc.pem"
+  add_test_users
+  docker exec ipa cat /etc/ipa/ca.crt > "$WORK/ipa-ca.pem"
+else
+  start_ipa
+  setup_ipa_users
+fi
 for u in op1 nogroup1 revoked1; do make_card $u; done
 make_rogue_card
-start_keycloak
-configure_keycloak
-if [ "$GATEWAY" = 1 ]; then start_gateway; fi
+if [ "${DEPLOYED:-0}" != 1 ]; then
+  start_keycloak
+  configure_keycloak
+  if [ "$GATEWAY" = 1 ]; then start_gateway; fi
+fi
 check_cases
 echo; echo "== results =="; cat "$WORK/results.txt"
 containers=(ipa kc); [ "$GATEWAY" = 1 ] && containers+=(gw)

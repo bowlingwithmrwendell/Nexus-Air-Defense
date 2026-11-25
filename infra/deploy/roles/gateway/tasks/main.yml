@@ -1,0 +1,37 @@
+# The NAD sign-in gateway: the only published port. It checks the card, then forwards to
+# Keycloak on the private network.
+- name: Gateway TLS certificate (made once)
+  ansible.builtin.shell: |
+    cd "{{ nad_work }}/certs"
+    if [ -f kc.pem ] && [ -f kc.key ]; then echo exists; exit 0; fi
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
+      -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" -keyout kc.key -out kc.pem 2>/dev/null
+    chmod 644 kc.pem kc.key
+    echo created
+  register: gw_cert
+  changed_when: "'created' in gw_cert.stdout"
+
+- name: Gateway
+  ansible.builtin.shell: |
+    if docker inspect gw >/dev/null 2>&1; then echo exists; exit 0; fi
+    mkdir -p "{{ nad_work }}/gw"; cp "{{ nad_gw_bin }}" "{{ nad_work }}/gw/nexus-signin-gateway"
+    kc_ip=$(docker inspect -f '{{ "{{" }}(index .NetworkSettings.Networks "nad").IPAddress{{ "}}" }}' kc)
+    docker run -d --name gw --network nad -p 8443:8443 \
+      -v "{{ nad_work }}/gw:/gw:ro" -v "{{ nad_work }}/certs:/certs:ro" \
+      -e NAD_GW_LISTEN=0.0.0.0:8443 -e NAD_GW_NODE=core-signin-01 \
+      -e NAD_GW_CERT=/certs/kc.pem -e NAD_GW_KEY=/certs/kc.key -e NAD_GW_CARD_CA=/certs/ipa-ca.pem \
+      -e NAD_GW_UPSTREAM="$kc_ip:8080" -e NAD_GW_UPSTREAM_HOST=localhost:8443 \
+      -e NAD_GW_TOKEN_PATH=/realms/nad/protocol/openid-connect/token \
+      "{{ nad_gw_image }}" /gw/nexus-signin-gateway >/dev/null
+    echo created
+  register: gw_run
+  changed_when: "'created' in gw_run.stdout"
+
+# Wait for its "listening" line, never a test connection: the gateway audits every connection.
+- name: Wait for the gateway
+  ansible.builtin.shell: docker logs gw 2>&1 >/dev/null | grep -q "listening on"
+  register: gw_up
+  until: gw_up.rc == 0
+  retries: 30
+  delay: 1
+  changed_when: false

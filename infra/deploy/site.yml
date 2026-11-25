@@ -1,0 +1,15 @@
+# A-1c (#127): the core sign-in stack from code. Run twice and the second run changes nothing.
+#
+#   NAD_WORK=… NAD_GW_BIN=… NAD_IPA_ADMIN_PW=… NAD_IPA_DM_PW=… NAD_KC_ADMIN_PW=… NAD_KC_DB_PW=… \
+#     ansible-playbook site.yml
+#
+# Secrets come only from the environment at deploy time; a missing one stops the deploy.
+- name: Core sign-in stack
+  hosts: all
+  gather_facts: false
+  roles:
+    - preflight
+    - freeipa
+    - keycloak
+    - gateway
+    - verify

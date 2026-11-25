@@ -1,0 +1,40 @@
+# Fail closed before touching anything.
+- name: Every secret is supplied at deploy time (none is ever stored in the repo)
+  ansible.builtin.assert:
+    that: lookup('env', item) | length >= 12
+    fail_msg: "{{ item }} is missing or shorter than 12 characters: deploy stopped"
+    quiet: true
+  loop: [NAD_IPA_ADMIN_PW, NAD_IPA_DM_PW, NAD_KC_ADMIN_PW, NAD_KC_DB_PW]
+
+- name: Keep the secrets in memory for this run only
+  ansible.builtin.set_fact:
+    ipa_admin_pw: "{{ lookup('env', 'NAD_IPA_ADMIN_PW') }}"
+    ipa_dm_pw: "{{ lookup('env', 'NAD_IPA_DM_PW') }}"
+    kc_admin_pw: "{{ lookup('env', 'NAD_KC_ADMIN_PW') }}"
+    kc_db_pw: "{{ lookup('env', 'NAD_KC_DB_PW') }}"
+  no_log: true
+
+- name: No CI-only shortcut on a real site
+  ansible.builtin.assert:
+    that: nad_site_kind == 'ci' or (query('varnames', '^ci_only_') | map('extract', vars) | select('truthy') | list | length == 0)
+    fail_msg: "ci_only settings are on for a {{ nad_site_kind }} site: deploy stopped"
+
+- name: Real sites are not built by this CI playbook yet
+  ansible.builtin.assert:
+    that: nad_site_kind == 'ci'
+    fail_msg: >-
+      Production hosts (FreeIPA on dedicated hosts, ADR-003) are deployed by the host roles
+      that follow staging; this playbook builds the CI test site only.
+
+- name: Work directory and the sign-in gateway binary
+  ansible.builtin.assert:
+    that:
+      - nad_work | length > 0
+      - nad_gw_bin | length > 0
+    fail_msg: "NAD_WORK and NAD_GW_BIN must be set"
+
+- name: Private network for the stack
+  ansible.builtin.shell: |
+    docker network inspect nad >/dev/null 2>&1 && echo exists || { docker network create nad >/dev/null && echo created; }
+  register: net
+  changed_when: "'created' in net.stdout"

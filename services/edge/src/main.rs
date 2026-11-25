@@ -71,6 +71,8 @@ impl nexus_harness_control::Service for Svc {
             "edge_sessions",
             "security_log",
             "display_feed",
+            "cosign",
+            "core_revocations",
         ]
     }
     fn handle(
@@ -183,6 +185,35 @@ impl nexus_harness_control::Service for Svc {
             }
             // A-9: walk the whole security log and check every link, hash and checkpoint.
             "security_log" => Ok(s.log.check()),
+            // A-5c: what the core sends the edge for the co-sign (its CA root and revocation
+            // list), the card exchange itself, and the core's revocation lists (A-6/A-7a).
+            "core_trust_update" => link::trust_update(&mut s, req),
+            "cosign_challenge" => {
+                let now = std::time::SystemTime::now();
+                match s.sessions.cosign_challenge(now) {
+                    Some(c) => Ok(json!({"challenge": nexus_edge_access::hex(&c)})),
+                    None => Err("no co-sign desk: send core_trust_update first".into()),
+                }
+            }
+            "cosign_message" => link::cosign_message(req),
+            "grant_control" => link::grant_control(&mut s, req),
+            "core_revoke" => link::core_revoke(&mut s, req),
+            "core_hold_revocations" => {
+                s.core_lists.hold = req
+                    .get("hold")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                Ok(json!({}))
+            }
+            "core_push_revocations" => {
+                let stale = req
+                    .get("signed_before_cut")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let t = link::now_ms(&s);
+                Ok(link::push_revocations(&mut s, t, stale))
+            }
+            "may_replay" => Ok(json!({"may_replay": s.sessions.may_replay()})),
             // Hands over every event raised since the last call, oldest first.
             "events" => Ok(json!({"events": std::mem::take(&mut s.events)})),
             _ => return None,
@@ -196,10 +227,11 @@ impl nexus_harness_control::Service for Svc {
 /// logic it will feed is the same `nexus_link_monitor::LinkMonitor` used here.
 #[cfg(feature = "harness")]
 mod link {
-    use nexus_edge_access::{CoreTokenCheck, EdgeSessions};
+    use nexus_edge_access::{CoSign, CoSignRequest, CoreTokenCheck, EdgeSessions, GrantSigner};
     use nexus_link_monitor::{
         health_event, Change, LinkMonitor, NodeFigures, Sample, Status, Thresholds,
     };
+    use nexus_revocation::{ListSigner, RevocationAuthority, RevocationGuard};
     use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime};
@@ -225,23 +257,83 @@ mod link {
         pub test_core: TestCore,
         /// A-9: every security.audit.v1 event, hash-chained with signed checkpoints.
         pub log: SecurityLog,
+        /// A-5c: harness stand-in for the core's revocation authority (A-6).
+        pub core_lists: CoreLists,
+    }
+
+    /// The core's side of the revocation lists, as the edge would receive them. Harness only:
+    /// the real authority signs in the core's key store and sends over the bus.
+    pub struct CoreLists {
+        pub auth: RevocationAuthority<SoftKey>,
+        /// Core withholds lists (a slow or busy core): the edge must keep waiting.
+        pub hold: bool,
+        /// The last list sent, and the one the edge held when the link was cut.
+        pub last: Vec<u8>,
+        pub before_cut: Vec<u8>,
+    }
+
+    /// A throwaway P-256 key: the core's list key, or the edge key store's grant key.
+    pub struct SoftKey(p256::ecdsa::SigningKey);
+
+    impl SoftKey {
+        pub fn random() -> Self {
+            let mut b = [0u8; 32];
+            getrandom::fill(&mut b).expect("operating system random number generator");
+            Self(p256::ecdsa::SigningKey::from_slice(&b).expect("random P-256 key"))
+        }
+        fn public(&self) -> Vec<u8> {
+            self.0.verifying_key().to_sec1_bytes().to_vec()
+        }
+        fn raw_sign(&self, m: &[u8]) -> Vec<u8> {
+            use p256::ecdsa::signature::Signer;
+            let sig: p256::ecdsa::Signature = self.0.sign(m);
+            sig.to_bytes().to_vec()
+        }
+    }
+
+    impl ListSigner for SoftKey {
+        fn sign(&self, m: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(self.raw_sign(m))
+        }
+    }
+
+    impl GrantSigner for SoftKey {
+        fn sign(&self, m: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(self.raw_sign(m))
+        }
+        fn public_key(&self) -> Result<Vec<u8>, String> {
+            Ok(self.public())
+        }
     }
 
     impl Shared {
         pub fn new(started: Instant) -> Self {
             let test_core = TestCore::new();
             let check = CoreTokenCheck::new(&test_core.public_key()).expect("test core key");
-            Self {
+            let list_key = SoftKey::random();
+            let guard = RevocationGuard::new(&list_key.public(), NODE_ID).expect("test list key");
+            let auth = RevocationAuthority::new(list_key, nexus_revocation::MAX_LIST_VALIDITY)
+                .expect("list validity");
+            let mut s = Self {
                 link: Sample::GOOD,
                 probe_paused: false,
                 monitor: LinkMonitor::new(Thresholds::default(), 0),
                 events: Vec::new(),
                 stop: false,
                 started,
-                sessions: EdgeSessions::new(NODE_ID, check),
+                sessions: EdgeSessions::new(NODE_ID, check).with_revocations(guard),
                 test_core,
                 log: SecurityLog::new(),
-            }
+                core_lists: CoreLists {
+                    auth,
+                    hold: false,
+                    last: vec![],
+                    before_cut: vec![],
+                },
+            };
+            // The edge starts holding the core's current list, as it would in the field.
+            push_revocations(&mut s, 0, false);
+            s
         }
     }
 
@@ -392,6 +484,8 @@ mod link {
                     }
                     // ADR-004: a signed checkpoint on islanding.
                     s.log.checkpoint(c.at_ms);
+                    // The list the edge held when it was cut off (A-5c: "signed before the cut").
+                    s.core_lists.before_cut = s.core_lists.last.clone();
                 } else if c.from == Status::Isolated {
                     // Rejoining restores no control (A-8): sessions stay read-only. Every grant
                     // made while isolated is flagged for review (A-5b).
@@ -400,6 +494,11 @@ mod link {
                     }
                     // ADR-004: and on reconnect.
                     s.log.checkpoint(c.at_ms);
+                    // The core sends a fresh list as soon as it hears the edge again (A-7a),
+                    // unless the harness is holding the core back.
+                    if !s.core_lists.hold {
+                        push_revocations(&mut s, c.at_ms, false);
+                    }
                 }
             }
             // A-5b: a grant that runs out ends on the tick it expires.
@@ -407,6 +506,140 @@ mod link {
                 audit_locked(&mut s, now_ms, audit);
             }
         })
+    }
+
+    /// Sends the edge a revocation list: a freshly signed one, or (`signed_before_cut`) the one
+    /// it already held at the cut. Everything the edge does with it is audited and reported.
+    pub fn push_revocations(s: &mut Shared, t_ms: u64, signed_before_cut: bool) -> Value {
+        let now = SystemTime::now();
+        let wire = if signed_before_cut {
+            s.core_lists.before_cut.clone()
+        } else {
+            match s.core_lists.auth.sign_next(now) {
+                Ok(w) => {
+                    s.core_lists.last = w.clone();
+                    w
+                }
+                Err(e) => return json!({"result": format!("CORE_SIGNING_FAILED: {e}")}),
+            }
+        };
+        let r = s.sessions.apply_revocations(&wire, now);
+        for a in r.audit {
+            audit(s, t_ms, a);
+        }
+        let (kind, result) = match &r.result {
+            Ok(seq) => ("revocation_list_applied", json!(seq)),
+            Err(ind) => ("revocation_list_refused", json!(ind)),
+        };
+        s.events
+            .push(json!({"kind": kind, "t_ms": t_ms, "result": result, "synced": r.synced}));
+        for id in &r.ended {
+            s.events
+                .push(json!({"kind": "edge_revocation_applied", "t_ms": t_ms, "principal": id}));
+        }
+        for a in &r.alerts {
+            s.events
+                .push(json!({"kind": "alert", "t_ms": t_ms, "level": "WARNING",
+                "priority": a["priority"], "audience": "Security Operations",
+                "message": format!("P1: {} acted while isolated and is now revoked ({} actions)",
+                    a["principal"].as_str().unwrap_or("?"), a["actions"]),
+                "payload": a}));
+        }
+        json!({"result": result, "accepted": r.result.is_ok(), "synced": r.synced,
+            "ended": r.ended, "flagged": r.flagged.len(), "alerts": r.alerts})
+    }
+
+    /// Revokes a person (and optionally one card) at the core. A connected edge gets the new
+    /// list at once (A-6); a cut-off edge cannot hear it until it rejoins.
+    pub fn core_revoke(s: &mut Shared, req: &Value) -> Result<Value, String> {
+        let principal = req.get("principal").and_then(Value::as_str).unwrap_or("");
+        if principal.is_empty() {
+            return Err("principal is required".into());
+        }
+        let serial = req.get("serial").and_then(Value::as_str).unwrap_or("");
+        let wire = s
+            .core_lists
+            .auth
+            .revoke(principal, serial, SystemTime::now())?;
+        s.core_lists.last = wire;
+        let reachable = s.monitor.status() != Status::Isolated && !s.core_lists.hold;
+        if reachable {
+            let t = now_ms(s);
+            Ok(json!({"sent": true, "edge": push_revocations(s, t, false)}))
+        } else {
+            Ok(json!({"sent": false}))
+        }
+    }
+
+    fn unhex(v: Option<&Value>, what: &str) -> Result<Vec<u8>, String> {
+        let s = v
+            .and_then(Value::as_str)
+            .ok_or(format!("{what} is required"))?;
+        if s.len() % 2 != 0 {
+            return Err(format!("{what} is not hex"));
+        }
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| format!("{what} is not hex")))
+            .collect()
+    }
+
+    fn opt_unhex(req: &Value, k: &str) -> Result<Option<Vec<u8>>, String> {
+        match req.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            v => unhex(v, k).map(Some),
+        }
+    }
+
+    /// The core sends its CA root and revocation list (DER, hex). The edge builds its co-sign
+    /// desk from them with a fresh grant key standing in for its key store (harness only).
+    pub fn trust_update(s: &mut Shared, req: &Value) -> Result<Value, String> {
+        let ca = unhex(req.get("ca_der"), "ca_der")?;
+        let crl = unhex(req.get("crl_der"), "crl_der")?;
+        let trust = nexus_signin::TrustStore::new(&ca, &crl).map_err(|r| r.indicator())?;
+        let desk = CoSign::new(trust, Box::new(SoftKey::random()))?;
+        let check = CoreTokenCheck::new(&s.test_core.public_key()).expect("test core key");
+        let sessions = std::mem::replace(&mut s.sessions, EdgeSessions::new(NODE_ID, check));
+        s.sessions = sessions.with_cosign(desk);
+        Ok(json!({}))
+    }
+
+    /// The exact bytes both cards must sign for one co-sign request.
+    pub fn cosign_message(req: &Value) -> Result<Value, String> {
+        let c = unhex(req.get("challenge"), "challenge")?;
+        let challenge: [u8; 32] = c.try_into().map_err(|_| "challenge must be 32 bytes")?;
+        let op = unhex(req.get("operator_cert"), "operator_cert")?;
+        let sup = unhex(req.get("supervisor_cert"), "supervisor_cert")?;
+        let minutes = req.get("minutes").and_then(Value::as_u64).unwrap_or(15);
+        let m = nexus_edge_access::request_bytes(NODE_ID, &challenge, &op, &sup, minutes);
+        Ok(json!({"message": nexus_edge_access::hex(&m)}))
+    }
+
+    /// One co-sign attempt, as the console's card readers deliver it (A-5a).
+    pub fn grant_control(s: &mut Shared, req: &Value) -> Result<Value, String> {
+        let principal = req.get("principal").and_then(Value::as_str).unwrap_or("");
+        let c = unhex(req.get("challenge"), "challenge")?;
+        let challenge: [u8; 32] = c.try_into().map_err(|_| "challenge must be 32 bytes")?;
+        let op_cert = unhex(req.get("operator_cert"), "operator_cert")?;
+        let op_sig = opt_unhex(req, "operator_sig")?;
+        let sup_cert = opt_unhex(req, "supervisor_cert")?;
+        let sup_sig = opt_unhex(req, "supervisor_sig")?;
+        let flag = |k: &str| req.get(k).and_then(Value::as_bool).unwrap_or(true);
+        let r = CoSignRequest {
+            challenge,
+            minutes: req.get("minutes").and_then(Value::as_u64).unwrap_or(15),
+            operator_cert: &op_cert,
+            operator_sig: op_sig.as_deref(),
+            operator_on_site: flag("operator_on_site"),
+            supervisor_cert: sup_cert.as_deref(),
+            supervisor_sig: sup_sig.as_deref(),
+            supervisor_on_site: flag("supervisor_on_site"),
+        };
+        let (d, ev) = s.sessions.grant_control(principal, &r, SystemTime::now());
+        let indicators = ev["threat_indicators"].clone();
+        let t = now_ms(s);
+        audit(s, t, ev);
+        Ok(json!({"decision": d.as_str(), "indicators": indicators}))
     }
 
     fn record(events: &mut Vec<Value>, c: &Change) {

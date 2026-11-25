@@ -229,6 +229,54 @@ class ServicesTarget(Target):
         n = self._need("nexus-edge", "display_feed").call("display_frames", from_ms=int(from_ms), to_ms=int(to_ms))["frames"]
         return n * 1000.0 / max(1, to_ms - from_ms)
 
+    # ---- two-person co-sign and the core's revocation lists (A-5c, TC-G-01) ----------------
+    # The harness plays the core (CA root, revocation lists) and the console's card readers:
+    # it signs with the throwaway test cards, and the edge runs its real checks on them.
+    def core_trust_update(self, ca_der: bytes, crl_der: bytes) -> None:
+        self._need("nexus-edge", "cosign").call("core_trust_update", ca_der=ca_der.hex(), crl_der=crl_der.hex())
+
+    def cosign_challenge(self) -> bytes:
+        return bytes.fromhex(self._need("nexus-edge", "cosign").call("cosign_challenge")["challenge"])
+
+    def cosign_message(self, challenge: bytes, operator_cert: bytes, supervisor_cert: bytes,
+                       minutes: int = 15) -> bytes:
+        r = self._need("nexus-edge", "cosign").call(
+            "cosign_message", challenge=challenge.hex(), operator_cert=operator_cert.hex(),
+            supervisor_cert=supervisor_cert.hex(), minutes=int(minutes))
+        return bytes.fromhex(r["message"])
+
+    def grant_control(self, principal: str, challenge: bytes, operator_cert: bytes,
+                      operator_sig: bytes | None, supervisor_cert: bytes | None,
+                      supervisor_sig: bytes | None, minutes: int = 15,
+                      operator_on_site: bool = True, supervisor_on_site: bool = True) -> tuple[str, list[str]]:
+        """One co-sign attempt. Returns (decision, threat indicators)."""
+        hx = lambda b: None if b is None else b.hex()  # noqa: E731
+        r = self._need("nexus-edge", "cosign").call(
+            "grant_control", principal=principal, challenge=challenge.hex(), minutes=int(minutes),
+            operator_cert=operator_cert.hex(), operator_sig=hx(operator_sig),
+            supervisor_cert=hx(supervisor_cert), supervisor_sig=hx(supervisor_sig),
+            operator_on_site=operator_on_site, supervisor_on_site=supervisor_on_site)
+        self._pull_events()
+        return r["decision"], list(r["indicators"])
+
+    def core_revoke(self, principal: str, serial: str = "") -> bool:
+        """Revokes at the core. Returns whether the edge could be sent the new list now."""
+        r = self._need("nexus-edge", "core_revocations").call("core_revoke", principal=principal, serial=serial)
+        self._pull_events()
+        return bool(r["sent"])
+
+    def core_hold_revocations(self, hold: bool = True) -> None:
+        self._need("nexus-edge", "core_revocations").call("core_hold_revocations", hold=hold)
+
+    def core_push_revocations(self, signed_before_cut: bool = False) -> dict[str, Any]:
+        r = self._need("nexus-edge", "core_revocations").call(
+            "core_push_revocations", signed_before_cut=signed_before_cut)
+        self._pull_events()
+        return r
+
+    def may_replay(self) -> bool:
+        return bool(self._need("nexus-edge", "core_revocations").call("may_replay")["may_replay"])
+
     def pause_link_probe(self, paused: bool = True) -> None:
         """Failure case 1: the link monitor's own probe stops reporting."""
         self._need("nexus-edge", "backhaul_faults").call("pause_link_probe", paused=paused)

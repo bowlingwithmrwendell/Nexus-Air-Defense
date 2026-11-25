@@ -19,3 +19,5 @@ all:
     nad_gw_bin: "{{ lookup('env', 'NAD_GW_BIN') }}"
     # ci_only: FreeIPA's systemd needs the host cgroup namespace inside a container.
     ci_only_host_cgroupns: true
+    # ci_only: the install's memory check misreads the runner's limits inside a container (as in A-1b).
+    ci_only_skip_mem_check: true

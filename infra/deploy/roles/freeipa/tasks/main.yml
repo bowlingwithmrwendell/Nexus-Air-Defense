@@ -8,6 +8,7 @@
       {{ '--cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw' if ci_only_host_cgroupns | bool else '' }} \
       -v "{{ nad_work }}/ipa-data:/data" "{{ nad_ipa_image }}" \
       ipa-server-install -U -r {{ nad_realm_krb }} -n {{ nad_domain }} --no-ntp --no-host-dns \
+        {{ '--skip-mem-check' if ci_only_skip_mem_check | bool else '' }} \
         -a "$IPA_PW" -p "$DM_PW" >/dev/null
     echo created
   environment:
@@ -17,13 +18,17 @@
   changed_when: "'created' in ipa_run.stdout"
   no_log: true
 
-- name: Wait for FreeIPA to finish installing
-  ansible.builtin.shell: docker logs ipa 2>&1 | grep -q "FreeIPA server configured."
+- name: Wait for FreeIPA to finish installing (stops early if the container stops)
+  ansible.builtin.shell: |
+    docker logs ipa 2>&1 | grep -q "FreeIPA server configured." && exit 0
+    [ "$(docker inspect -f '{{ "{{" }}.State.Running{{ "}}" }}' ipa)" = true ] || { echo stopped; exit 2; }
+    exit 1
   register: ipa_up
-  until: ipa_up.rc == 0
-  retries: 120
+  until: ipa_up.rc != 1
+  retries: 180
   delay: 10
   changed_when: false
+  failed_when: ipa_up.rc != 0
 
 - name: Operators group, P-256 card profile and its CA ACL (each created once)
   ansible.builtin.shell: |

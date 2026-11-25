@@ -16,7 +16,7 @@
 
 - name: No CI-only shortcut on a real site
   ansible.builtin.assert:
-    that: nad_site_kind == 'ci' or not (ci_only_host_cgroupns | bool)
+    that: nad_site_kind == 'ci' or (query('varnames', '^ci_only_') | map('extract', vars) | select('truthy') | list | length == 0)
     fail_msg: "ci_only settings are on for a {{ nad_site_kind }} site: deploy stopped"
 
 - name: Real sites are not built by this CI playbook yet

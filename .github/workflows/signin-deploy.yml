@@ -87,6 +87,10 @@ jobs:
           mkdir -p evidence
           cp "$NAD_WORK/results.txt" "$NAD_WORK/gateway-audit.jsonl" "$RUNNER_TEMP/second.log" evidence/ 2>/dev/null || true
           docker logs kc > evidence/keycloak.log 2>&1 || true
+          docker logs ipa > evidence/freeipa.log 2>&1 || true
+          docker exec ipa tail -200 /var/log/ipaserver-install.log > evidence/ipaserver-install.log 2>&1 \
+            || tail -200 "$NAD_WORK/ipa-data/var/log/ipaserver-install.log" > evidence/ipaserver-install.log 2>&1 || true
+          docker ps -a > evidence/containers.txt 2>&1 || true
 
       - uses: actions/upload-artifact@v4
         if: always()

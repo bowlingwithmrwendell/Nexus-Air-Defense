@@ -7,12 +7,21 @@ kcadm() { docker exec -i kc /opt/keycloak/bin/kcadm.sh "$@"; }
 kcadm config credentials --server http://localhost:8080 --realm master --user admin --password "$KC_PW" >/dev/null
 # Marker: the last step below (the card flow bound to the nad-console client). Keycloak drops
 # custom realm attributes, so the realm's own final setting is the proof it is complete.
+NOTE="${NAD_WORK:-/tmp}/realm-check.txt"   # which way this run went; holds no secrets
 if kcadm get realms/nad --fields realm >/dev/null 2>&1; then
-  if kcadm get clients -r nad -q clientId=nad-console --fields authenticationFlowBindingOverrides 2>/dev/null \
-       | grep -q '"direct_grant"'; then
+  bound=$(kcadm get clients -r nad -q clientId=nad-console 2>/dev/null | python3 -c '
+import json,sys
+try: c=json.load(sys.stdin)
+except Exception: c=[]
+print(((c[0] if c else {}).get("authenticationFlowBindingOverrides") or {}).get("direct_grant",""))')
+  if [ -n "$bound" ]; then
+    echo "$(date -u +%FT%TZ) realm complete (card flow bound): left alone" >> "$NOTE"
     echo "already configured"; exit 0
   fi
+  echo "$(date -u +%FT%TZ) realm incomplete (no card flow binding): rebuilt" >> "$NOTE"
   kcadm delete realms/nad
+else
+  echo "$(date -u +%FT%TZ) no realm: built" >> "$NOTE"
 fi
 
   kcadm config credentials --server http://localhost:8080 --realm master --user admin --password "$KC_PW" >/dev/null

@@ -55,6 +55,7 @@
     NAD_DOMAIN: "{{ nad_domain }}"
     NAD_BASE_DN: "{{ nad_base_dn }}"
     NAD_CA_PEM: "{{ nad_work }}/certs/ipa-ca.pem"
+    NAD_WORK: "{{ nad_work }}"
   register: realm
   changed_when: realm.stdout_lines | last == 'configured'
   no_log: true

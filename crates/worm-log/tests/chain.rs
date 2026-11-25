@@ -251,3 +251,55 @@ fn renumbered_record_is_reported() {
         }
     );
 }
+
+// ---- A-9b (#169): continuing a stored chain after a restart --------------------------
+
+#[test]
+fn a_restarted_writer_continues_the_stored_chain_and_the_whole_log_verifies() {
+    let s = Soft::new();
+    let mut before = log(&s); // 250 records, 2 checkpoints
+    let (seq, hash) = resume_point(&before, "edge-a", &s.key()).unwrap();
+    assert_eq!(seq, 250);
+    let mut chain = Chain::resume("edge-a", &s, seq, &hash);
+    for i in 250..260 {
+        for e in chain.append(event(i)).unwrap() {
+            before.push(e.to_json());
+        }
+    }
+    before.push(chain.checkpoint().unwrap().to_json());
+    let r = verify(&before, "edge-a", &s.key()).unwrap();
+    assert_eq!((r.records, r.checkpoints, r.unsigned_tail), (260, 3, 0));
+}
+
+#[test]
+fn an_empty_store_resumes_from_the_start() {
+    let s = Soft::new();
+    assert_eq!(
+        resume_point(&[], "edge-a", &s.key()).unwrap(),
+        (0, GENESIS.to_string())
+    );
+}
+
+#[test]
+fn a_stored_log_that_does_not_check_out_is_never_continued() {
+    let s = Soft::new();
+    let mut entries = log(&s);
+    let i = index_of_record(&entries, 120);
+    entries[i]["event"]["decision"] = json!("ALLOW_TAMPERED");
+    assert!(resume_point(&entries, "edge-a", &s.key()).is_err());
+    // Signed by another node's key: refused too.
+    let other = Soft::new();
+    assert!(resume_point(&log(&s), "edge-a", &other.key()).is_err());
+}
+
+#[test]
+fn a_writer_resumed_at_the_wrong_point_breaks_the_chain() {
+    // Planted-bug guard: resuming from a stale position must not verify.
+    let s = Soft::new();
+    let mut entries = log(&s);
+    let mut chain = Chain::resume("edge-a", &s, 249, GENESIS);
+    for e in chain.append(event(999)).unwrap() {
+        entries.push(e.to_json());
+    }
+    assert!(verify(&entries, "edge-a", &s.key()).is_err());
+}

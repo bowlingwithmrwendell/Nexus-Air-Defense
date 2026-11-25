@@ -842,6 +842,7 @@ name = "nexus-edge"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
+ "nexus-bus",
  "nexus-edge-access",
  "nexus-harness-control",
  "nexus-link-monitor",
@@ -852,6 +853,7 @@ dependencies = [
  "nexus-worm-log",
  "p256",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

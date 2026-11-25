@@ -328,3 +328,41 @@ fn revoked_sessions_end_within_1_second_while_connected() {
     // While connected, nothing was pending: replay and remote sessions were never held up.
     assert!(r.synced && w.e.may_replay());
 }
+
+/// A-9b (#169): an action refused because the security log was down was never taken, so it
+/// is not flagged on reconnect as if it had been.
+#[test]
+fn actions_refused_while_the_log_was_down_are_not_flagged_as_taken() {
+    let mut w = world();
+    let mut auth = w.authority();
+    auth.sign_next(w.t_cut - Duration::from_secs(120)).unwrap(); // #1, already held
+    w.e.set_audit_available(false);
+    // Same story as above, but the log is down after the grant: the actions are refused.
+    w.e.islanded(w.t_cut);
+    w.e.set_audit_available(true);
+    let ch = w.e.cosign_challenge(w.t_cut).unwrap();
+    let (op, sup) = (&w.pki.operator, &w.pki.supervisor);
+    let msg = request_bytes(EDGE, &ch, &op.cert_der, &sup.cert_der, 15);
+    let (os, ss) = (card_sign(op, &msg), card_sign(sup, &msg));
+    let req = CoSignRequest {
+        challenge: ch,
+        minutes: 15,
+        operator_cert: &op.cert_der,
+        operator_sig: Some(&os),
+        operator_on_site: true,
+        supervisor_cert: Some(&sup.cert_der),
+        supervisor_sig: Some(&ss),
+        supervisor_on_site: true,
+    };
+    assert_eq!(w.e.grant_control(OP, &req, w.t_cut).0, Decision::Allow);
+    w.e.set_audit_available(false);
+    let at = w.t_cut + Duration::from_secs(30);
+    assert_eq!(w.e.control(OP, "TRACK_OVERRIDE", at).0, Decision::Deny);
+    w.e.set_audit_available(true);
+    w.e.rejoined(w.t_cut + Duration::from_secs(90));
+    let t = after(&w, 120);
+    let list = auth.revoke(OP, "", t).unwrap();
+    let r = w.e.apply_revocations(&list, t);
+    assert!(r.synced, "{r:?}");
+    assert!(r.flagged.is_empty() && r.alerts.is_empty(), "{r:?}");
+}

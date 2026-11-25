@@ -23,7 +23,14 @@ mod display;
 #[cfg(feature = "harness")]
 fn run_harness() -> ExitCode {
     let started = std::time::Instant::now();
-    let shared = std::sync::Arc::new(std::sync::Mutex::new(link::Shared::new(started)));
+    let shared = match link::Shared::new(started) {
+        Ok(s) => std::sync::Arc::new(std::sync::Mutex::new(s)),
+        Err(e) => {
+            // A-9b: a stored security log that does not check out is never continued.
+            eprintln!("nexus-edge: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let probe = link::spawn_monitor(shared.clone(), started);
     // A-4: the display feed has its own thread and its own lock, separate from access control.
     let feed = std::sync::Arc::new(std::sync::Mutex::new(display::Feed::default()));
@@ -184,6 +191,7 @@ impl nexus_harness_control::Service for Svc {
                 Ok(json!({"decision": d.as_str()}))
             }
             // A-9: walk the whole security log and check every link, hash and checkpoint.
+            // With a stream (A-9b) the walk reads the stream itself, from its first entry.
             "security_log" => Ok(s.log.check()),
             // A-5c: what the core sends the edge for the co-sign (its CA root and revocation
             // list), the card exchange itself, and the core's revocation lists (A-6/A-7a).
@@ -307,7 +315,7 @@ mod link {
     }
 
     impl Shared {
-        pub fn new(started: Instant) -> Self {
+        pub fn new(started: Instant) -> Result<Self, String> {
             let test_core = TestCore::new();
             let check = CoreTokenCheck::new(&test_core.public_key()).expect("test core key");
             let list_key = SoftKey::random();
@@ -323,7 +331,7 @@ mod link {
                 started,
                 sessions: EdgeSessions::new(NODE_ID, check).with_revocations(guard),
                 test_core,
-                log: SecurityLog::new(),
+                log: SecurityLog::new()?,
                 core_lists: CoreLists {
                     auth,
                     hold: false,
@@ -333,7 +341,7 @@ mod link {
             };
             // The edge starts holding the core's current list, as it would in the field.
             push_revocations(&mut s, 0, false);
-            s
+            Ok(s)
         }
     }
 
@@ -347,6 +355,39 @@ mod link {
         s.log.append(t_ms, &event, &mut s.events);
         s.events.push(json!({"kind": "audit", "t_ms": t_ms,
             "decision": event["decision"].clone(), "payload": event}));
+        log_health(s, t_ms);
+    }
+
+    /// A-9b: while the security log cannot be written, no new control (fail closed).
+    pub fn log_health(s: &mut Shared, t_ms: u64) {
+        let ok = s.log.writable();
+        if ok != s.sessions.audit_available() {
+            s.sessions.set_audit_available(ok);
+            let (level, message) = if ok {
+                (
+                    "CAUTION",
+                    format!("{NODE_ID} security log writable again; control may resume"),
+                )
+            } else {
+                (
+                    "WARNING",
+                    format!(
+                        "{NODE_ID} security log unavailable; control refused until it is written"
+                    ),
+                )
+            };
+            s.events
+                .push(json!({"kind": "alert", "t_ms": t_ms, "level": level, "message": message}));
+            s.events.push(
+                json!({"kind": if ok { "security_log_restored" } else { "security_log_down" },
+                "t_ms": t_ms}),
+            );
+        }
+    }
+
+    fn checkpoint(s: &mut Shared, t_ms: u64) {
+        let s = &mut *s;
+        s.log.checkpoint(t_ms, &mut s.events);
     }
 
     fn audit_locked(s: &mut std::sync::MutexGuard<'_, Shared>, t_ms: u64, event: Value) {
@@ -364,35 +405,119 @@ mod link {
         }
     }
 
-    /// The edge's security log: the A-9 chain plus the entries it produced. In the field the
-    /// entries go to the append-only JetStream stream (nexus_worm_log::JetStreamLog); harness
-    /// builds keep them in memory so the harness can walk them.
+    /// The edge's security log: the A-9 chain and where its entries go.
+    ///
+    /// A-9b: when the harness names a JetStream server (`NEXUS_EDGE_LOG_NATS`), every entry is
+    /// written to the edge's append-only stream before the call returns, in order, and the
+    /// chain continues from the stream after a restart. Without one, entries stay in memory.
     pub struct SecurityLog {
         chain: nexus_worm_log::Chain<NodeKey>,
         key: p256::ecdsa::VerifyingKey,
         entries: Vec<Value>,
         failures: u64,
+        sink: Option<Sink>,
+        /// Entries made but not yet confirmed in the stream, oldest first.
+        pending: Vec<nexus_worm_log::Entry>,
+        last_try: Option<Instant>,
+    }
+
+    /// The stream and the small runtime its client needs (harness builds).
+    struct Sink {
+        rt: tokio::runtime::Runtime,
+        js: nexus_bus::async_nats::jetstream::Context,
+        log: nexus_worm_log::JetStreamLog,
+        /// Set after a failed write: the next try first checks what the stream really holds.
+        resync: bool,
+    }
+
+    /// How long one write may take before the log counts as unavailable.
+    const WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+    /// How often the monitor retries while entries are waiting.
+    const RETRY_EVERY: Duration = Duration::from_millis(500);
+
+    fn env(k: &str) -> Option<String> {
+        std::env::var(k).ok().filter(|v| !v.is_empty())
     }
 
     impl SecurityLog {
-        fn new() -> Self {
-            let mut b = [0u8; 32];
-            getrandom::fill(&mut b).expect("operating system random number generator");
-            let k = p256::ecdsa::SigningKey::from_slice(&b).expect("random P-256 key");
+        fn new() -> Result<Self, String> {
+            // Harness only: a throwaway checkpoint key, given by the harness so a restarted
+            // edge signs with the same key (in the field this is the key store's key).
+            let k = match env("NEXUS_EDGE_NODE_KEY") {
+                Some(h) => {
+                    let b = unhex(Some(&Value::String(h)), "NEXUS_EDGE_NODE_KEY")?;
+                    p256::ecdsa::SigningKey::from_slice(&b).map_err(|_| "bad node key")?
+                }
+                None => {
+                    let mut b = [0u8; 32];
+                    getrandom::fill(&mut b).expect("operating system random number generator");
+                    p256::ecdsa::SigningKey::from_slice(&b).expect("random P-256 key")
+                }
+            };
             let key = *k.verifying_key();
-            Self {
-                chain: nexus_worm_log::Chain::new(NODE_ID, NodeKey(k)),
+            let (chain, sink) = match env("NEXUS_EDGE_LOG_NATS") {
+                None => (nexus_worm_log::Chain::new(NODE_ID, NodeKey(k)), None),
+                Some(addr) => {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| format!("security log runtime: {e}"))?;
+                    let user = env("NEXUS_EDGE_LOG_USER").unwrap_or_default();
+                    let pass = env("NEXUS_EDGE_LOG_PASS").unwrap_or_default();
+                    let (js, log, stored) = rt.block_on(async {
+                        let c = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            nexus_bus::async_nats::ConnectOptions::with_user_and_password(
+                                user, pass,
+                            )
+                            .connect(addr),
+                        )
+                        .await
+                        .map_err(|_| "security log stream: connect timed out".to_string())?
+                        .map_err(|e| format!("security log stream: {e}"))?;
+                        let js = nexus_bus::async_nats::jetstream::new(c);
+                        let log = nexus_worm_log::JetStreamLog::open(js.clone(), NODE_ID).await?;
+                        let stored =
+                            nexus_worm_log::read_all(&js, nexus_worm_log::EDGE_STREAM).await?;
+                        Ok::<_, String>((js, log, stored))
+                    })?;
+                    let (seq, hash) = nexus_worm_log::resume_point(&stored, NODE_ID, &key)
+                        .map_err(|b| {
+                            format!(
+                                "stored security log does not check out at entry {} ({}); refusing to continue it",
+                                b.at,
+                                b.reason.indicator()
+                            )
+                        })?;
+                    let chain = nexus_worm_log::Chain::resume(NODE_ID, NodeKey(k), seq, &hash);
+                    let sink = Sink {
+                        rt,
+                        js,
+                        log,
+                        resync: false,
+                    };
+                    (chain, Some(sink))
+                }
+            };
+            Ok(Self {
+                chain,
                 key,
                 entries: Vec::new(),
                 failures: 0,
-            }
+                sink,
+                pending: Vec::new(),
+                last_try: None,
+            })
+        }
+
+        /// Whether everything made so far is in storage.
+        pub fn writable(&self) -> bool {
+            self.pending.is_empty()
         }
 
         fn append(&mut self, t_ms: u64, event: &Value, events: &mut Vec<Value>) {
             match self.chain.append(event.clone()) {
-                Ok(es) => self
-                    .entries
-                    .extend(es.iter().map(nexus_worm_log::Entry::to_json)),
+                Ok(es) => self.store(es, t_ms, events),
                 Err(e) => {
                     self.failures += 1;
                     events.push(json!({"kind": "alert", "t_ms": t_ms, "level": "WARNING",
@@ -401,24 +526,127 @@ mod link {
             }
         }
 
-        pub fn checkpoint(&mut self, _t_ms: u64) {
+        fn store(&mut self, es: Vec<nexus_worm_log::Entry>, t_ms: u64, events: &mut Vec<Value>) {
+            self.entries
+                .extend(es.iter().map(nexus_worm_log::Entry::to_json));
+            if self.sink.is_some() {
+                self.pending.extend(es);
+                self.flush(t_ms, events);
+            }
+        }
+
+        /// Writes waiting entries in order. Stops at the first failure; the rest wait.
+        fn flush(&mut self, t_ms: u64, events: &mut Vec<Value>) {
+            let Some(sink) = self.sink.as_mut() else {
+                return;
+            };
+            self.last_try = Some(Instant::now());
+            if sink.resync {
+                // A write that timed out may still have landed. Reopen at the stream's real
+                // end and drop whatever of ours is already there, so nothing is written twice.
+                let js = sink.js.clone();
+                let done = sink.rt.block_on(async {
+                    let log = tokio::time::timeout(
+                        WRITE_TIMEOUT,
+                        nexus_worm_log::JetStreamLog::open(js.clone(), NODE_ID),
+                    )
+                    .await
+                    .map_err(|_| "timed out".to_string())??;
+                    let stored = tokio::time::timeout(
+                        WRITE_TIMEOUT,
+                        nexus_worm_log::read_all(&js, nexus_worm_log::EDGE_STREAM),
+                    )
+                    .await
+                    .map_err(|_| "timed out".to_string())??;
+                    Ok::<_, String>((log, stored))
+                });
+                match done {
+                    Ok((log, stored)) => {
+                        sink.log = log;
+                        let last = stored.last().cloned();
+                        if let Some(i) = last
+                            .as_ref()
+                            .and_then(|l| self.pending.iter().position(|e| &e.to_json() == l))
+                        {
+                            self.pending.drain(..=i);
+                        }
+                        sink.resync = false;
+                    }
+                    Err(_) => return,
+                }
+            }
+            while let Some(e) = self.pending.first().cloned() {
+                let r = sink.rt.block_on(async {
+                    tokio::time::timeout(WRITE_TIMEOUT, sink.log.write(std::slice::from_ref(&e)))
+                        .await
+                        .map_err(|_| "timed out".to_string())?
+                });
+                match r {
+                    Ok(()) => {
+                        self.pending.remove(0);
+                    }
+                    Err(err) => {
+                        self.failures += 1;
+                        sink.resync = true;
+                        events.push(json!({"kind": "alert", "t_ms": t_ms, "level": "WARNING",
+                            "message": format!("security log write failed: {err}")}));
+                        return;
+                    }
+                }
+            }
+        }
+
+        /// Called by the monitor: retries waiting entries now and then.
+        pub fn retry(&mut self, t_ms: u64, events: &mut Vec<Value>) {
+            if !self.pending.is_empty() && self.last_try.is_none_or(|t| t.elapsed() >= RETRY_EVERY)
+            {
+                self.flush(t_ms, events);
+            }
+        }
+
+        pub fn checkpoint(&mut self, t_ms: u64, events: &mut Vec<Value>) {
             if self.chain.seq() == 0 {
                 return;
             }
             match self.chain.checkpoint() {
-                Ok(c) => self.entries.push(c.to_json()),
+                Ok(c) => self.store(vec![c], t_ms, events),
                 Err(_) => self.failures += 1,
             }
         }
 
-        /// Walks the whole log (TC-4.4-08 style) and reports what it found.
+        /// Walks the whole log (TC-4.4-08 style) and reports what it found. With a stream,
+        /// the walk reads the stream itself, from its first entry.
         pub fn check(&self) -> Value {
-            match nexus_worm_log::verify(&self.entries, NODE_ID, &self.key) {
+            let (entries, source) = match &self.sink {
+                None => (Ok(self.entries.clone()), "memory"),
+                Some(sink) => (
+                    sink.rt.block_on(async {
+                        tokio::time::timeout(
+                            Duration::from_secs(5),
+                            nexus_worm_log::read_all(&sink.js, nexus_worm_log::EDGE_STREAM),
+                        )
+                        .await
+                        .map_err(|_| "timed out".to_string())?
+                    }),
+                    "stream",
+                ),
+            };
+            let entries = match entries {
+                Ok(e) => e,
+                Err(e) => {
+                    return json!({"verified": false, "reason": "STREAM_UNREADABLE",
+                        "detail": e, "source": source, "write_failures": self.failures,
+                        "pending": self.pending.len()})
+                }
+            };
+            match nexus_worm_log::verify(&entries, NODE_ID, &self.key) {
                 Ok(r) => json!({"verified": true, "records": r.records,
                     "checkpoints": r.checkpoints, "unsigned_tail": r.unsigned_tail,
-                    "write_failures": self.failures}),
+                    "write_failures": self.failures, "pending": self.pending.len(),
+                    "source": source}),
                 Err(b) => json!({"verified": false, "break_at": b.at,
-                    "reason": b.reason.indicator(), "write_failures": self.failures}),
+                    "reason": b.reason.indicator(), "write_failures": self.failures,
+                    "pending": self.pending.len(), "source": source}),
             }
         }
     }
@@ -483,7 +711,7 @@ mod link {
                         audit_locked(&mut s, c.at_ms, audit);
                     }
                     // ADR-004: a signed checkpoint on islanding.
-                    s.log.checkpoint(c.at_ms);
+                    checkpoint(&mut s, c.at_ms);
                     // The list the edge held when it was cut off (A-5c: "signed before the cut").
                     s.core_lists.before_cut = s.core_lists.last.clone();
                 } else if c.from == Status::Isolated {
@@ -493,7 +721,7 @@ mod link {
                         audit_locked(&mut s, c.at_ms, audit);
                     }
                     // ADR-004: and on reconnect.
-                    s.log.checkpoint(c.at_ms);
+                    checkpoint(&mut s, c.at_ms);
                     // The core sends a fresh list as soon as it hears the edge again (A-7a),
                     // unless the harness is holding the core back.
                     if !s.core_lists.hold {
@@ -501,6 +729,12 @@ mod link {
                     }
                 }
             }
+            // A-9b: entries waiting for the stream are retried; control follows the log.
+            {
+                let s = &mut *s;
+                s.log.retry(now_ms, &mut s.events);
+            }
+            log_health(&mut s, now_ms);
             // A-5b: a grant that runs out ends on the tick it expires.
             for audit in s.sessions.expire_grants(SystemTime::now()) {
                 audit_locked(&mut s, now_ms, audit);

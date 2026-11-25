@@ -24,8 +24,12 @@ getrandom = { version = "0.3", optional = true }
 # through nexus-edge-access; naming them here lets the harness channel build their inputs.
 nexus-signin = { path = "../../crates/signin", optional = true }
 nexus-revocation = { path = "../../crates/revocation", optional = true }
+# A-9b harness builds: write the security log to the JetStream stream (already in the edge's
+# tree through nexus-worm-log; tokio is the same version the workspace already uses).
+nexus-bus = { path = "../../crates/bus", optional = true }
+tokio = { version = "1", features = ["rt", "time"], optional = true }
 
 [features]
 # Test-only control channel for the Python harness (F-5). OFF by default: a normal build
 # refuses `--harness` and exits, so the channel can never be switched on in the field.
-harness = ["dep:nexus-harness-control", "nexus-security/test-ca", "dep:p256", "dep:getrandom", "dep:nexus-signin", "dep:nexus-revocation"]
+harness = ["dep:nexus-harness-control", "nexus-security/test-ca", "dep:p256", "dep:getrandom", "dep:nexus-signin", "dep:nexus-revocation", "dep:nexus-bus", "dep:tokio"]

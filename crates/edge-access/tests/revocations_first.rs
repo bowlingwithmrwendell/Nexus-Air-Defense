@@ -264,19 +264,42 @@ fn actions_by_someone_revoked_while_isolated_are_flagged_with_a_p1() {
         .flagged
         .iter()
         .all(|(who, at, _)| who == OP && *at == secs(after(&w, 30))));
+    // A-7b: the P1 names the credential, the edge, the isolation window and every action.
+    let at = secs(after(&w, 30));
     assert_eq!(
         r.alerts,
-        vec![
-            json!({"priority": "P1", "to": "SECURITY_OPERATIONS", "edge": EDGE,
-                    "principal": OP, "reason": "REVOKED_WHILE_ISOLATED", "actions": 2})
-        ]
+        vec![json!({
+            "priority": "P1", "to": "SECURITY_OPERATIONS", "edge": EDGE,
+            // The card OP used while isolated (the whole person is revoked here).
+            "principal": OP, "card_serial": hex(&w.pki.operator.serial),
+            "reason": "REVOKED_WHILE_ISOLATED",
+            "isolation": {"from": secs(w.t_cut), "to": secs(after(&w, 90))},
+            "actions": 2,
+            "flagged": [
+                {"action": "TRACK_OVERRIDE", "at": at, "by": OP, "cosigned_by": "Test Supervisor 01"},
+                {"action": "ENGAGEMENT_HOLD", "at": at, "by": OP, "cosigned_by": "Test Supervisor 01"},
+            ],
+        })]
     );
     let flags: Vec<&Value> = r
         .audit
         .iter()
-        .filter(|ev| ev["threat_indicators"] == json!(["REVOKED_WHILE_ISOLATED"]))
+        .filter(|ev| {
+            ev["threat_indicators"] == json!(["REVOKED_WHILE_ISOLATED", "OPERATOR_REVOKED"])
+        })
         .collect();
     assert_eq!(flags.len(), 2);
+    // ...and the alert itself is in the audit trail (so it lands in the WORM log).
+    let p1: Vec<&Value> = r
+        .audit
+        .iter()
+        .filter(|ev| ev["action"] == "P1_ALERT")
+        .collect();
+    assert_eq!(p1.len(), 1);
+    assert_eq!(
+        p1[0]["threat_indicators"],
+        json!(["REVOKED_WHILE_ISOLATED", "P1_SECURITY_OPERATIONS"])
+    );
     let schema = nexus_schemas::schema("security.audit.v1").unwrap();
     for ev in &r.audit {
         for k in ev.as_object().unwrap().keys() {
@@ -396,4 +419,56 @@ fn a_revoked_persons_unexpired_token_is_refused_at_the_edge() {
             .0,
         Decision::Allow
     );
+}
+
+/// A-7b (#64): the operator's person is fine, but the **supervisor's card** that co-signed was
+/// revoked while the edge was cut off. Every action under that grant is flagged, and the P1
+/// names the supervisor's card.
+#[test]
+fn actions_co_signed_with_a_card_revoked_while_isolated_are_flagged() {
+    let mut w = world();
+    let mut auth = w.authority();
+    auth.sign_next(w.t_cut - Duration::from_secs(120)).unwrap(); // #1, already held
+    cut_act_rejoin(&mut w);
+    let t = after(&w, 120);
+    let serial = hex(&w.pki.supervisor.serial);
+    let list = auth.revoke("Test Supervisor 01", &serial, t).unwrap();
+    let r = w.e.apply_revocations(&list, t);
+    assert!(r.synced, "{r:?}");
+    assert!(r.ended.is_empty(), "the operator was not revoked");
+    assert_eq!(r.flagged.len(), 2);
+    let flags: Vec<&Value> = r
+        .audit
+        .iter()
+        .filter(|ev| {
+            ev["threat_indicators"] == json!(["REVOKED_WHILE_ISOLATED", "COSIGNER_REVOKED"])
+        })
+        .collect();
+    assert_eq!(flags.len(), 2);
+    assert_eq!(r.alerts.len(), 1);
+    assert_eq!(r.alerts[0]["principal"], "Test Supervisor 01");
+    assert_eq!(r.alerts[0]["card_serial"], serial);
+    assert_eq!(r.alerts[0]["actions"], 2);
+}
+
+/// A-7b: revoking only the operator's **card** (not the person) still flags the actions.
+#[test]
+fn actions_by_an_operator_card_revoked_while_isolated_are_flagged() {
+    let mut w = world();
+    let mut auth = w.authority();
+    auth.sign_next(w.t_cut - Duration::from_secs(120)).unwrap();
+    cut_act_rejoin(&mut w);
+    let t = after(&w, 120);
+    let serial = hex(&w.pki.operator.serial);
+    // The list names the card under a placeholder principal: only the serial matches.
+    let list = auth.revoke("lost-card", &serial, t).unwrap();
+    let r = w.e.apply_revocations(&list, t);
+    assert_eq!(r.flagged.len(), 2, "{r:?}");
+    assert!(
+        r.audit
+            .iter()
+            .any(|ev| ev["threat_indicators"]
+                == json!(["REVOKED_WHILE_ISOLATED", "OPERATOR_REVOKED"]))
+    );
+    assert_eq!(r.alerts[0]["card_serial"], serial);
 }

@@ -1,0 +1,10 @@
+[package]
+name = "nexus-ingest"
+description = "N-1 (#203): radar and ADS-B reports into one measurement type at the edge (FR-1.1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexus-asterix = { path = "../asterix" }

@@ -891,10 +891,12 @@ name = "nexus-edge"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
+ "nexus-asterix",
  "nexus-bus",
  "nexus-containment",
  "nexus-edge-access",
  "nexus-harness-control",
+ "nexus-ingest",
  "nexus-link-monitor",
  "nexus-revocation",
  "nexus-schemas",
@@ -928,6 +930,13 @@ name = "nexus-harness-control"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "nexus-ingest"
+version = "0.1.0"
+dependencies = [
+ "nexus-asterix",
 ]
 
 [[package]]

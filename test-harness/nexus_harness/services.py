@@ -202,6 +202,17 @@ class ServicesTarget(Target):
     def edge_status(self) -> str:
         return self._need("nexus-edge", "edge_status").call("edge_status")["status"]
 
+    # ---- sensor input (N-1): ASTERIX blocks into the edge's ingest ----------------------
+    def ingest_scenario(self, seed: int = 1, count: int = 20, t_s: float = 0.0) -> dict:
+        """Feeds the simulator's seeded radar and ADS-B traffic (synthetic, SIM flag set)."""
+        return self._need("nexus-edge", "sensor_ingest").call("ingest_scenario", seed=seed, count=count, t_s=t_s)
+
+    def ingest_hex(self, hex_block: str) -> dict:
+        return self._need("nexus-edge", "sensor_ingest").call("ingest_hex", hex=hex_block)
+
+    def ingest_counts(self, sac: int, sic: int) -> dict:
+        return self._need("nexus-edge", "sensor_ingest").call("ingest_counts", sac=sac, sic=sic)
+
     # ---- backhaul faults (E-4): a test link inside the edge service ----------------------
     # On staging the same tests drive the real interface (nexus_harness.faults); here the
     # fault is applied to the link the edge's monitor reads, so its real decision logic runs.

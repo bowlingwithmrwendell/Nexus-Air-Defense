@@ -6,12 +6,11 @@
 
 use crate::cat021::AdsbReport;
 use crate::cat048::{Mode3A, RadarReport};
+use crate::geo;
 use crate::{pack_blocks, Refused};
 
 /// Largest block the scenario sends: one network packet.
 pub const MAX_BLOCK: usize = 1400;
-
-const NM_PER_DEG_LAT: f64 = 60.0;
 
 /// A small deterministic generator (xorshift64*): no dependency, same sequence everywhere.
 struct Rng(u64);
@@ -94,10 +93,12 @@ impl Scenario {
         (a.east_nm + d * h.sin(), a.north_nm + d * h.cos())
     }
 
-    fn to_lat_lon(&self, east: f64, north: f64) -> (f64, f64) {
-        let lat = self.origin_lat + north / NM_PER_DEG_LAT;
-        let lon = self.origin_lon + east / (NM_PER_DEG_LAT * self.origin_lat.to_radians().cos());
-        (lat, lon)
+    /// Where an aircraft is, as (latitude, longitude): its east/north offset taken as a ground
+    /// range and true bearing from the radar, on the same earth model the edge uses (`geo`).
+    pub fn lat_lon(&self, east: f64, north: f64) -> (f64, f64) {
+        let ground = (east * east + north * north).sqrt();
+        let bearing = east.atan2(north).to_degrees().rem_euclid(360.0);
+        geo::destination(self.origin_lat, self.origin_lon, bearing, ground)
     }
 
     /// One radar scan at `t` seconds: CAT048 blocks (SAC/SIC 0/1), every aircraft in range.
@@ -105,7 +106,9 @@ impl Scenario {
         let mut records = Vec::new();
         for (i, a) in self.aircraft.iter().enumerate() {
             let (e, n) = self.position(a, t);
-            let range = (e * e + n * n).sqrt();
+            // The radar measures slant range: ground range plus the aircraft's height.
+            let height_nm = a.flight_level * 100.0 / geo::FT_PER_NM;
+            let range = geo::slant_range_nm((e * e + n * n).sqrt(), height_nm);
             if range >= 250.0 {
                 continue;
             }
@@ -141,7 +144,7 @@ impl Scenario {
         let mut records = Vec::new();
         for (i, a) in self.aircraft.iter().enumerate() {
             let (e, n) = self.position(a, t);
-            let (lat, lon) = self.to_lat_lon(e, n);
+            let (lat, lon) = self.lat_lon(e, n);
             records.push(
                 AdsbReport {
                     sac: 0,

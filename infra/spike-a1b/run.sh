@@ -294,7 +294,22 @@ configure_keycloak() {
   x509=$(set_req direct-grant-auth-x509-username REQUIRED)
   set_req nad-card-gate CONDITIONAL >/dev/null
   cond=$(set_req conditional-user-role REQUIRED)
-  set_req deny-access-authenticator REQUIRED >/dev/null
+  deny=$(set_req deny-access-authenticator REQUIRED)
+  local gate deny order want
+  gate=$(echo "$ex" | python3 -c "import json,sys;print(next(e['id'] for e in json.load(sys.stdin) if e.get('displayName')=='nad-card-gate'))")
+  # Order is a security rule, not a detail: the card must name the user BEFORE the role gate
+  # runs, or the gate has no user to check and is skipped. Keycloak on PostgreSQL does not keep
+  # creation order, so set it explicitly, then read it back and stop if it is wrong.
+  set_prio() { kcadm update authentication/flows/nad-card/executions -r nad -b "{\"id\":\"$1\",\"requirement\":\"$2\",\"priority\":$3}" >/dev/null; }
+  set_prio "$x509" REQUIRED 10
+  set_prio "$gate" CONDITIONAL 20
+  set_prio "$cond" REQUIRED 10
+  set_prio "$deny" REQUIRED 20
+  order=$(kcadm get authentication/flows/nad-card/executions -r nad | python3 -c "import json,sys;print(' > '.join(str(e['level'])+':'+(e.get('providerId') or e.get('displayName')) for e in json.load(sys.stdin)))")
+  want="0:direct-grant-auth-x509-username > 0:nad-card-gate > 1:conditional-user-role > 1:deny-access-authenticator"
+  if [ "$order" != "$want" ]; then
+    echo "card flow order is wrong: $order" >&2; exit 1
+  fi
   kcadm create "authentication/executions/$cond/config" -r nad -s alias=no-nad-role \
     -s 'config={"condUserRole":"nad-access","negate":"true"}' >/dev/null
   # Pin the card issuer to the FreeIPA CA (Keycloak's own check, behind the gateway's): even if

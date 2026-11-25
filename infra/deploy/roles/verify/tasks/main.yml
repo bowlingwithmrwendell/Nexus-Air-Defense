@@ -15,6 +15,16 @@
     done
   changed_when: false
 
+- name: Card flow order - the card names the user before the role gate runs
+  ansible.builtin.shell: |
+    docker exec kc /opt/keycloak/bin/kcadm.sh get authentication/flows/nad-card/executions -r nad \
+      | python3 -c "import json,sys;print(' > '.join(str(e['level'])+':'+(e.get('providerId') or e.get('displayName')) for e in json.load(sys.stdin)))"
+  register: flow_order
+  changed_when: false
+  failed_when: >-
+    flow_order.rc != 0 or flow_order.stdout | trim !=
+    '0:direct-grant-auth-x509-username > 0:nad-card-gate > 1:conditional-user-role > 1:deny-access-authenticator'
+
 - name: The CA revocation list is valid at least 72 h (ADR-006 wants 78 h)
   ansible.builtin.shell: |
     # The list FreeIPA publishes (the file the CRL web address serves).

@@ -292,6 +292,32 @@ class ServicesTarget(Target):
     def may_replay(self) -> bool:
         return bool(self._need("nexus-edge", "core_revocations").call("may_replay")["may_replay"])
 
+    # ---- breach containment (A-10): the three triggers and what containment leaves ---------
+    def run_binary(self, host: str, contents: bytes, principal: str | None = None) -> dict[str, Any]:
+        r = self._need("nexus-edge", "containment").call(
+            "run_binary", host=host, contents=contents.hex(), principal=principal)
+        self._pull_events()
+        return r
+
+    def present_cert(self, host: str, cert_der: bytes, port: int | None = None,
+                     principal: str | None = None) -> dict[str, Any]:
+        r = self._need("nexus-edge", "containment").call(
+            "present_cert", host=host, cert_der=cert_der.hex(), port=port, principal=principal)
+        self._pull_events()
+        return r
+
+    def verify_request(self, host: str, principal: str, expired: bool = False) -> dict[str, Any]:
+        r = self._need("nexus-edge", "containment").call(
+            "verify_request", host=host, principal=principal, expired=expired)
+        self._pull_events()
+        return r
+
+    def probe(self, src: str, dst: str, port: int | None = None) -> bool:
+        return bool(self._need("nexus-edge", "containment").call("probe", **{"from": src, "to": dst, "port": port})["reachable"])
+
+    def snapshot(self, host: str) -> dict[str, Any]:
+        return self._need("nexus-edge", "containment").call("snapshot", host=host)
+
     def pause_link_probe(self, paused: bool = True) -> None:
         """Failure case 1: the link monitor's own probe stops reporting."""
         self._need("nexus-edge", "backhaul_faults").call("pause_link_probe", paused=paused)

@@ -553,6 +553,19 @@ impl EdgeSessions {
             Ok(c) => c,
             Err(r) => return refuse(&unknown, r.indicator()),
         };
+        // A-10 (TC-4.4-04): a token issued before its holder was revoked is still in date for
+        // up to 15 minutes. The held revocation list ends that: every reuse is refused.
+        if self
+            .revocations
+            .as_ref()
+            .is_some_and(|g| g.is_revoked(&claims.principal, ""))
+        {
+            let who = LoginRequest {
+                principal: claims.principal.clone(),
+                ..unknown.clone()
+            };
+            return refuse(&who, "CREDENTIAL_REVOKED");
+        }
         // A-8: an existing session id is only taken over by its own person, with a sign-in
         // made after the edge was last cut off (and not the token it already holds).
         let mut action = "SESSION_OPEN";

@@ -366,3 +366,34 @@ fn actions_refused_while_the_log_was_down_are_not_flagged_as_taken() {
     assert!(r.synced, "{r:?}");
     assert!(r.flagged.is_empty() && r.alerts.is_empty(), "{r:?}");
 }
+
+/// A-10 (#31, TC-4.4-04): a token issued before its holder was revoked is refused at the edge,
+/// although it is still within its 15 minutes.
+#[test]
+fn a_revoked_persons_unexpired_token_is_refused_at_the_edge() {
+    let mut w = world();
+    let mut auth = w.authority();
+    auth.sign_next(w.t_cut - Duration::from_secs(120)).unwrap(); // #1, already held
+    let t = w.t_cut - Duration::from_secs(30);
+    let tok = token("op.remote", secs(t)); // issued before the revocation
+    let list = auth.revoke("op.remote", "", t).unwrap();
+    assert!(w.e.apply_revocations(&list, t).result.is_ok());
+    let (d, ev) = w.e.open(
+        "op.remote-2",
+        &tok,
+        "edge-01",
+        Origin::Remote,
+        "10.0.0.5",
+        t,
+    );
+    assert_eq!(d, Decision::Deny, "{ev}");
+    assert_eq!(ev["threat_indicators"], json!(["CREDENTIAL_REVOKED"]));
+    assert_eq!(ev["actor"]["principal_id"], "op.remote");
+    // Someone else's token is unaffected.
+    let other = token("svc.feed", secs(t));
+    assert_eq!(
+        w.e.open("svc.feed-2", &other, "edge-01", Origin::Api, "10.0.0.6", t)
+            .0,
+        Decision::Allow
+    );
+}

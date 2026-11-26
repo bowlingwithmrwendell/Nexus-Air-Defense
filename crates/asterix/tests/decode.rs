@@ -459,14 +459,12 @@ fn radar_and_adsb_agree_on_where_each_aircraft_is() {
             .iter()
             .find(|a| Some(a.target_address) == r.aircraft_address)
             .unwrap();
-        let (e, n) = (
-            r.range_nm * r.azimuth_deg.to_radians().sin(),
-            r.range_nm * r.azimuth_deg.to_radians().cos(),
-        );
-        let lat = 32.9 + n / 60.0;
-        let lon = -97.04 + e / (60.0 * 32.9f64.to_radians().cos());
+        let height = r.flight_level.unwrap().0 * 100.0 / nexus_asterix::geo::FT_PER_NM;
+        let ground = nexus_asterix::geo::ground_range_nm(r.range_nm, height);
+        let (lat, lon) = nexus_asterix::geo::destination(32.9, -97.04, r.azimuth_deg, ground);
+        // Within the radar's own resolution (1/256 NM range, 360/65536° azimuth): about 1e-4°.
         assert!(
-            (lat - a.latitude_deg).abs() < 0.001 && (lon - a.longitude_deg).abs() < 0.001,
+            (lat - a.latitude_deg).abs() < 2e-4 && (lon - a.longitude_deg).abs() < 2e-4,
             "{r:?} vs {a:?}"
         );
     }

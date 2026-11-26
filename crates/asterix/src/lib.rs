@@ -25,6 +25,7 @@
 
 pub mod cat021;
 pub mod cat048;
+pub mod geo;
 pub mod scenario;
 
 use std::fmt;

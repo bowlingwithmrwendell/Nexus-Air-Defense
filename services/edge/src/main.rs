@@ -81,6 +81,7 @@ impl nexus_harness_control::Service for Svc {
             "cosign",
             "core_revocations",
             "containment",
+            "sensor_ingest",
         ]
     }
     fn handle(
@@ -229,6 +230,68 @@ impl nexus_harness_control::Service for Svc {
             "verify_request" => breach::verify_request(&mut s, req),
             "probe" => Ok(breach::probe(&s, req)),
             "snapshot" => Ok(breach::snapshot_info(&s, req)),
+            // N-1: sensor input. `ingest_hex` takes one raw ASTERIX block; `ingest_scenario`
+            // feeds the simulator's seeded radar and ADS-B traffic at time `t_s` of the scenario.
+            "ingest_hex" => {
+                let hex = req
+                    .get("hex")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let bytes: Result<Vec<u8>, _> = (0..hex.len() / 2)
+                    .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16))
+                    .collect();
+                match bytes {
+                    Ok(b) if hex.len().is_multiple_of(2) => {
+                        let t = link::now_ms(&s);
+                        Ok(link::ingest_block(&mut s, &b, t))
+                    }
+                    _ => Err("hex must be pairs of hex digits".into()),
+                }
+            }
+            "ingest_scenario" => {
+                let seed = req
+                    .get("seed")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1);
+                let count = req
+                    .get("count")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(20) as usize;
+                let t_s = num("t_s").unwrap_or(0.0);
+                let sc = nexus_asterix::scenario::Scenario::new(
+                    seed,
+                    count.min(5000),
+                    link::SITE.0,
+                    link::SITE.1,
+                );
+                match (sc.radar_blocks(0.0, t_s), sc.adsb_blocks(0.0, t_s)) {
+                    (Ok(r), Ok(a)) => {
+                        let t = link::now_ms(&s);
+                        let (mut accepted, mut refused) = (0u64, 0u64);
+                        for b in r.iter().chain(a.iter()) {
+                            let v = link::ingest_block(&mut s, b, t);
+                            accepted += v["accepted"].as_u64().unwrap_or(0);
+                            refused += u64::from(v.get("refused").is_some());
+                        }
+                        Ok(json!({"accepted": accepted, "refused_blocks": refused}))
+                    }
+                    _ => Err("scenario could not be encoded".into()),
+                }
+            }
+            "ingest_counts" => {
+                let id = nexus_ingest::SensorId {
+                    sac: num("sac").unwrap_or(0.0) as u8,
+                    sic: num("sic").unwrap_or(0.0) as u8,
+                };
+                let c = s.ingest.counts(id).cloned();
+                let u = s.ingest.unattributed().clone();
+                Ok(json!({
+                    "sensor": c.map(|c| json!({"blocks": c.blocks_accepted, "reports": c.reports_accepted, "refused": c.refused})),
+                    "silent": s.ingest.is_silent(id),
+                    "unattributed_refused": u.refused,
+                    "measurements": s.measurements,
+                }))
+            }
             // Hands over every event raised since the last call, oldest first.
             "events" => Ok(json!({"events": std::mem::take(&mut s.events)})),
             _ => return None,
@@ -283,6 +346,10 @@ mod link {
         pub allowlist: nexus_containment::BinaryAllowlist,
         /// A-10: memory snapshots taken, by host: (SHA-256, size).
         pub snapshots: std::collections::BTreeMap<String, (String, usize)>,
+        /// N-1: radar and ADS-B input. Pure logic, no link dependency: islanding never stops it.
+        pub ingest: nexus_ingest::Ingest,
+        /// N-1: measurements taken in so far (N-2 tracking reads these).
+        pub measurements: u64,
     }
 
     /// The core's side of the revocation lists, as the edge would receive them. Harness only:
@@ -365,10 +432,74 @@ mod link {
                         .filter(|h| !h.is_empty()),
                 ),
                 snapshots: Default::default(),
+                ingest: nexus_ingest::Ingest::new(sensors(), 0),
+                measurements: 0,
             };
             // The edge starts holding the core's current list, as it would in the field.
             push_revocations(&mut s, 0, false);
             Ok(s)
+        }
+    }
+
+    /// N-1: the sensors this (harness) edge accepts: one radar and one ADS-B station at the
+    /// site. In the field the list comes from the site's signed configuration.
+    pub const SITE: (f64, f64) = (32.9, -97.04);
+
+    pub fn sensors() -> Vec<nexus_ingest::Sensor> {
+        use nexus_ingest::{Sensor, SensorId, SensorKind};
+        vec![
+            Sensor {
+                id: SensorId { sac: 0, sic: 1 },
+                kind: SensorKind::Radar,
+                name: "radar-a".into(),
+                lat: SITE.0,
+                lon: SITE.1,
+            },
+            Sensor {
+                id: SensorId { sac: 0, sic: 2 },
+                kind: SensorKind::Adsb,
+                name: "adsb-a".into(),
+                lat: SITE.0,
+                lon: SITE.1,
+            },
+        ]
+    }
+
+    /// N-1: take one ASTERIX block. A refusal is counted (inside `Ingest`) and logged as an event.
+    pub fn ingest_block(s: &mut Shared, block: &[u8], now: u64) -> Value {
+        match s.ingest.block(block, now) {
+            Ok(m) => {
+                s.measurements += m.len() as u64;
+                json!({"accepted": m.len()})
+            }
+            Err(e) => {
+                s.events.push(json!({"kind": "ingest_refused", "t_ms": now,
+                    "reason": e.code(), "detail": e.to_string()}));
+                json!({"refused": e.code()})
+            }
+        }
+    }
+
+    /// N-1: sensors that went quiet or came back, as events.
+    pub fn ingest_tick(s: &mut Shared, now: u64) {
+        for e in s.ingest.tick(now) {
+            let ev = match e {
+                nexus_ingest::SensorEvent::Silent {
+                    sensor,
+                    name,
+                    at_ms,
+                    last_good_ms,
+                } => json!({
+                    "kind": "sensor_silent", "t_ms": at_ms, "sensor": sensor.to_string(),
+                    "name": name, "last_good_ms": last_good_ms}),
+                nexus_ingest::SensorEvent::Resumed {
+                    sensor,
+                    name,
+                    at_ms,
+                } => json!({
+                    "kind": "sensor_resumed", "t_ms": at_ms, "sensor": sensor.to_string(), "name": name}),
+            };
+            s.events.push(ev);
         }
     }
 
@@ -733,6 +864,8 @@ mod link {
             if s.stop {
                 return;
             }
+            // N-1: sensor silence is checked on every tick, whatever the link is doing.
+            ingest_tick(&mut s, now_ms);
             let sample = (!s.probe_paused).then_some(s.link);
             if let Some(c) = s.monitor.tick(now_ms, sample) {
                 record(&mut s.events, &c);

@@ -1,0 +1,347 @@
+//! N-1 (#203): sensor reports into one measurement type at the edge (FR-1.1).
+//!
+//! ```text
+//!  radar  (CAT048 blocks) ─┐                       ┌─► Measurement (one type for both)
+//!  ADS-B  (CAT021 blocks) ─┴─► Ingest::block() ────┤
+//!                                                  └─► refused: counted per sensor, with a reason
+//!  Ingest::tick(now) ─► "sensor silent" after 1 s without a good block; "resumed" when it returns
+//! ```
+//!
+//! Rules (fail closed, never guess):
+//! - A block is accepted only from a **registered** sensor (SAC/SIC), and only in the category
+//!   that sensor sends: CAT048 from a radar, CAT021 from an ADS-B station. Anything else is
+//!   refused and counted, so a stray or spoofed feed never reaches tracking.
+//! - A block the ASTERIX decoder refuses (ADR-007) is refused whole and counted.
+//! - Ingest is pure logic with the time passed in: it has no idea whether the edge is isolated,
+//!   so islanding can never stop it (Design Principle 3, seeing never stops).
+//!
+//! Radar measures slant range; the position is placed on the map from the ground range, after
+//! removing the aircraft's height (from its flight level). A radar report without a flight level
+//! is placed at its slant range and marked `height_corrected: false`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use nexus_asterix::{decode_block, geo, Refused, Report};
+
+/// How long a sensor may send nothing before it is reported silent (N-1: within 1 s).
+pub const SILENCE_MS: u64 = 1000;
+
+/// What kind of sensor a SAC/SIC is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SensorKind {
+    Radar,
+    Adsb,
+}
+
+/// A sensor's identity on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SensorId {
+    pub sac: u8,
+    pub sic: u8,
+}
+
+impl fmt::Display for SensorId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.sac, self.sic)
+    }
+}
+
+/// A sensor the edge is configured to accept.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sensor {
+    pub id: SensorId,
+    pub kind: SensorKind,
+    pub name: String,
+    /// Radar site position (needed to place polar reports). Unused for ADS-B.
+    pub lat: f64,
+    pub lon: f64,
+}
+
+/// One report from either sensor kind, in the edge's own terms.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Measurement {
+    pub sensor: SensorId,
+    pub kind: SensorKind,
+    /// Edge time when the block arrived (ms on the edge clock).
+    pub received_ms: u64,
+    /// Report time, seconds since UTC midnight, as the sensor stamped it.
+    pub time_of_day_s: f64,
+    pub latitude_deg: f64,
+    pub longitude_deg: f64,
+    /// For radar: was the slant range corrected with the aircraft's height?
+    pub height_corrected: bool,
+    pub altitude_ft: Option<f64>,
+    /// 24-bit aircraft address (Mode S or ADS-B): joins radar to ADS-B in N-2.
+    pub address: Option<u32>,
+    pub callsign: Option<String>,
+    /// Mode-3/A code as four octal digits, radar only.
+    pub squawk: Option<String>,
+    /// Ground speed (knots) and track (degrees true), when the sensor sends it.
+    pub velocity: Option<(f64, f64)>,
+    /// ADS-B position integrity (NUCp/NIC, 0–15), for N-3.
+    pub position_integrity: Option<u8>,
+    /// The sensor flagged this report as simulated (I048/020 or I021/040 SIM).
+    pub simulated: bool,
+}
+
+/// Why a block was refused at the edge.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Refusal {
+    /// The ASTERIX decoder refused it (ADR-007).
+    Decode(Refused),
+    /// A SAC/SIC the edge is not configured to accept.
+    UnknownSensor(SensorId),
+    /// A registered sensor sent the other category (radar sending CAT021, or the reverse).
+    WrongCategory { sensor: SensorId, category: u8 },
+    /// One block mixed reports from more than one sensor.
+    MixedSensors,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refusal::Decode(r) => write!(f, "{r}"),
+            Refusal::UnknownSensor(s) => write!(f, "sensor {s} is not registered at this edge"),
+            Refusal::WrongCategory { sensor, category } => {
+                write!(
+                    f,
+                    "sensor {sensor} sent CAT{category:03}, not its own category"
+                )
+            }
+            Refusal::MixedSensors => {
+                write!(f, "one block carried reports from more than one sensor")
+            }
+        }
+    }
+}
+
+impl Refusal {
+    /// A short, stable reason code for counting and the security log.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Refusal::Decode(Refused::Truncated { .. }) => "TRUNCATED",
+            Refusal::Decode(Refused::BadLength { .. }) => "BAD_LENGTH",
+            Refusal::Decode(Refused::UnknownCategory(_)) => "UNKNOWN_CATEGORY",
+            Refusal::Decode(Refused::UnsupportedItem { .. }) => "UNSUPPORTED_ITEM",
+            Refusal::Decode(Refused::InvalidValue(_)) => "INVALID_VALUE",
+            Refusal::Decode(Refused::Missing(_)) => "MISSING_ITEM",
+            Refusal::UnknownSensor(_) => "UNKNOWN_SENSOR",
+            Refusal::WrongCategory { .. } => "WRONG_CATEGORY",
+            Refusal::MixedSensors => "MIXED_SENSORS",
+        }
+    }
+}
+
+/// A sensor going quiet or coming back.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SensorEvent {
+    Silent {
+        sensor: SensorId,
+        name: String,
+        at_ms: u64,
+        last_good_ms: Option<u64>,
+    },
+    Resumed {
+        sensor: SensorId,
+        name: String,
+        at_ms: u64,
+    },
+}
+
+/// Counters for one sensor (or for unregistered senders under `None`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Counts {
+    pub blocks_accepted: u64,
+    pub reports_accepted: u64,
+    /// Refused blocks by reason code.
+    pub refused: BTreeMap<&'static str, u64>,
+}
+
+struct State {
+    sensor: Sensor,
+    last_good_ms: Option<u64>,
+    silent: bool,
+    counts: Counts,
+}
+
+/// The edge's ingest point.
+pub struct Ingest {
+    sensors: BTreeMap<SensorId, State>,
+    /// Blocks whose sender could not be attributed to a registered sensor.
+    unattributed: Counts,
+    started_ms: u64,
+}
+
+impl Ingest {
+    /// `started_ms` is the edge time ingest starts: a sensor never heard from is reported
+    /// silent `SILENCE_MS` after that.
+    pub fn new(sensors: Vec<Sensor>, started_ms: u64) -> Self {
+        let sensors = sensors
+            .into_iter()
+            .map(|s| {
+                (
+                    s.id,
+                    State {
+                        sensor: s,
+                        last_good_ms: None,
+                        silent: false,
+                        counts: Counts::default(),
+                    },
+                )
+            })
+            .collect();
+        Ingest {
+            sensors,
+            unattributed: Counts::default(),
+            started_ms,
+        }
+    }
+
+    /// Take one ASTERIX data block that arrived at `now_ms`.
+    pub fn block(&mut self, bytes: &[u8], now_ms: u64) -> Result<Vec<Measurement>, Refusal> {
+        let reports = match decode_block(bytes) {
+            Ok(r) => r,
+            Err(e) => {
+                // A block the decoder refused cannot be trusted to name its sender.
+                let refusal = Refusal::Decode(e);
+                *self.unattributed.refused.entry(refusal.code()).or_default() += 1;
+                return Err(refusal);
+            }
+        };
+        let category = bytes[0];
+        let id_of = |r: &Report| match r {
+            Report::Radar(x) => SensorId {
+                sac: x.sac,
+                sic: x.sic,
+            },
+            Report::Adsb(x) => SensorId {
+                sac: x.sac,
+                sic: x.sic,
+            },
+        };
+        let id = id_of(&reports[0]);
+        if reports.iter().any(|r| id_of(r) != id) {
+            let refusal = Refusal::MixedSensors;
+            *self.unattributed.refused.entry(refusal.code()).or_default() += 1;
+            return Err(refusal);
+        }
+        let Some(state) = self.sensors.get_mut(&id) else {
+            let refusal = Refusal::UnknownSensor(id);
+            *self.unattributed.refused.entry(refusal.code()).or_default() += 1;
+            return Err(refusal);
+        };
+        let expected = match state.sensor.kind {
+            SensorKind::Radar => 48,
+            SensorKind::Adsb => 21,
+        };
+        if category != expected {
+            let refusal = Refusal::WrongCategory {
+                sensor: id,
+                category,
+            };
+            *state.counts.refused.entry(refusal.code()).or_default() += 1;
+            return Err(refusal);
+        }
+        let out: Vec<Measurement> = reports
+            .iter()
+            .map(|r| measure(&state.sensor, r, now_ms))
+            .collect();
+        state.last_good_ms = Some(now_ms);
+        state.counts.blocks_accepted += 1;
+        state.counts.reports_accepted += out.len() as u64;
+        Ok(out)
+    }
+
+    /// Check for sensors that went silent or came back. Call at least every 100 ms.
+    pub fn tick(&mut self, now_ms: u64) -> Vec<SensorEvent> {
+        let mut events = Vec::new();
+        for state in self.sensors.values_mut() {
+            let since = state.last_good_ms.unwrap_or(self.started_ms);
+            let quiet = now_ms.saturating_sub(since) > SILENCE_MS;
+            if quiet && !state.silent {
+                state.silent = true;
+                events.push(SensorEvent::Silent {
+                    sensor: state.sensor.id,
+                    name: state.sensor.name.clone(),
+                    at_ms: now_ms,
+                    last_good_ms: state.last_good_ms,
+                });
+            } else if !quiet && state.silent {
+                state.silent = false;
+                events.push(SensorEvent::Resumed {
+                    sensor: state.sensor.id,
+                    name: state.sensor.name.clone(),
+                    at_ms: now_ms,
+                });
+            }
+        }
+        events
+    }
+
+    /// Counters for a registered sensor.
+    pub fn counts(&self, id: SensorId) -> Option<&Counts> {
+        self.sensors.get(&id).map(|s| &s.counts)
+    }
+
+    /// Counters for blocks that could not be attributed to a registered sensor.
+    pub fn unattributed(&self) -> &Counts {
+        &self.unattributed
+    }
+
+    /// Is this sensor currently reported silent?
+    pub fn is_silent(&self, id: SensorId) -> Option<bool> {
+        self.sensors.get(&id).map(|s| s.silent)
+    }
+}
+
+fn measure(sensor: &Sensor, r: &Report, now_ms: u64) -> Measurement {
+    match r {
+        Report::Radar(x) => {
+            let altitude_ft = x
+                .flight_level
+                .filter(|(_, valid, garbled)| *valid && !garbled)
+                .map(|(fl, _, _)| fl * 100.0);
+            let (ground, height_corrected) = match altitude_ft {
+                Some(ft) => (geo::ground_range_nm(x.range_nm, ft / geo::FT_PER_NM), true),
+                None => (x.range_nm, false),
+            };
+            let (lat, lon) = geo::destination(sensor.lat, sensor.lon, x.azimuth_deg, ground);
+            Measurement {
+                sensor: sensor.id,
+                kind: SensorKind::Radar,
+                received_ms: now_ms,
+                time_of_day_s: x.time_of_day_s,
+                latitude_deg: lat,
+                longitude_deg: lon,
+                height_corrected,
+                altitude_ft,
+                address: x.aircraft_address,
+                callsign: x.callsign.clone(),
+                squawk: x
+                    .mode3a
+                    .filter(|m| m.validated && !m.garbled)
+                    .map(|m| m.octal()),
+                velocity: x.velocity,
+                position_integrity: None,
+                simulated: x.simulated,
+            }
+        }
+        Report::Adsb(x) => Measurement {
+            sensor: sensor.id,
+            kind: SensorKind::Adsb,
+            received_ms: now_ms,
+            time_of_day_s: x.time_of_day_s,
+            latitude_deg: x.latitude_deg,
+            longitude_deg: x.longitude_deg,
+            height_corrected: true,
+            altitude_ft: x.flight_level.map(|fl| fl * 100.0),
+            address: Some(x.target_address),
+            callsign: x.callsign.clone(),
+            squawk: None,
+            velocity: x.velocity,
+            position_integrity: x.position_integrity,
+            simulated: x.simulated,
+        },
+    }
+}

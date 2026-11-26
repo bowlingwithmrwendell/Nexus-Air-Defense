@@ -18,7 +18,19 @@
 //! * **PIN from the environment only** (CI secret `SOFTHSM_USER_PIN`), never in code or config.
 //! * **Wrong PIN** → refused, and a `security.audit.v1` event is handed to the caller's sink.
 //! * Keys are generated *inside* the store as sensitive and non-extractable. No function here
-//!   returns private key material.
+//!   returns private or secret key material.
+//!
+//! N-4 (#206) adds two **shared secret** key kinds for track messages, used by both ends:
+//!
+//! ```text
+//!   SecretKey (HMAC, 384-bit)   hmac_sha384(msg) → 48-byte tag      hmac_sha384_verify(msg, tag)
+//!   SecretKey (AES, 256-bit)    aes_gcm_seal(aad, plain) → nonce ‖ ciphertext ‖ 16-byte tag
+//!                               aes_gcm_open(aad, sealed) → Some(plain) | None (tag bad)
+//! ```
+//!
+//! The nonce is 96 bits from the key store's own random generator, so nothing here needs a
+//! random-number library. How the same secret gets into both the edge's and the core's store is
+//! ADR-008 (key ceremony); in CI both sides share one SoftHSM token.
 //!
 //! Example:
 //!
@@ -40,6 +52,7 @@ use std::time::SystemTime;
 
 use cryptoki::context::{CInitializeArgs, CInitializeFlags, Pkcs11};
 use cryptoki::error::{Error as Pkcs11Error, RvError};
+use cryptoki::mechanism::aead::GcmParams;
 use cryptoki::mechanism::Mechanism;
 use cryptoki::object::{Attribute, AttributeType, KeyType, ObjectClass, ObjectHandle};
 use cryptoki::session::{Session, UserType};
@@ -131,6 +144,30 @@ pub struct SigningKey {
     private: ObjectHandle,
     public: ObjectHandle,
 }
+
+/// Which shared secret key this is. Each kind can do only its own job (PKCS#11 attributes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretKind {
+    /// HMAC-SHA-384 key, 48 bytes: `CKA_SIGN` and `CKA_VERIFY` only.
+    Hmac,
+    /// AES-256 key, 32 bytes: `CKA_ENCRYPT` and `CKA_DECRYPT` only.
+    Aes,
+}
+
+/// A shared secret key inside the store. Only a handle, label and kind: no key material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretKey {
+    pub label: String,
+    pub kind: SecretKind,
+    handle: ObjectHandle,
+}
+
+/// AES-GCM nonce length in bytes (96 bits, the NIST SP 800-38D recommended size).
+pub const GCM_NONCE_LEN: usize = 12;
+/// AES-GCM tag length in bytes (128 bits).
+pub const GCM_TAG_LEN: usize = 16;
+/// HMAC-SHA-384 tag length in bytes.
+pub const HMAC_SHA384_LEN: usize = 48;
 
 /// An open, logged-in session on the key store.
 pub struct KeyStore {
@@ -308,6 +345,187 @@ impl KeyStore {
         self.session.destroy_object(key.private)?;
         self.session.destroy_object(key.public)?;
         Ok(())
+    }
+
+    /// Generates a shared secret key **inside** the store: sensitive, non-extractable, kept on
+    /// the token, and usable only for its own kind of operation.
+    pub fn generate_secret_key(
+        &self,
+        label: &str,
+        kind: SecretKind,
+    ) -> Result<SecretKey, KeyStoreError> {
+        let mut template = vec![
+            Attribute::Token(true),
+            Attribute::Private(true),
+            Attribute::Sensitive(true),
+            Attribute::Extractable(false),
+            Attribute::Label(label.as_bytes().to_vec()),
+            Attribute::Id(label.as_bytes().to_vec()),
+        ];
+        let mechanism = match kind {
+            SecretKind::Hmac => {
+                template.extend([
+                    Attribute::ValueLen((HMAC_SHA384_LEN as u64).into()),
+                    Attribute::Sign(true),
+                    Attribute::Verify(true),
+                    Attribute::Encrypt(false),
+                    Attribute::Decrypt(false),
+                ]);
+                Mechanism::GenericSecretKeyGen
+            }
+            SecretKind::Aes => {
+                template.extend([
+                    Attribute::ValueLen(32u64.into()),
+                    Attribute::Encrypt(true),
+                    Attribute::Decrypt(true),
+                    Attribute::Sign(false),
+                    Attribute::Verify(false),
+                ]);
+                Mechanism::AesKeyGen
+            }
+        };
+        let handle = self.session.generate_key(&mechanism, &template)?;
+        Ok(SecretKey {
+            label: label.to_string(),
+            kind,
+            handle,
+        })
+    }
+
+    /// Finds an existing shared secret key by label and kind.
+    pub fn secret_key(&self, label: &str, kind: SecretKind) -> Result<SecretKey, KeyStoreError> {
+        let key_type = match kind {
+            SecretKind::Hmac => KeyType::GENERIC_SECRET,
+            SecretKind::Aes => KeyType::AES,
+        };
+        let found = self.session.find_objects(&[
+            Attribute::Class(ObjectClass::SECRET_KEY),
+            Attribute::KeyType(key_type),
+            Attribute::Label(label.as_bytes().to_vec()),
+        ])?;
+        match found.first() {
+            Some(&handle) => Ok(SecretKey {
+                label: label.to_string(),
+                kind,
+                handle,
+            }),
+            None => Err(KeyStoreError::KeyNotFound(label.to_string())),
+        }
+    }
+
+    fn require(key: &SecretKey, kind: SecretKind) -> Result<(), KeyStoreError> {
+        if key.kind == kind {
+            Ok(())
+        } else {
+            Err(KeyStoreError::Pkcs11(format!(
+                "key {:?} is {:?}, not {kind:?}",
+                key.label, key.kind
+            )))
+        }
+    }
+
+    /// HMAC-SHA-384 of `message`, computed inside the store. Returns the 48-byte tag.
+    pub fn hmac_sha384(&self, key: &SecretKey, message: &[u8]) -> Result<Vec<u8>, KeyStoreError> {
+        Self::require(key, SecretKind::Hmac)?;
+        Ok(self
+            .session
+            .sign(&Mechanism::Sha384Hmac, key.handle, message)?)
+    }
+
+    /// Checks an HMAC-SHA-384 tag inside the store (constant time there). `Ok(false)` = mismatch.
+    pub fn hmac_sha384_verify(
+        &self,
+        key: &SecretKey,
+        message: &[u8],
+        tag: &[u8],
+    ) -> Result<bool, KeyStoreError> {
+        Self::require(key, SecretKind::Hmac)?;
+        if tag.len() != HMAC_SHA384_LEN {
+            return Ok(false);
+        }
+        match self
+            .session
+            .verify(&Mechanism::Sha384Hmac, key.handle, message, tag)
+        {
+            Ok(()) => Ok(true),
+            Err(Pkcs11Error::Pkcs11(RvError::SignatureInvalid | RvError::SignatureLenRange, _)) => {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// `n` random bytes from the key store's generator.
+    pub fn random(&self, n: usize) -> Result<Vec<u8>, KeyStoreError> {
+        let mut out = vec![0u8; n];
+        self.session.generate_random_slice(&mut out)?;
+        Ok(out)
+    }
+
+    /// AES-256-GCM encryption inside the store with a fresh random 96-bit nonce.
+    /// Returns `nonce ‖ ciphertext ‖ tag`. `aad` is authenticated but not encrypted.
+    pub fn aes_gcm_seal(
+        &self,
+        key: &SecretKey,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, KeyStoreError> {
+        Self::require(key, SecretKind::Aes)?;
+        let mut nonce = self.random(GCM_NONCE_LEN)?;
+        let params = GcmParams::new(&mut nonce, aad, ((GCM_TAG_LEN * 8) as u64).into())?;
+        let sealed = self
+            .session
+            .encrypt(&Mechanism::AesGcm(params), key.handle, plaintext)?;
+        let mut out = nonce;
+        out.extend_from_slice(&sealed);
+        Ok(out)
+    }
+
+    /// Opens what [`KeyStore::aes_gcm_seal`] made. `Ok(None)` means the tag did not match: the
+    /// ciphertext, nonce, AAD or key is wrong, and **no** plaintext is returned.
+    pub fn aes_gcm_open(
+        &self,
+        key: &SecretKey,
+        aad: &[u8],
+        sealed: &[u8],
+    ) -> Result<Option<Vec<u8>>, KeyStoreError> {
+        Self::require(key, SecretKind::Aes)?;
+        if sealed.len() < GCM_NONCE_LEN + GCM_TAG_LEN {
+            return Ok(None);
+        }
+        let (nonce, body) = sealed.split_at(GCM_NONCE_LEN);
+        let mut nonce = nonce.to_vec();
+        let params = GcmParams::new(&mut nonce, aad, ((GCM_TAG_LEN * 8) as u64).into())?;
+        match self
+            .session
+            .decrypt(&Mechanism::AesGcm(params), key.handle, body)
+        {
+            Ok(plain) => Ok(Some(plain)),
+            // The standard says a bad tag is CKR_ENCRYPTED_DATA_INVALID. SoftHSM 2.6.1 reports it
+            // as CKR_GENERAL_ERROR instead (checked in the tests). Either way no plaintext comes
+            // back; a genuine store fault reported this way is refused too (fail closed), only
+            // under the "tag bad" reason. ADR-008 lists checking the YubiHSM's code.
+            Err(Pkcs11Error::Pkcs11(
+                RvError::EncryptedDataInvalid
+                | RvError::EncryptedDataLenRange
+                | RvError::SignatureInvalid
+                | RvError::GeneralError,
+                _,
+            )) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Removes a shared secret key from the store (tests, and key rotation later).
+    pub fn destroy_secret(&self, key: SecretKey) -> Result<(), KeyStoreError> {
+        self.session.destroy_object(key.handle)?;
+        Ok(())
+    }
+
+    /// The secret key handle, for tests that prove the store refuses to export it.
+    #[doc(hidden)]
+    pub fn secret_handle_for_tests(key: &SecretKey) -> ObjectHandle {
+        key.handle
     }
 
     /// The raw session, for tests that must prove what the store **refuses** to do

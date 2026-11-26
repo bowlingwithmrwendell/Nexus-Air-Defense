@@ -1,7 +1,8 @@
 """N-2 (#204): Kalman tracking at the real edge service (services target only).
 
-Synthetic traffic only (G-2 R-3): the edge's built-in scenario. Telemetry comes back unsigned
-until N-4 adds the key-store signature; these checks cover everything else in the message.
+Synthetic traffic only (G-2 R-3): the edge's built-in scenario. `track_telemetry` returns the
+message unsigned, for inspection; the signed, encrypted message is N-4's `seal_track`
+(test_n4_track_link_services.py). These checks cover everything else in the message.
 """
 from __future__ import annotations
 

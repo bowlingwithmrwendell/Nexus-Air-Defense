@@ -1,0 +1,529 @@
+//! Signed, encrypted track messages from the edge to the core (N-4, #206; FR-1.3, blueprint 3.1).
+//!
+//! ```text
+//!  EDGE                                                         CORE
+//!  telemetry.track.v2 ─► signature_hmac = HMAC-SHA-384(body)    envelope from the mTLS bus
+//!        (key store)      body = canonical JSON, no signature        │
+//!                    ─► AES-256-GCM(message), random 96-bit nonce    ├─ unknown edge / key? ── refuse
+//!        (key store)      AAD = envelope name ‖ edge ‖ key id        ├─ GCM tag bad? ────────── refuse
+//!                    ─► envelope {edge_id, key_id, sealed} ═══bus═══►├─ not a track message? ── refuse
+//!                                                                    ├─ HMAC wrong? ─────────── refuse
+//!                                                                    ├─ edge inside ≠ outside? ─ refuse
+//!                                                                    ├─ too old / from future? ─ refuse
+//!                                                                    ├─ event_id seen before? ── refuse
+//!                                                                    └─ accept the track
+//!                                                every refusal ─► security.audit.v1 (DENY)
+//! ```
+//!
+//! Rules this crate keeps:
+//!
+//! * **Keys never leave the key store.** Both keys are per edge, shared with the core
+//!   (ADR-008), sensitive and non-extractable; [`LinkKeys`] holds handles and labels only.
+//! * **Fail closed.** Anything not proven good is refused, audited and dropped. There is no
+//!   "accept unsigned" switch.
+//! * **Nothing secret in a log or message.** Refusal audits carry the claimed edge, the reason
+//!   and nothing from the payload.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
+use std::time::SystemTime;
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use nexus_keystore::{KeyStore, KeyStoreError, SecretKey, SecretKind};
+use nexus_security::access::{audit_event, Decision, LoginRequest};
+use serde_json::{json, Value};
+
+/// Name and version of the envelope; also the first part of the AES-GCM additional data.
+pub const ENVELOPE: &str = "nad.track-envelope.v1";
+/// The message schema inside the envelope.
+pub const MESSAGE_SCHEMA: &str = "telemetry.track.v2";
+/// Bus subject for an edge's tracks: `nad.track.<edge id>`.
+pub fn subject(edge_id: &str) -> String {
+    format!("nad.track.{edge_id}")
+}
+
+/// Default oldest message the core accepts: 73 h. Covers the 72-hour isolation buffer (N-5)
+/// replayed on rejoin (N-6), plus an hour of margin.
+pub const DEFAULT_MAX_AGE_MS: u64 = 73 * 3_600_000;
+/// Default clock skew allowed for a message stamped in the future.
+pub const DEFAULT_MAX_SKEW_MS: u64 = 5_000;
+
+/// The two keys one edge uses for its track messages: handles and labels only.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LinkKeys {
+    pub edge_id: String,
+    pub key_id: String,
+    hmac: SecretKey,
+    aes: SecretKey,
+}
+
+impl fmt::Debug for LinkKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinkKeys")
+            .field("edge_id", &self.edge_id)
+            .field("key_id", &self.key_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LinkKeys {
+    /// Key store labels: `nad-link-<edge>-<key id>-hmac` and `…-aes`.
+    pub fn labels(edge_id: &str, key_id: &str) -> (String, String) {
+        (
+            format!("nad-link-{edge_id}-{key_id}-hmac"),
+            format!("nad-link-{edge_id}-{key_id}-aes"),
+        )
+    }
+
+    /// Finds an edge's keys already in the store (loaded by the key ceremony, ADR-008).
+    pub fn load(store: &KeyStore, edge_id: &str, key_id: &str) -> Result<Self, KeyStoreError> {
+        let (h, a) = Self::labels(edge_id, key_id);
+        Ok(Self {
+            edge_id: edge_id.into(),
+            key_id: key_id.into(),
+            hmac: store.secret_key(&h, SecretKind::Hmac)?,
+            aes: store.secret_key(&a, SecretKind::Aes)?,
+        })
+    }
+
+    /// Makes an edge's keys inside the store. For CI and tests, where edge and core share one
+    /// token; in the field the ceremony in ADR-008 puts the same keys in both stores.
+    pub fn generate(store: &KeyStore, edge_id: &str, key_id: &str) -> Result<Self, KeyStoreError> {
+        let (h, a) = Self::labels(edge_id, key_id);
+        Ok(Self {
+            edge_id: edge_id.into(),
+            key_id: key_id.into(),
+            hmac: store.generate_secret_key(&h, SecretKind::Hmac)?,
+            aes: store.generate_secret_key(&a, SecretKind::Aes)?,
+        })
+    }
+
+    /// Removes both keys (tests).
+    pub fn destroy(self, store: &KeyStore) -> Result<(), KeyStoreError> {
+        store.destroy_secret(self.hmac)?;
+        store.destroy_secret(self.aes)
+    }
+}
+
+/// Why the edge could not seal a message. Nothing is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SealError {
+    /// Not a JSON object, or its `edge_node_id` is not this edge's.
+    NotOurTrack(String),
+    KeyStore(KeyStoreError),
+}
+
+impl fmt::Display for SealError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotOurTrack(why) => write!(f, "not this edge's track message: {why}"),
+            Self::KeyStore(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for SealError {}
+
+impl From<KeyStoreError> for SealError {
+    fn from(e: KeyStoreError) -> Self {
+        Self::KeyStore(e)
+    }
+}
+
+/// The additional data AES-GCM authenticates: the envelope name, edge and key id, each
+/// length-prefixed so no two different pairs give the same bytes. Moving a sealed payload into
+/// another edge's envelope breaks the tag.
+fn aad(edge_id: &str, key_id: &str) -> Vec<u8> {
+    format!(
+        "{ENVELOPE}|{}:{edge_id}|{}:{key_id}",
+        edge_id.len(),
+        key_id.len()
+    )
+    .into_bytes()
+}
+
+/// The bytes the HMAC covers: the message without `signature_hmac`, as canonical JSON.
+fn signed_bytes(message: &Value) -> Vec<u8> {
+    let mut body = message.clone();
+    if let Some(m) = body.as_object_mut() {
+        m.remove("signature_hmac");
+    }
+    nexus_worm_log::canonical(&body).into_bytes()
+}
+
+/// Edge side, step 1: fills in `signature_hmac` (HMAC-SHA-384 in the key store, lowercase hex).
+pub fn sign(store: &KeyStore, keys: &LinkKeys, mut track: Value) -> Result<Value, SealError> {
+    match track.get("edge_node_id").and_then(Value::as_str) {
+        Some(id) if id == keys.edge_id => {}
+        Some(id) => return Err(SealError::NotOurTrack(format!("edge_node_id is {id}"))),
+        None => return Err(SealError::NotOurTrack("no edge_node_id".into())),
+    }
+    let tag = store.hmac_sha384(&keys.hmac, &signed_bytes(&track))?;
+    track["signature_hmac"] = Value::String(nexus_worm_log::hex(&tag));
+    Ok(track)
+}
+
+/// Edge side: signs the track, encrypts it and wraps it in the envelope for the bus.
+pub fn seal(store: &KeyStore, keys: &LinkKeys, track: Value) -> Result<Value, SealError> {
+    let signed = sign(store, keys, track)?;
+    let plain = nexus_worm_log::canonical(&signed);
+    let sealed = store.aes_gcm_seal(
+        &keys.aes,
+        &aad(&keys.edge_id, &keys.key_id),
+        plain.as_bytes(),
+    )?;
+    Ok(json!({
+        "envelope": ENVELOPE,
+        "edge_id": keys.edge_id,
+        "key_id": keys.key_id,
+        "sealed": B64.encode(sealed),
+    }))
+}
+
+/// Why the core refused a message. Every refusal is audited; the message is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Refusal {
+    /// Not an envelope this core understands.
+    MalformedEnvelope,
+    /// No keys for this edge: not one of ours.
+    UnknownEdge,
+    /// A known edge, but a key id the core does not hold.
+    UnknownKey,
+    /// AES-GCM tag check failed: changed in transit, wrong key, or moved between edges.
+    BadTag,
+    /// Decrypted, but not a well-formed `telemetry.track.v2` message.
+    MalformedMessage,
+    /// The HMAC does not match the message.
+    BadSignature,
+    /// The message names a different edge than the envelope it came in.
+    EdgeMismatch,
+    /// This edge's event_id was already accepted.
+    Replayed,
+    /// Older than the core accepts.
+    TooOld,
+    /// Stamped further in the future than the allowed clock skew.
+    FromFuture,
+}
+
+impl Refusal {
+    /// The threat indicator written to the audit event.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::MalformedEnvelope => "MALFORMED_ENVELOPE",
+            Self::UnknownEdge => "UNKNOWN_EDGE",
+            Self::UnknownKey => "UNKNOWN_KEY",
+            Self::BadTag => "BAD_TAG",
+            Self::MalformedMessage => "MALFORMED_MESSAGE",
+            Self::BadSignature => "BAD_SIGNATURE",
+            Self::EdgeMismatch => "EDGE_MISMATCH",
+            Self::Replayed => "REPLAYED",
+            Self::TooOld => "TOO_OLD",
+            Self::FromFuture => "FROM_FUTURE",
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+/// Core side: checks every message from every edge it trusts.
+pub struct Receiver {
+    keys: HashMap<String, Vec<LinkKeys>>,
+    seen: HashMap<String, Seen>,
+    max_age_ms: u64,
+    max_skew_ms: u64,
+    accepted: u64,
+    refused: HashMap<Refusal, u64>,
+}
+
+/// Accepted event_ids for one edge, dropped once older than the age limit (anything that old
+/// is refused as too old anyway, so forgetting it cannot let a replay through).
+#[derive(Default)]
+struct Seen {
+    ids: HashSet<String>,
+    by_time: BTreeSet<(u64, String)>,
+}
+
+impl Seen {
+    fn prune(&mut self, oldest_ms: u64) {
+        while let Some((t, _)) = self.by_time.first() {
+            if *t >= oldest_ms {
+                break;
+            }
+            let (_, id) = self.by_time.pop_first().expect("checked non-empty");
+            self.ids.remove(&id);
+        }
+    }
+}
+
+impl Default for Receiver {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_AGE_MS, DEFAULT_MAX_SKEW_MS)
+    }
+}
+
+impl Receiver {
+    pub fn new(max_age_ms: u64, max_skew_ms: u64) -> Self {
+        Self {
+            keys: HashMap::new(),
+            seen: HashMap::new(),
+            max_age_ms,
+            max_skew_ms,
+            accepted: 0,
+            refused: HashMap::new(),
+        }
+    }
+
+    /// Trusts an edge's keys (several key ids per edge are allowed, for rotation).
+    pub fn trust(&mut self, keys: LinkKeys) {
+        self.keys
+            .entry(keys.edge_id.clone())
+            .or_default()
+            .push(keys);
+    }
+
+    /// Messages accepted so far.
+    pub fn accepted(&self) -> u64 {
+        self.accepted
+    }
+
+    /// Messages refused so far, by reason.
+    pub fn refused(&self, why: Refusal) -> u64 {
+        self.refused.get(&why).copied().unwrap_or(0)
+    }
+
+    /// Event ids currently remembered for replay checks (all edges).
+    pub fn remembered(&self) -> usize {
+        self.seen.values().map(|s| s.ids.len()).sum()
+    }
+
+    /// Opens one envelope as it came off the bus. Returns the verified track message, or the
+    /// refusal; a refusal has already gone to `audit` as a `security.audit.v1` DENY event.
+    pub fn open(
+        &mut self,
+        store: &KeyStore,
+        envelope: &[u8],
+        now_ms: u64,
+        audit: &mut dyn FnMut(Value),
+    ) -> Result<Value, Refusal> {
+        let mut claimed = String::from("unknown");
+        let result = self.check(store, envelope, now_ms, &mut claimed);
+        match &result {
+            Ok(_) => self.accepted += 1,
+            Err(why) => {
+                *self.refused.entry(*why).or_default() += 1;
+                audit(refusal_event(&claimed, *why));
+            }
+        }
+        result
+    }
+
+    fn check(
+        &mut self,
+        store: &KeyStore,
+        envelope: &[u8],
+        now_ms: u64,
+        claimed: &mut String,
+    ) -> Result<Value, Refusal> {
+        use Refusal::*;
+        let env: Value = serde_json::from_slice(envelope).map_err(|_| MalformedEnvelope)?;
+        let field = |k: &str| env.get(k).and_then(Value::as_str);
+        if field("envelope") != Some(ENVELOPE) {
+            return Err(MalformedEnvelope);
+        }
+        let (Some(edge_id), Some(key_id), Some(sealed)) =
+            (field("edge_id"), field("key_id"), field("sealed"))
+        else {
+            return Err(MalformedEnvelope);
+        };
+        // Only a short, printable edge id goes into the audit record.
+        if edge_id.len() <= 32 && edge_id.chars().all(|c| c.is_ascii_graphic()) {
+            *claimed = edge_id.to_string();
+        }
+        let keys = self.keys.get(edge_id).ok_or(UnknownEdge)?;
+        let keys = keys.iter().find(|k| k.key_id == key_id).ok_or(UnknownKey)?;
+        let sealed = B64.decode(sealed).map_err(|_| MalformedEnvelope)?;
+
+        // 1. Decrypt; the tag covers the payload and the envelope's edge and key id.
+        let plain = store
+            .aes_gcm_open(&keys.aes, &aad(edge_id, key_id), &sealed)
+            .map_err(|_| BadTag)?
+            .ok_or(BadTag)?;
+        let msg: Value = serde_json::from_slice(&plain).map_err(|_| MalformedMessage)?;
+        let event_ms = well_formed(&msg).ok_or(MalformedMessage)?;
+
+        // 2. The signature, checked inside the key store.
+        let tag = hex_bytes(msg["signature_hmac"].as_str().unwrap_or_default())
+            .ok_or(MalformedMessage)?;
+        if !store
+            .hmac_sha384_verify(&keys.hmac, &signed_bytes(&msg), &tag)
+            .map_err(|_| BadSignature)?
+        {
+            return Err(BadSignature);
+        }
+
+        // 3. The message is about the edge it came from.
+        if msg["edge_node_id"].as_str() != Some(edge_id) {
+            return Err(EdgeMismatch);
+        }
+
+        // 4. Time, then replay.
+        if event_ms > now_ms.saturating_add(self.max_skew_ms) {
+            return Err(FromFuture);
+        }
+        let oldest = now_ms.saturating_sub(self.max_age_ms);
+        if event_ms < oldest {
+            return Err(TooOld);
+        }
+        let seen = self.seen.entry(edge_id.to_string()).or_default();
+        seen.prune(oldest);
+        let id = msg["event_id"].as_str().unwrap_or_default().to_string();
+        if !seen.ids.insert(id.clone()) {
+            return Err(Replayed);
+        }
+        seen.by_time.insert((event_ms, id));
+        Ok(msg)
+    }
+}
+
+/// Checks the message has every field `telemetry.track.v2` requires, a 96-hex-digit
+/// signature and a UUIDv7 event_id. Returns the event_id's time in Unix milliseconds.
+fn well_formed(msg: &Value) -> Option<u64> {
+    let obj = msg.as_object()?;
+    let schema = nexus_schemas::schema(MESSAGE_SCHEMA)?;
+    for f in schema["required"].as_array()? {
+        if !obj.contains_key(f.as_str()?) {
+            return None;
+        }
+    }
+    if obj.get("schema_version")?.as_str()? != "2.0.0" {
+        return None;
+    }
+    let sig = obj.get("signature_hmac")?.as_str()?;
+    if sig.len() != 96
+        || !sig
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    obj.get("edge_node_id")?.as_str()?;
+    uuid_v7_ms(obj.get("event_id")?.as_str()?)
+}
+
+/// The millisecond timestamp in a lowercase UUID version 7, or None if it is not one.
+pub fn uuid_v7_ms(id: &str) -> Option<u64> {
+    let b = id.as_bytes();
+    let dashes = [8, 13, 18, 23];
+    if b.len() != 36 || dashes.iter().any(|&i| b[i] != b'-') {
+        return None;
+    }
+    let hexok = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    if !b
+        .iter()
+        .enumerate()
+        .all(|(i, &c)| dashes.contains(&i) || hexok(c))
+    {
+        return None;
+    }
+    if b[14] != b'7' || !matches!(b[19], b'8' | b'9' | b'a' | b'b') {
+        return None;
+    }
+    let ms_hex = format!("{}{}", &id[0..8], &id[9..13]);
+    u64::from_str_radix(&ms_hex, 16).ok()
+}
+
+fn hex_bytes(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// The audit record for a refused message: who it claimed to be from and why. Nothing from
+/// the payload, and no key material, ever goes in.
+fn refusal_event(edge: &str, why: Refusal) -> Value {
+    let actor = LoginRequest {
+        principal: format!("edge:{edge}"),
+        role: "EDGE_NODE".into(),
+        local: false,
+        device_fingerprint: edge.into(),
+        source_ip: "bus".into(),
+    };
+    audit_event(
+        &actor,
+        "TRACK_MESSAGE_RECEIVE",
+        MESSAGE_SCHEMA,
+        Decision::Deny,
+        &[why.code()],
+        "MESSAGE_DROPPED",
+        SystemTime::now(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_time_from_a_uuid_v7() {
+        assert_eq!(
+            uuid_v7_ms("019ac1f0-1234-7abc-8def-0123456789ab"),
+            Some(0x019a_c1f0_1234)
+        );
+        for bad in [
+            "019ac1f0-1234-4abc-8def-0123456789ab", // version 4
+            "019ac1f0-1234-7abc-cdef-0123456789ab", // wrong variant
+            "019AC1F0-1234-7abc-8def-0123456789ab", // uppercase
+            "019ac1f0x1234-7abc-8def-0123456789ab",
+            "019ac1f0-1234-7abc-8def-0123456789a",
+            "",
+        ] {
+            assert_eq!(uuid_v7_ms(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn hex_round_trip_and_refusals() {
+        assert_eq!(hex_bytes("00ff10"), Some(vec![0, 255, 16]));
+        assert_eq!(hex_bytes("0"), None);
+        assert_eq!(hex_bytes("zz"), None);
+    }
+
+    #[test]
+    fn the_aad_binds_edge_and_key_id() {
+        assert_ne!(aad("EDGE-US-SW-04", "v1"), aad("EDGE-US-SW-05", "v1"));
+        assert_ne!(aad("EDGE-US-SW-04", "v1"), aad("EDGE-US-SW-04", "v2"));
+        // No ambiguity from joining: ("a|b", "c") and ("a", "b|c") differ.
+        assert_ne!(aad("a|b", "c"), aad("a", "b|c"));
+    }
+
+    #[test]
+    fn the_signed_bytes_leave_out_only_the_signature() {
+        let a = json!({"b": 1, "a": [1.5, {"y": 2, "x": 1}], "signature_hmac": "00"});
+        let b = json!({"a": [1.5, {"x": 1, "y": 2}], "b": 1});
+        assert_eq!(signed_bytes(&a), signed_bytes(&b));
+        assert_eq!(
+            signed_bytes(&a),
+            br#"{"a":[1.5,{"x":1,"y":2}],"b":1}"#.to_vec()
+        );
+    }
+
+    #[test]
+    fn refusal_audits_match_the_schema_and_carry_no_payload() {
+        let e = refusal_event("EDGE-US-SW-04", Refusal::BadSignature);
+        let schema = nexus_schemas::schema("security.audit.v1").unwrap();
+        for f in schema["required"].as_array().unwrap() {
+            assert!(e.get(f.as_str().unwrap()).is_some(), "missing {f}");
+        }
+        assert_eq!(e["decision"], "DENY");
+        assert_eq!(e["threat_indicators"], json!(["BAD_SIGNATURE"]));
+    }
+}

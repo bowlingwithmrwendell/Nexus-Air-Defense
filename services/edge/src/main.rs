@@ -31,14 +31,24 @@ fn run_harness() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let probe = link::spawn_monitor(shared.clone(), started);
     // A-4: the display feed has its own thread and its own lock, separate from access control.
     let feed = std::sync::Arc::new(std::sync::Mutex::new(display::Feed::default()));
+    let probe = link::spawn_monitor(shared.clone(), started, feed.clone());
     let screen = display::spawn(feed.clone(), started);
+    // C-2: when the harness names console settings, serve the console from this node (mTLS
+    // only). Asked for but not usable: the edge does not start (fail closed).
+    let console_port = match console::start(feed.clone()) {
+        Ok(port) => port,
+        Err(e) => {
+            eprintln!("nexus-edge: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut svc = Svc {
         shared: shared.clone(),
         feed: feed.clone(),
         track_link: None,
+        console_port,
     };
     let stdin = std::io::stdin();
     let result =
@@ -62,6 +72,55 @@ struct Svc {
     feed: std::sync::Arc<std::sync::Mutex<display::Feed>>,
     /// N-4: the key store and this edge's track-message keys, once `link_keys` has run.
     track_link: Option<(nexus_keystore::KeyStore, nexus_track_link::LinkKeys)>,
+    /// C-2: the port the console is served on, if the harness asked for it.
+    console_port: Option<u16>,
+}
+
+/// C-2: the operator console, served from this node over mutual TLS (nexus-console-server).
+#[cfg(feature = "harness")]
+mod console {
+    use std::sync::{Arc, Mutex};
+
+    /// The console's `/tracks`: the display feed's newest frame. Takes only the display
+    /// feed's lock, never access control (A-4).
+    struct DisplayFeed(Arc<Mutex<crate::display::Feed>>);
+
+    impl nexus_console_server::TrackFeed for DisplayFeed {
+        fn latest(&self) -> Option<Arc<str>> {
+            self.0.lock().ok()?.latest()
+        }
+    }
+
+    fn read(name: &str) -> Result<Vec<u8>, String> {
+        let path = std::env::var(name).map_err(|_| format!("{name} is not set"))?;
+        std::fs::read(&path).map_err(|e| format!("{name} ({path}): {e}"))
+    }
+
+    /// Starts the console server if `NAD_CONSOLE_LISTEN` is set; returns its port.
+    pub fn start(feed: Arc<Mutex<crate::display::Feed>>) -> Result<Option<u16>, String> {
+        let Ok(addr) = std::env::var("NAD_CONSOLE_LISTEN") else {
+            return Ok(None);
+        };
+        let config = nexus_console_server::tls_config(
+            &read("NAD_CONSOLE_CA")?,
+            &read("NAD_CONSOLE_CRL")?,
+            &read("NAD_CONSOLE_CERT")?,
+            &read("NAD_CONSOLE_KEY")?,
+        )
+        .map_err(|e| e.to_string())?;
+        let dir = std::env::var("NAD_CONSOLE_DIR").map_err(|_| "NAD_CONSOLE_DIR is not set")?;
+        let site = nexus_console_server::Site::load(std::path::Path::new(&dir))
+            .map_err(|e| e.to_string())?
+            .with_feed(Arc::new(DisplayFeed(feed)));
+        let listener =
+            std::net::TcpListener::bind(&addr).map_err(|e| format!("console on {addr}: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::thread::spawn(move || {
+            nexus_console_server::serve(listener, config, Arc::new(site), stop)
+        });
+        Ok(Some(port))
+    }
 }
 
 #[cfg(feature = "harness")]
@@ -114,6 +173,7 @@ impl nexus_harness_control::Service for Svc {
             "sensor_ingest",
             "tracking",
             "track_link",
+            "console",
         ]
     }
     fn handle(
@@ -133,6 +193,10 @@ impl nexus_harness_control::Service for Svc {
                 .unwrap_or("v1");
             let generate = req.get("generate").and_then(serde_json::Value::as_bool) == Some(true);
             return Some(self.open_link(key_id, generate));
+        }
+        // C-2: where the console is served, if it is (the page and /tracks need a card).
+        if op == "console" {
+            return Some(Ok(json!({"port": self.console_port})));
         }
         if op == "seal_track" {
             let id = num("id").unwrap_or(0.0) as u32;
@@ -448,6 +512,8 @@ mod link {
         pub tracker: nexus_tracker::Tracker,
         /// N-2: slowest single track update so far (microseconds), for the 50 ms budget.
         pub track_update_max_us: u64,
+        /// C-2: when the last air picture went to the display feed.
+        pub picture_ms: Option<u64>,
     }
 
     /// The core's side of the revocation lists, as the edge would receive them. Harness only:
@@ -534,6 +600,7 @@ mod link {
                 measurements: 0,
                 tracker: nexus_tracker::Tracker::new(SITE.0, SITE.1, EDGE_NODE_ID),
                 track_update_max_us: 0,
+                picture_ms: None,
             };
             // The edge starts holding the core's current list, as it would in the field.
             push_revocations(&mut s, 0, false);
@@ -1023,9 +1090,39 @@ mod link {
         }
     }
 
+    /// C-2: how often the tracker's thread hands the display a new air picture (20 Hz).
+    pub const PICTURE_EVERY_MS: u64 = 50;
+
+    /// C-2: the air picture for the console. Positions are east/north of the site in NM as last
+    /// estimated, velocities in knots, and `age_ms` says how old each estimate is, so the console
+    /// can move live tracks smoothly between updates. Stale tracks are marked, never hidden.
+    pub fn picture(s: &Shared, now_ms: u64) -> crate::display::Picture {
+        let tracks: Vec<Value> = s
+            .tracker
+            .tracks()
+            .map(|t| {
+                json!({
+                    "id": format!("{EDGE_NODE_ID}-T{:05}", t.id),
+                    "e": t.x[0], "n": t.x[1],
+                    "ve_kt": t.x[2] * 3600.0, "vn_kt": t.x[3] * 3600.0,
+                    "age_ms": now_ms.saturating_sub(t.last_ms),
+                    "alt_ft": t.altitude_baro_ft.or(t.altitude_geo_ft),
+                    "squawk": t.squawk, "callsign": t.callsign,
+                    "stale": t.stale,
+                })
+            })
+            .collect();
+        crate::display::Picture {
+            at_ms: now_ms,
+            link: s.monitor.status().as_str(),
+            tracks_json: Value::Array(tracks).to_string(),
+        }
+    }
+
     pub fn spawn_monitor(
         shared: Arc<Mutex<Shared>>,
         started: Instant,
+        feed: Arc<Mutex<crate::display::Feed>>,
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || loop {
             std::thread::sleep(TICK);
@@ -1040,7 +1137,18 @@ mod link {
             ingest_tick(&mut s, now_ms);
             track_tick(&mut s, now_ms);
             let sample = (!s.probe_paused).then_some(s.link);
-            if let Some(c) = s.monitor.tick(now_ms, sample) {
+            let changed = s.monitor.tick(now_ms, sample);
+            // C-2: a new air picture for the display, at most every 50 ms. Lock order is always
+            // shared → feed; the display thread takes only the feed, so it never waits on us.
+            if changed.is_some()
+                || s.picture_ms
+                    .is_none_or(|p| now_ms.saturating_sub(p) >= PICTURE_EVERY_MS)
+            {
+                let p = picture(&s, now_ms);
+                s.picture_ms = Some(now_ms);
+                feed.lock().unwrap().picture = Some(p);
+            }
+            if let Some(c) = changed {
                 record(&mut s.events, &c);
                 // A-3: islanding makes every session safe in the same tick (≤ 100 ms).
                 if c.to == Status::Isolated {
@@ -1258,7 +1366,11 @@ mod link {
         fn islanding_is_stamped_after_the_cut_even_when_the_lock_is_busy() {
             let started = Instant::now();
             let shared = Arc::new(Mutex::new(Shared::new(started).expect("edge state")));
-            let monitor = spawn_monitor(shared.clone(), started);
+            let monitor = spawn_monitor(
+                shared.clone(),
+                started,
+                Arc::new(Mutex::new(crate::display::Feed::default())),
+            );
             std::thread::sleep(Duration::from_millis(30)); // healthy, monitor ticking
 
             // Hold the lock long enough that the monitor thread is waiting for it, then cut.

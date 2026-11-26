@@ -32,6 +32,15 @@ fn crl_pem(der: &[u8]) -> String {
     )
 }
 
+/// A node's air picture, as the edge's display feed hands it over (C-2).
+struct TestFeed;
+const PICTURE: &str = r#"{"frame_ms":100,"picture_ms":90,"link":"ISOLATED","tracks":[{"id":"EDGE-US-SW-04-T00001","e":1.5,"n":-2.0,"stale":false}]}"#;
+impl nexus_console_server::TrackFeed for TestFeed {
+    fn latest(&self) -> Option<Arc<str>> {
+        Some(Arc::from(PICTURE))
+    }
+}
+
 struct Console {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -85,7 +94,7 @@ fn start_site(pki: TestPki, crl: Option<String>, files_from: Option<&std::path::
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let stop = Arc::new(AtomicBool::new(false));
-    let site = Arc::new(Site::load(&dir).unwrap());
+    let site = Arc::new(Site::load(&dir).unwrap().with_feed(Arc::new(TestFeed)));
     let s = stop.clone();
     std::thread::spawn(move || serve(listener, config, site, s));
     Console {
@@ -127,8 +136,10 @@ fn get(c: &Console, card: Option<&TestCert>, path: &str) -> Result<String, Strin
     let conn = ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
         .unwrap();
     let mut tls = StreamOwned::new(conn, tcp);
-    tls.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
-        .map_err(|e| e.to_string())?;
+    tls.write_all(
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     match tls.read_to_end(&mut out) {
         Ok(_) if !out.is_empty() => Ok(String::from_utf8_lossy(&out).into_owned()),
@@ -279,4 +290,70 @@ fn the_built_console_is_served_byte_for_byte() {
         );
     }
     assert!(get(&c, None, "/app.js").is_err(), "no card, no app");
+}
+
+#[test]
+fn the_air_picture_needs_a_card_too() {
+    let c = start();
+    let r = get(&c, Some(&c.pki.operator), "/tracks").unwrap();
+    assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+    assert!(r.contains("Content-Type: application/json"));
+    assert!(r.ends_with(PICTURE));
+    assert!(get(&c, None, "/tracks").is_err(), "no card, no tracks");
+    assert!(get(&c, Some(&c.pki.revoked), "/tracks").is_err());
+}
+
+#[test]
+fn one_connection_carries_many_polls() {
+    // The console polls about ten times a second; each poll must not cost a new handshake.
+    let c = start();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(c.pki.ca.cert_pem.as_bytes()).unwrap())
+        .unwrap();
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            CertificateDer::pem_slice_iter(c.pki.operator.cert_pem.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            PrivateKeyDer::from_pem_slice(c.pki.operator.key_pem.as_bytes()).unwrap(),
+        )
+        .unwrap();
+    let tcp = TcpStream::connect(("127.0.0.1", c.port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let conn = ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
+        .unwrap();
+    let mut tls = StreamOwned::new(conn, tcp);
+    let started = std::time::Instant::now();
+    for _ in 0..50 {
+        tls.write_all(b"GET /tracks HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        // Read exactly one reply: head, then Content-Length bytes.
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            tls.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        assert!(head.contains("Connection: keep-alive"), "{head}");
+        let len: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut body = vec![0u8; len];
+        tls.read_exact(&mut body).unwrap();
+        assert_eq!(body, PICTURE.as_bytes());
+    }
+    let per_poll = started.elapsed() / 50;
+    assert!(
+        per_poll < Duration::from_millis(20),
+        "{per_poll:?} per poll"
+    );
 }

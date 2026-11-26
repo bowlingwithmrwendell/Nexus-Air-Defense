@@ -11,11 +11,20 @@
 //   │             ·     ╰──────────────────╯     ·                         │
 //   └──────────────────────────────────────────────────────────────────────┘
 //
+// C-2 (#214): live tracks. The page polls GET /tracks on its own node twenty times a second
+// over the same mTLS connection, and redraws every animation frame (≥ 10 Hz):
+//
+//   ◆──  live track: filled, heading line (1 min ahead), squawk and flight level
+//   ◇    stale track: hollow, dimmed, labelled STALE (no update for 6 s; dropped at 20 s)
+//   ISOLATED · VIEW ONLY   edge cut off from the core; the picture keeps running
+//   NO TRACK FEED          no fresh picture for 2 s: every track is drawn as stale
+//
 // Rules this file keeps:
 // - Nothing is stored in the browser: no cookies, localStorage, sessionStorage, IndexedDB,
 //   Cache API or service worker (test/storage.test.mjs checks the built file). The server also
 //   clears site data whenever the console opens.
-// - No network calls yet. Tracks arrive in C-2.
+// - Read-only. The only request is GET /tracks; there is no button, form or command anywhere,
+//   so no control is offered without a verified session (Feature 1 rules unchanged).
 // - Every function that does arithmetic is exported and tested without a browser.
 
 /** Default display range: the radius from the node to the edge of the scope, in nautical miles. */
@@ -55,12 +64,193 @@ export function utcClock(d: Date): string {
   return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} UTC`;
 }
 
+/** How often the page asks its node for the air picture (ms): 20 Hz, matching the display frames. */
+export const POLL_MS = 50;
+/** With no fresh picture for this long, the feed counts as lost and every track is stale. */
+export const FEED_LOST_MS = 2_000;
+/** Live tracks are moved along their velocity for at most this long between pictures. */
+export const MAX_COAST_MS = 5_000;
+
+/** One track as the node sends it: east/north of the node in NM, velocity in knots. */
+export interface Track {
+  id: string;
+  e: number;
+  n: number;
+  ve_kt: number;
+  vn_kt: number;
+  age_ms: number;
+  alt_ft: number | null;
+  squawk: string | null;
+  callsign: string | null;
+  stale: boolean;
+}
+
+/** One air picture: the node's link state and its tracks. */
+export interface Frame {
+  frame_ms: number;
+  picture_ms: number | null;
+  link: "HEALTHY" | "DEGRADED" | "ISOLATED" | "UNKNOWN";
+  tracks: Track[];
+}
+
+const LINKS = ["HEALTHY", "DEGRADED", "ISOLATED", "UNKNOWN"];
+const num = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const strOrNull = (v: unknown): v is string | null => v === null || typeof v === "string";
+
+/** Checks a picture from the network. Anything malformed is refused whole (null), never guessed. */
+export function parseFrame(text: string): Frame | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof v !== "object" || v === null) return null;
+  const f = v as Record<string, unknown>;
+  if (!num(f.frame_ms) || !(f.picture_ms === null || num(f.picture_ms))) return null;
+  if (typeof f.link !== "string" || !LINKS.includes(f.link)) return null;
+  if (!Array.isArray(f.tracks)) return null;
+  const tracks: Track[] = [];
+  for (const t of f.tracks as unknown[]) {
+    if (typeof t !== "object" || t === null) return null;
+    const r = t as Record<string, unknown>;
+    if (typeof r.id !== "string" || !num(r.e) || !num(r.n) || !num(r.ve_kt) || !num(r.vn_kt))
+      return null;
+    if (!num(r.age_ms) || !(r.alt_ft === null || num(r.alt_ft))) return null;
+    if (!strOrNull(r.squawk) || !strOrNull(r.callsign) || typeof r.stale !== "boolean") return null;
+    tracks.push({
+      id: r.id, e: r.e, n: r.n, ve_kt: r.ve_kt, vn_kt: r.vn_kt, age_ms: r.age_ms,
+      alt_ft: r.alt_ft, squawk: r.squawk, callsign: r.callsign, stale: r.stale,
+    });
+  }
+  return { frame_ms: f.frame_ms, picture_ms: f.picture_ms, link: f.link as Frame["link"], tracks };
+}
+
+/** Is this track drawn as stale? Yes if the node says so, or if the feed itself is lost. */
+export function isStale(t: Track, feedAgeMs: number): boolean {
+  return t.stale || feedAgeMs >= FEED_LOST_MS;
+}
+
+/** Where to draw a track `sinceMs` after its picture arrived. Live tracks move along their
+ *  velocity (capped); stale ones stay where they were last seen. */
+export function position(t: Track, sinceMs: number, stale: boolean): [number, number] {
+  if (stale) return [t.e, t.n];
+  const dt = Math.min(Math.max(0, t.age_ms + sinceMs), MAX_COAST_MS) / 3_600_000;
+  return [t.e + t.ve_kt * dt, t.n + t.vn_kt * dt];
+}
+
+/** Flight level text: "FL035" from 3,500 ft, "FL---" when the altitude is unknown. */
+export function flightLevel(altFt: number | null): string {
+  if (altFt === null) return "FL---";
+  const fl = Math.max(0, Math.round(altFt / 100));
+  return `FL${String(fl).padStart(3, "0")}`;
+}
+
+/** The track label: squawk (or callsign), flight level, and STALE when it is. */
+export function label(t: Track, stale: boolean): string {
+  const who = t.squawk ?? t.callsign ?? "----";
+  return `${who} ${flightLevel(t.alt_ft)}${stale ? " STALE" : ""}`;
+}
+
+/** The banner. The console never offers control, so it always says VIEW ONLY; the link state
+ *  and a lost feed come first, so the operator sees them at once. */
+export function banner(link: Frame["link"] | null, feedAgeMs: number): { text: string; level: "normal" | "caution" | "warning" } {
+  if (link === null || feedAgeMs >= FEED_LOST_MS) return { text: "NO TRACK FEED · VIEW ONLY", level: "warning" };
+  switch (link) {
+    case "ISOLATED":
+      return { text: "ISOLATED · VIEW ONLY", level: "warning" };
+    case "DEGRADED":
+      return { text: "LINK DEGRADED · VIEW ONLY", level: "caution" };
+    case "UNKNOWN":
+      return { text: "LINK UNKNOWN · VIEW ONLY", level: "caution" };
+    default:
+      return { text: "VIEW ONLY", level: "normal" };
+  }
+}
+
+/** Counts events in the last second, for the redraw and feed rates shown in the header. */
+export class RateMeter {
+  private times: number[] = [];
+  tick(nowMs: number): void {
+    this.times.push(nowMs);
+    while (this.times.length > 0 && (this.times[0] ?? 0) <= nowMs - 1_000) this.times.shift();
+  }
+  hz(nowMs: number): number {
+    return this.times.filter((t) => t > nowMs - 1_000).length;
+  }
+}
+
 interface Theme {
   bg: string;
   text: string;
   textDim: string;
   grid: string;
   accent: string;
+}
+
+/** The minimal 2D drawing surface the track layer needs (a canvas context, or a test fake). */
+export interface Pen {
+  fillStyle: string | CanvasGradient | CanvasPattern;
+  strokeStyle: string | CanvasGradient | CanvasPattern;
+  lineWidth: number;
+  font: string;
+  textAlign: CanvasTextAlign;
+  textBaseline: CanvasTextBaseline;
+  beginPath(): void;
+  moveTo(x: number, y: number): void;
+  lineTo(x: number, y: number): void;
+  closePath(): void;
+  fill(): void;
+  stroke(): void;
+  fillText(text: string, x: number, y: number): void;
+  setLineDash(segments: number[]): void;
+}
+
+/** Draws every track: live filled with a heading line, stale hollow and dimmed. */
+export function drawTracks(
+  g: Pen,
+  tracks: Track[],
+  cx: number,
+  cy: number,
+  ppn: number,
+  sinceMs: number,
+  feedAgeMs: number,
+  colors: { live: string; stale: string },
+): number {
+  g.font = "12px system-ui, sans-serif";
+  g.textAlign = "left";
+  g.textBaseline = "middle";
+  g.lineWidth = 1.5;
+  let drawn = 0;
+  for (const t of tracks) {
+    const stale = isStale(t, feedAgeMs);
+    const [e, n] = position(t, sinceMs, stale);
+    const x = cx + e * ppn;
+    const y = cy - n * ppn;
+    const c = stale ? colors.stale : colors.live;
+    g.strokeStyle = c;
+    g.fillStyle = c;
+    g.setLineDash(stale ? [3, 3] : []);
+    g.beginPath();
+    g.moveTo(x, y - 6);
+    g.lineTo(x + 6, y);
+    g.lineTo(x, y + 6);
+    g.lineTo(x - 6, y);
+    g.closePath();
+    if (stale) g.stroke();
+    else {
+      g.fill();
+      // Heading line: where the aircraft will be in one minute.
+      g.beginPath();
+      g.moveTo(x, y);
+      g.lineTo(x + (t.ve_kt / 60) * ppn, y - (t.vn_kt / 60) * ppn);
+      g.stroke();
+    }
+    g.setLineDash([]);
+    g.fillText(label(t, stale), x + 10, y - 10);
+    drawn++;
+  }
+  return drawn;
 }
 
 function theme(): Theme {
@@ -132,18 +322,65 @@ function draw(canvas: HTMLCanvasElement, t: Theme): void {
 function boot(): void {
   const canvas = document.getElementById("scope");
   const clock = document.getElementById("clock");
-  if (!(canvas instanceof HTMLCanvasElement) || !clock) return;
+  const mode = document.getElementById("mode");
+  const rates = document.getElementById("rates");
+  if (!(canvas instanceof HTMLCanvasElement) || !clock || !mode || !rates) return;
   // A console, not a web page: no context menu, no dragging things out of it.
   document.addEventListener("contextmenu", (e) => e.preventDefault());
   document.addEventListener("dragstart", (e) => e.preventDefault());
   const t = theme();
-  const tick = () => {
-    clock.textContent = utcClock(new Date());
-    draw(canvas, t);
+  const css = getComputedStyle(document.documentElement);
+  const colors = {
+    live: css.getPropertyValue("--accent").trim() || t.accent,
+    stale: css.getPropertyValue("--text-dim").trim() || t.textDim,
   };
-  window.addEventListener("resize", () => draw(canvas, t));
-  tick();
-  setInterval(tick, 1000);
+
+  let frame: Frame | null = null;
+  let frameAt = -Infinity; // performance.now() when the last good picture arrived
+  const redraws = new RateMeter();
+  const pictures = new RateMeter();
+
+  const poll = async () => {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 1_000);
+    try {
+      const r = await fetch("/tracks", { cache: "no-store", signal: abort.signal });
+      if (r.ok) {
+        const f = parseFrame(await r.text());
+        if (f) {
+          frame = f;
+          frameAt = performance.now();
+          pictures.tick(frameAt);
+        }
+      }
+    } catch {
+      // A failed poll changes nothing: the feed ages, and after 2 s the banner says so.
+    } finally {
+      clearTimeout(timer);
+      setTimeout(poll, POLL_MS);
+    }
+  };
+
+  const render = (now: number) => {
+    draw(canvas, t);
+    const feedAge = now - frameAt;
+    const b = banner(frame ? frame.link : null, feedAge);
+    if (mode.textContent !== b.text) mode.textContent = b.text;
+    mode.className = `mode ${b.level}`;
+    const g = canvas.getContext("2d");
+    if (g && frame) {
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+      drawTracks(g, frame.tracks, w / 2, h / 2, pixelsPerNm(w, h, RANGE_NM), feedAge, feedAge, colors);
+    }
+    redraws.tick(now);
+    clock.textContent = utcClock(new Date());
+    rates.textContent = `draw ${redraws.hz(now)} Hz · feed ${pictures.hz(now)} Hz · ${frame ? frame.tracks.length : 0} tracks`;
+    requestAnimationFrame(render);
+  };
+
+  void poll();
+  requestAnimationFrame(render);
 }
 
 if (typeof document !== "undefined") boot();

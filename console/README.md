@@ -8,7 +8,15 @@ shown in a locked-down kiosk browser (ADR-001).
  kiosk browser ──mTLS (operator card)──► nexus-console-server on the node ──► dist/
    no card, expired, revoked, foreign, stale CRL → handshake refused, nothing sent
    every reply: Cache-Control no-store, strict CSP, no cookies; opening "/" clears site data
+
+ C-2: GET /tracks, 20 times a second on one connection ◄── edge display feed (20 Hz frames)
+   ◆ live: filled, heading line 1 min ahead, squawk and flight level, moved smoothly between frames
+   ◇ stale: hollow, dashed, dimmed, "STALE" (no update for 6 s); every track once the feed is lost
+   banner: VIEW ONLY always; ISOLATED · VIEW ONLY / LINK DEGRADED / NO TRACK FEED shown first
 ```
+
+The console is read-only: its only request is `GET /tracks`; there is no button, form or
+command, and the server answers GET and HEAD only.
 
 | Folder | What |
 |---|---|

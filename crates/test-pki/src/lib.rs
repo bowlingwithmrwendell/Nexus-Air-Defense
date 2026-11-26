@@ -263,6 +263,33 @@ impl TestPki {
         ]
     }
 
+    /// Issues a service certificate (see [`TestPki::issue_service_cert`]) and writes it to
+    /// `dir` as `<name>.cert.pem` and `<name>.key.pem` (C-2: the node serving the console in
+    /// harness runs). Same rules as [`TestPki::write_to`]: never inside a git working tree,
+    /// key readable by the owner only.
+    pub fn write_service_cert(
+        &self,
+        dir: &Path,
+        name: &'static str,
+        common_name: &str,
+    ) -> io::Result<()> {
+        let dir = dir.canonicalize()?;
+        if let Some(repo) = enclosing_git_repo(&dir) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to write test keys inside the git working tree {}; use a temporary directory",
+                    repo.display()
+                ),
+            ));
+        }
+        let c = self
+            .issue_service_cert(name, common_name)
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        fs::write(dir.join(format!("{name}.cert.pem")), &c.cert_pem)?;
+        write_private(&dir.join(format!("{name}.key.pem")), &c.key_pem)
+    }
+
     /// Writes the set to `dir` as PEM files plus `manifest.json`, and returns the manifest path.
     ///
     /// Refuses a directory inside a git working tree, so keys cannot end up committed.

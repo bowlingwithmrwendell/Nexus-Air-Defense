@@ -26,7 +26,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match pki.write_to(&out) {
+    // C-2: also a server certificate for the node that serves the console (localhost).
+    match pki.write_to(&out).and_then(|m| {
+        pki.write_service_cert(&out, "node", "edge-node")
+            .map(|()| m)
+    }) {
         Ok(manifest) => {
             println!("{}", manifest.display());
             ExitCode::SUCCESS

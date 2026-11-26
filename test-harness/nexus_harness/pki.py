@@ -54,6 +54,15 @@ class TestPki:
         return self.manifest["certs"][name]["serial"]
 
     @property
+    def node_cert(self) -> Path:
+        """C-2: the server certificate for the node serving the console (localhost)."""
+        return self.directory / "node.cert.pem"
+
+    @property
+    def node_key(self) -> Path:
+        return self.directory / "node.key.pem"
+
+    @property
     def crl(self) -> Path:
         return self.directory / self.manifest["crl"]
 

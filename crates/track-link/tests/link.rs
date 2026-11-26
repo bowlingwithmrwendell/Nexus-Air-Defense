@@ -580,6 +580,7 @@ fn over_the_mtls_bus_good_tracks_arrive_and_tampered_ones_are_refused() {
             .expect("edge connects (mTLS)");
         let mut sub = core.subscribe(subject(&e)).await.unwrap();
         core.flush().await.unwrap();
+        wait_for_interest(&edge_client, &mut sub, &subject(&e)).await;
         // Three good tracks, one tampered on the way, and the first one sent again.
         for m in good.iter().chain([&tampered, &good[0]]) {
             edge_client
@@ -594,7 +595,9 @@ fn over_the_mtls_bus_good_tracks_arrive_and_tampered_ones_are_refused() {
                 .await
                 .expect("message on the bus")
                 .unwrap();
-            out.push(m.payload.to_vec());
+            if m.payload.as_ref() != PROBE {
+                out.push(m.payload.to_vec());
+            }
         }
         out
     });
@@ -622,3 +625,30 @@ fn over_the_mtls_bus_good_tracks_arrive_and_tampered_ones_are_refused() {
     assert_eq!(audits.0.len(), 2);
     keys.destroy(&store).unwrap();
 }
+
+/// `flush()` only writes the client's buffer; it does not wait for the server to take the
+/// subscription. Publish a probe until `to` receives one, so the real messages are not dropped
+/// for lack of interest. Probes that arrive later are skipped by the caller.
+async fn wait_for_interest(
+    from: &nexus_bus::async_nats::Client,
+    sub: &mut nexus_bus::async_nats::Subscriber,
+    subject: &str,
+) {
+    use futures_util::StreamExt;
+    let t = std::time::Instant::now();
+    loop {
+        from.publish(subject.to_string(), PROBE.into())
+            .await
+            .unwrap();
+        from.flush().await.unwrap();
+        if let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(200), sub.next()).await {
+            return;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "subscription never reached the server"
+        );
+    }
+}
+
+const PROBE: &[u8] = b"interest-probe";

@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "system.health.v2",
+  "title": "Node Health & Telemetry, version 2 (blueprint 3.2)",
+  "description": "Version 2 (Product Owner, 2026-11-26, N-10): adds thermal_c, and the failure prediction may be null. A null value means it was not measured or not predicted; the node never fills it with an estimate or a default.",
+  "type": "object",
+  "required": ["schema_version", "timestamp_utc", "node_id", "region", "status", "metrics",
+               "predicted_failure_probability_1h"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": "2.0.0"},
+    "timestamp_utc": {"type": "string", "format": "date-time"},
+    "node_id": {"type": "string", "minLength": 1},
+    "region": {"type": "string", "minLength": 1},
+    "status": {"enum": ["HEALTHY", "DEGRADED", "ISOLATED", "FAILOVER_ACTIVE"]},
+    "metrics": {
+      "type": "object",
+      "required": ["cpu_utilization_pct", "memory_utilization_pct", "thermal_c",
+                   "packet_loss_pct", "backhaul_latency_ms", "hsm_attestation_valid"],
+      "additionalProperties": false,
+      "properties": {
+        "cpu_utilization_pct": {"type": "number", "minimum": 0, "maximum": 100},
+        "memory_utilization_pct": {"type": "number", "minimum": 0, "maximum": 100},
+        "thermal_c": {"anyOf": [{"type": "number", "minimum": -60, "maximum": 150}, {"type": "null"}],
+                      "description": "Hottest thermal sensor on the node, degrees Celsius; null when the node has none"},
+        "packet_loss_pct": {"type": "number", "minimum": 0, "maximum": 100},
+        "backhaul_latency_ms": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "null"}],
+                                "description": "null while the backhaul is down (nothing to measure)"},
+        "hsm_attestation_valid": {"type": "boolean"}
+      }
+    },
+    "predicted_failure_probability_1h": {
+      "anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"type": "null"}],
+      "description": "From the core's FR-2.2 predictor (Feature 3); null until then"
+    }
+  }
+}

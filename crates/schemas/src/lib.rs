@@ -12,6 +12,9 @@ pub const TELEMETRY_TRACK_V1: &str = include_str!("../../../schemas/telemetry.tr
 pub const TELEMETRY_TRACK_V2: &str = include_str!("../../../schemas/telemetry.track.v2.json");
 /// `system.health.v1` — node health and telemetry (blueprint 3.2).
 pub const SYSTEM_HEALTH_V1: &str = include_str!("../../../schemas/system.health.v1.json");
+/// `system.health.v2` — node health, version 2 (blueprint 3.2): adds `thermal_c`; thermal, latency
+/// and the failure prediction may be null, never filled in (Product Owner, 2026-11-26, N-10).
+pub const SYSTEM_HEALTH_V2: &str = include_str!("../../../schemas/system.health.v2.json");
 /// `security.audit.v1` — security and zero-trust audit event (blueprint 3.3).
 pub const SECURITY_AUDIT_V1: &str = include_str!("../../../schemas/security.audit.v1.json");
 
@@ -19,10 +22,11 @@ pub const SECURITY_AUDIT_V1: &str = include_str!("../../../schemas/security.audi
 pub const AERO_REFERENCE_V1: &str = include_str!("../../../schemas/aero.reference.v1.json");
 
 /// Every schema as `(id, raw JSON)`.
-pub const ALL: [(&str, &str); 5] = [
+pub const ALL: [(&str, &str); 6] = [
     ("telemetry.track.v1", TELEMETRY_TRACK_V1),
     ("telemetry.track.v2", TELEMETRY_TRACK_V2),
     ("system.health.v1", SYSTEM_HEALTH_V1),
+    ("system.health.v2", SYSTEM_HEALTH_V2),
     ("security.audit.v1", SECURITY_AUDIT_V1),
     ("aero.reference.v1", AERO_REFERENCE_V1),
 ];

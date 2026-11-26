@@ -1,0 +1,282 @@
+//! C-1 (#213): the console over real mutual TLS. A fresh test PKI per test; the server runs on a
+//! loopback port; the client is rustls with or without a card.
+//!
+//! | Acceptance criterion | Tests |
+//! |---|---|
+//! | Served only over mTLS; a browser without a client certificate gets nothing | `no_card_gets_nothing`, `plain_http_gets_nothing`, the refused-card tests |
+//! | No login or token kept between sessions | `the_page_says_store_nothing_and_clears_the_site` (+ console/test for the code) |
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use nexus_console_server::{serve, tls_config, Site};
+use nexus_test_pki::{TestCert, TestPki};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+
+fn crl_pem(der: &[u8]) -> String {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let lines: Vec<&str> = b64
+        .as_bytes()
+        .chunks(64)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    format!(
+        "-----BEGIN X509 CRL-----\n{}\n-----END X509 CRL-----\n",
+        lines.join("\n")
+    )
+}
+
+struct Console {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    pki: TestPki,
+    dir: std::path::PathBuf,
+}
+
+impl Drop for Console {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn start_with_crl(pki: TestPki, crl: Option<String>) -> Console {
+    start_site(pki, crl, None)
+}
+
+/// Starts a console server; its files are placeholders, or copied from `files_from`.
+fn start_site(pki: TestPki, crl: Option<String>, files_from: Option<&std::path::Path>) -> Console {
+    let dir = std::env::temp_dir().join(format!(
+        "nad-c1-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("index.html"),
+        "<!doctype html><canvas id=\"scope\"></canvas>",
+    )
+    .unwrap();
+    std::fs::write(dir.join("app.js"), "export {};").unwrap();
+    std::fs::write(dir.join("theme.css"), "body{}").unwrap();
+    if let Some(src) = files_from {
+        for f in ["index.html", "app.js", "theme.css"] {
+            std::fs::copy(src.join(f), dir.join(f)).unwrap();
+        }
+    }
+    let server = pki.issue_service_cert("console", "edge-console").unwrap();
+    let crl = crl.unwrap_or_else(|| pki.crl_pem.clone());
+    let config = tls_config(
+        pki.ca.cert_pem.as_bytes(),
+        crl.as_bytes(),
+        server.cert_pem.as_bytes(),
+        server.key_pem.as_bytes(),
+    )
+    .expect("server settings");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let site = Arc::new(Site::load(&dir).unwrap());
+    let s = stop.clone();
+    std::thread::spawn(move || serve(listener, config, site, s));
+    Console {
+        port,
+        stop,
+        pki,
+        dir,
+    }
+}
+
+fn start() -> Console {
+    start_with_crl(TestPki::generate().unwrap(), None)
+}
+
+/// One GET over TLS. `Err` = the connection was refused or produced no reply.
+fn get(c: &Console, card: Option<&TestCert>, path: &str) -> Result<String, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(c.pki.ca.cert_pem.as_bytes()).unwrap())
+        .unwrap();
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots);
+    let config = match card {
+        Some(card) => builder
+            .with_client_auth_cert(
+                CertificateDer::pem_slice_iter(card.cert_pem.as_bytes())
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+                PrivateKeyDer::from_pem_slice(card.key_pem.as_bytes()).unwrap(),
+            )
+            .unwrap(),
+        None => builder.with_no_client_auth(),
+    };
+    let tcp = TcpStream::connect(("127.0.0.1", c.port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let conn = ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
+        .unwrap();
+    let mut tls = StreamOwned::new(conn, tcp);
+    tls.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    match tls.read_to_end(&mut out) {
+        Ok(_) if !out.is_empty() => Ok(String::from_utf8_lossy(&out).into_owned()),
+        Ok(_) => Err("no reply".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[test]
+fn a_valid_card_gets_the_console() {
+    let c = start();
+    let page = get(&c, Some(&c.pki.operator), "/").expect("operator card is served");
+    assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
+    assert!(page.contains("<canvas id=\"scope\">"));
+    let sup = get(&c, Some(&c.pki.supervisor), "/app.js").unwrap();
+    assert!(sup.starts_with("HTTP/1.1 200 OK") && sup.ends_with("export {};"));
+}
+
+#[test]
+fn no_card_gets_nothing() {
+    let c = start();
+    let r = get(&c, None, "/");
+    assert!(r.is_err(), "served without a client certificate: {r:?}");
+    assert!(!format!("{r:?}").contains("canvas"));
+}
+
+#[test]
+fn expired_revoked_and_foreign_cards_are_refused() {
+    let c = start();
+    for (name, card) in [
+        ("expired", &c.pki.expired),
+        ("revoked", &c.pki.revoked),
+        ("wrong issuer", &c.pki.wrong_issuer),
+    ] {
+        let r = get(&c, Some(card), "/");
+        assert!(r.is_err(), "{name} card was served: {r:?}");
+    }
+    // A card revoked after the server started is refused once the server has the new list:
+    // proven by starting with a list naming the operator.
+    let pki = TestPki::generate().unwrap();
+    let crl = crl_pem(
+        &pki.crl_revoking(std::slice::from_ref(&pki.operator.serial))
+            .unwrap(),
+    );
+    let c2 = start_with_crl(pki, Some(crl));
+    assert!(get(&c2, Some(&c2.pki.operator), "/").is_err());
+    assert!(get(&c2, Some(&c2.pki.supervisor), "/").is_ok());
+}
+
+#[test]
+fn a_stale_revocation_list_refuses_everyone() {
+    let pki = TestPki::generate().unwrap();
+    let crl = crl_pem(&pki.crl_valid_for_hours(0).unwrap());
+    std::thread::sleep(Duration::from_millis(1100));
+    let c = start_with_crl(pki, Some(crl));
+    let r = get(&c, Some(&c.pki.operator), "/");
+    assert!(r.is_err(), "served with a stale revocation list: {r:?}");
+}
+
+#[test]
+fn a_revocation_list_not_signed_by_our_ca_refuses_everyone() {
+    // A forged list: same CA name (every test CA has it), different key. The server cannot
+    // trust it to say who is revoked, so every card is refused (fail closed).
+    let other = TestPki::generate().unwrap();
+    let c = start_with_crl(TestPki::generate().unwrap(), Some(other.crl_pem.clone()));
+    let r = get(&c, Some(&c.pki.operator), "/");
+    assert!(r.is_err(), "served on a forged revocation list: {r:?}");
+}
+
+#[test]
+fn plain_http_gets_nothing() {
+    let c = start();
+    let mut tcp = TcpStream::connect(("127.0.0.1", c.port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    tcp.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut out = Vec::new();
+    let _ = tcp.read_to_end(&mut out);
+    let text = String::from_utf8_lossy(&out);
+    assert!(
+        !text.contains("HTTP/1.1 200") && !text.contains("canvas"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_page_says_store_nothing_and_clears_the_site() {
+    let c = start();
+    let page = get(&c, Some(&c.pki.operator), "/").unwrap();
+    assert!(page.contains("Cache-Control: no-store\r\n"));
+    assert!(page.contains("Clear-Site-Data: \"cache\", \"cookies\", \"storage\"\r\n"));
+    assert!(!page.to_ascii_lowercase().contains("set-cookie"));
+    assert!(page.contains("Content-Security-Policy: default-src 'none'"));
+}
+
+#[test]
+fn the_server_will_not_start_half_configured() {
+    let pki = TestPki::generate().unwrap();
+    let s = pki.issue_service_cert("console", "edge-console").unwrap();
+    let (ca, cert, key) = (
+        pki.ca.cert_pem.as_bytes(),
+        s.cert_pem.as_bytes(),
+        s.key_pem.as_bytes(),
+    );
+    let crl = pki.crl_pem.as_bytes();
+    assert!(tls_config(ca, crl, cert, key).is_ok());
+    assert!(tls_config(b"", crl, cert, key).is_err(), "no CA");
+    assert!(
+        tls_config(ca, b"", cert, key).is_err(),
+        "no revocation list"
+    );
+    assert!(
+        tls_config(ca, crl, b"", key).is_err(),
+        "no server certificate"
+    );
+    assert!(tls_config(ca, crl, cert, b"").is_err(), "no server key");
+    assert!(Site::load(std::path::Path::new("/nonexistent")).is_err());
+}
+
+#[test]
+fn the_built_console_is_served_byte_for_byte() {
+    // CI builds console/ first and sets NAD_CONSOLE_DIST; locally without it this is skipped.
+    let Some(dist) = std::env::var_os("NAD_CONSOLE_DIST") else {
+        if std::env::var_os("CI").is_some() {
+            panic!("CI must serve the built console: NAD_CONSOLE_DIST not set");
+        }
+        eprintln!("skipping: console not built (set NAD_CONSOLE_DIST)");
+        return;
+    };
+    let dist = std::path::PathBuf::from(dist);
+    let c = start_site(TestPki::generate().unwrap(), None, Some(&dist));
+    for (path, file, kind) in [
+        ("/", "index.html", "text/html"),
+        ("/app.js", "app.js", "text/javascript"),
+        ("/theme.css", "theme.css", "text/css"),
+    ] {
+        let r = get(&c, Some(&c.pki.operator), path).unwrap();
+        let (head, body) = r.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{path}: {head}");
+        assert!(
+            head.contains(&format!("Content-Type: {kind}")),
+            "{path}: {head}"
+        );
+        assert_eq!(
+            body,
+            std::fs::read_to_string(dist.join(file)).unwrap(),
+            "{path}"
+        );
+    }
+    assert!(get(&c, None, "/app.js").is_err(), "no card, no app");
+}

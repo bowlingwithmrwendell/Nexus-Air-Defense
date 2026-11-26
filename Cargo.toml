@@ -20,6 +20,7 @@ members = [
     "crates/ingest",
     "crates/tracker",
     "crates/track-link",
+    "crates/console-server",
     "services/edge",
     "services/core",
     "services/signin-gateway",

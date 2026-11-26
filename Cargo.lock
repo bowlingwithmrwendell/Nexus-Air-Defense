@@ -866,6 +866,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-console-server"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "nexus-security",
+ "nexus-test-pki",
+ "rustls",
+]
+
+[[package]]
 name = "nexus-containment"
 version = "0.1.0"
 dependencies = [

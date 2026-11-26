@@ -99,6 +99,19 @@ jobs:
           sudo install -m 0755 "/tmp/nats-server-${NATS_VERSION}-linux-amd64/nats-server" /usr/local/bin/nats-server
           nats-server --version
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Console from the offline mirror (C-1 story 213)
+        # npm does not check hashes of file: packages, so the mirror is verified first.
+        working-directory: console
+        run: |
+          npm run verify-mirror
+          npm ci
+          npm run build
+          npm test
+
       - name: Formatting
         run: cargo fmt --all --check
 
@@ -111,6 +124,8 @@ jobs:
       - name: Tests
         env:
           SOFTHSM_USER_PIN: ${{ secrets.SOFTHSM_USER_PIN }}
+          # C-1: the mTLS tests also serve the console built above, byte for byte.
+          NAD_CONSOLE_DIST: ${{ github.workspace }}/console/dist
         run: cargo test --workspace --locked
 
       - name: Keep test evidence (A-6 story 28 revocation load test)
@@ -143,6 +158,33 @@ jobs:
             fi
           done
           echo "nexus-edge and nexus-core: no test PKI, test-ca feature off"
+
+      - name: Console server never accepts the test CA (C-1 story 213)
+        # Its tests turn test-ca on as a dev-dependency, so only normal dependencies are checked
+        # here; then the normal binary itself must refuse a test-CA setup at start.
+        run: |
+          if cargo tree -p nexus-console-server -e normal --locked --prefix none | grep -q '^nexus-test-pki '; then
+            echo "::error::nexus-console-server depends on nexus-test-pki in a normal build"; exit 1
+          fi
+          if cargo tree -p nexus-console-server -e normal,features -i nexus-security --locked | grep -q 'nexus-security feature "test-ca"'; then
+            echo "::error::nexus-console-server enables nexus-security/test-ca in a normal build"; exit 1
+          fi
+          # Rebuild: the test run above may have left a test-feature build of this binary.
+          cargo build -q -p nexus-console-server --locked
+          pki="$RUNNER_TEMP/c1-pki"
+          cargo run -q -p nexus-test-pki --locked -- --out "$pki" > /dev/null
+          set +e
+          out=$(NAD_CONSOLE_LISTEN=127.0.0.1:0 NAD_CONSOLE_CA="$pki/ca.cert.pem" \
+                NAD_CONSOLE_CRL="$pki/revocations.crl.pem" NAD_CONSOLE_CERT="$pki/operator.cert.pem" \
+                NAD_CONSOLE_KEY="$pki/operator.key.pem" NAD_CONSOLE_DIR=console/dist \
+                timeout 10 target/debug/nexus-console-server 2>&1)
+          code=$?
+          set -e
+          echo "$out"
+          if [ "$code" -ne 2 ] || ! grep -q TestCaInProductionBuild <<< "$out"; then
+            echo "::error::the normal console server did not refuse the test CA (exit $code)"; exit 1
+          fi
+          echo "nexus-console-server: normal build refuses the test CA"
 
       - name: Keep the normal (production) binaries for the fail-closed check
         run: |

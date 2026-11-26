@@ -1,0 +1,19 @@
+[package]
+name = "nexus-console-server"
+description = "Serves the operator console only over mutual TLS from the node (C-1, #213): no client certificate, nothing served."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Already in the tree through async-nats (nexus-bus), with the same features: ring backend, no
+# aws-lc. Certificate checks are rustls-webpki's; the test-CA rule is nexus-security's.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+nexus-security.workspace = true
+
+[dev-dependencies]
+nexus-test-pki.workspace = true
+# Tests sign in with test-CA cards, so they need the test-build switch (dev builds only).
+nexus-security = { workspace = true, features = ["test-ca"] }
+base64 = "0.22"

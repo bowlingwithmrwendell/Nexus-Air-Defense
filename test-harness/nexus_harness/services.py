@@ -333,6 +333,18 @@ class ServicesTarget(Target):
             raise Unsupported("console (start the edge with console_env)")
         return int(port)
 
+    # ---- R-3: aerodrome data at the edge --------------------------------------------------
+    def aero_key(self, public_key_sec1: bytes) -> None:
+        """Gives the edge the import public key (in the field: part of its configuration)."""
+        self._need("nexus-edge", "aero_reference").call("aero_key", public_key=public_key_sec1.hex())
+
+    def aero_push(self, wire: bytes) -> dict:
+        """A signed bundle as it arrives from the core on the security link."""
+        return self._need("nexus-edge", "aero_reference").call("aero_push", wire=wire.decode())
+
+    def aero_status(self) -> dict | None:
+        return self._need("nexus-edge", "aero_reference").call("aero_status")
+
     def display_rate_hz(self, from_ms: int, to_ms: int) -> float:
         """Console frames per second the edge sent between two service-clock times."""
         n = self._need("nexus-edge", "display_feed").call("display_frames", from_ms=int(from_ms), to_ms=int(to_ms))["frames"]

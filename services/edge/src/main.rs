@@ -174,6 +174,7 @@ impl nexus_harness_control::Service for Svc {
             "tracking",
             "track_link",
             "console",
+            "aero_reference",
         ]
     }
     fn handle(
@@ -436,6 +437,35 @@ impl nexus_harness_control::Service for Svc {
                     "update_max_us": s.track_update_max_us,
                 }))
             }
+            // R-3: aerodrome data from the core. `aero_key` sets the import public key (in the
+            // field it comes with the edge's configuration); `aero_push` is a bundle as it
+            // arrives on the security link (subject security.aero.bundle).
+            "aero_key" => link::unhex(req.get("public_key"), "public_key")
+                .and_then(|key| nexus_aero_import::edge::AeroGuard::new(link::EDGE_NODE_ID, &key))
+                .map(|g| {
+                    s.aero = Some(g);
+                    json!({"ok": true})
+                }),
+            "aero_push" => {
+                let Some(wire) = req.get("wire").and_then(serde_json::Value::as_str) else {
+                    return Some(Err("no wire".into()));
+                };
+                let Some(guard) = s.aero.as_mut() else {
+                    return Some(Err("no import key: run aero_key first".into()));
+                };
+                let applied = guard.apply(wire.as_bytes(), std::time::SystemTime::now());
+                let t = link::now_ms(&s);
+                for e in applied.audit.clone() {
+                    link::audit(&mut s, t, e);
+                }
+                Ok(match applied.result {
+                    Ok(cycle) => json!({"applied": true, "cycle": cycle}),
+                    Err(r) => json!({"applied": false, "refusal": r.indicator()}),
+                })
+            }
+            "aero_status" => Ok(s.aero.as_ref().map_or(serde_json::Value::Null, |g| {
+                g.status(std::time::SystemTime::now()).to_json()
+            })),
             "track_telemetry" => {
                 let id = num("id").unwrap_or(0.0) as u32;
                 let t = link::now_ms(&s);
@@ -514,6 +544,8 @@ mod link {
         pub track_update_max_us: u64,
         /// C-2: when the last air picture went to the display feed.
         pub picture_ms: Option<u64>,
+        /// R-3: the edge's copy of the aerodrome register, once the import key is set.
+        pub aero: Option<nexus_aero_import::edge::AeroGuard>,
     }
 
     /// The core's side of the revocation lists, as the edge would receive them. Harness only:
@@ -601,6 +633,7 @@ mod link {
                 tracker: nexus_tracker::Tracker::new(SITE.0, SITE.1, EDGE_NODE_ID),
                 track_update_max_us: 0,
                 picture_ms: None,
+                aero: None,
             };
             // The edge starts holding the core's current list, as it would in the field.
             push_revocations(&mut s, 0, false);
@@ -1116,6 +1149,12 @@ mod link {
             at_ms: now_ms,
             link: s.monitor.status().as_str(),
             tracks_json: Value::Array(tracks).to_string(),
+            // R-3: every console sees whether the aerodrome data is out of date.
+            aero_json: s
+                .aero
+                .as_ref()
+                .map_or(Value::Null, |g| g.status(SystemTime::now()).to_json())
+                .to_string(),
         }
     }
 

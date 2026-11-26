@@ -23,6 +23,10 @@ getrandom = "0.3"
 
 [dev-dependencies]
 nexus-test-pki.workspace = true
+# R-3: push over a real mTLS NATS server (all already in the tree through nexus-bus).
+nexus-bus = { path = "../bus" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+futures-util = "0.3"
 # Tests use test-CA cards, so they need the test-build switch (dev builds only).
 nexus-security = { workspace = true, features = ["test-ca"] }
 nexus-schemas.workspace = true

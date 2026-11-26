@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  parseFrame, isStale, position, flightLevel, label, banner, RateMeter, drawTracks,
+  parseFrame, isStale, position, flightLevel, label, banner, RateMeter, drawTracks, aeroNotice,
   POLL_MS, FEED_LOST_MS,
 } from "../dist/app.js";
 
@@ -10,7 +10,8 @@ const track = (over = {}) => ({
   id: "EDGE-US-SW-04-T00001", e: 10, n: -5, ve_kt: 360, vn_kt: 0, age_ms: 0,
   alt_ft: 3500, squawk: "1200", callsign: null, stale: false, ...over,
 });
-const frame = (over = {}) => ({ frame_ms: 100, picture_ms: 90, link: "HEALTHY", tracks: [track()], ...over });
+const frame = (over = {}) => ({ frame_ms: 100, picture_ms: 90, link: "HEALTHY", tracks: [track()], aero: null, ...over });
+const aero = (over = {}) => ({ cycle_effective: "2026-10-01", cycle_expires: "2026-10-29", expired: false, caution: null, ...over });
 
 test("a good picture is read; anything malformed is refused whole", () => {
   assert.deepEqual(parseFrame(JSON.stringify(frame())), frame());
@@ -109,4 +110,22 @@ test("5,000 tracks draw well inside one 100 ms frame", () => {
   for (let k = 0; k < 10; k++) drawTracks(g, tracks, 500, 500, 5, 50, 50, { live: "a", stale: "b" });
   const perFrame = (performance.now() - t0) / 10;
   assert.ok(perFrame < 50, `${perFrame.toFixed(1)} ms per frame for 5,000 tracks`);
+});
+
+test("R-3: an out-of-date aerodrome cycle shows its Caution; a current one shows nothing", () => {
+  const old = aero({ expired: true, caution: "Aeronautical data out of date — cycle 2026-10-01 expired" });
+  assert.equal(aeroNotice(parseFrame(JSON.stringify(frame({ aero: old })))),
+    "Aeronautical data out of date — cycle 2026-10-01 expired");
+  assert.equal(aeroNotice(parseFrame(JSON.stringify(frame({ aero: aero() })))), null);
+  assert.equal(aeroNotice(parseFrame(JSON.stringify(frame({ aero: null })))), null);
+  assert.equal(aeroNotice(null), null);
+  const none = aero({ cycle_effective: null, cycle_expires: null, caution: "Aeronautical data not loaded" });
+  assert.equal(aeroNotice(parseFrame(JSON.stringify(frame({ aero: none })))), "Aeronautical data not loaded");
+  // A picture without the field (older node) still reads; a malformed one is refused whole.
+  const legacy = frame();
+  delete legacy.aero;
+  assert.equal(parseFrame(JSON.stringify(legacy)).aero, null);
+  for (const bad of [aero({ expired: "yes" }), aero({ caution: 7 }), "old", aero({ cycle_effective: 1 })]) {
+    assert.equal(parseFrame(JSON.stringify(frame({ aero: bad }))), null, JSON.stringify(bad));
+  }
 });

@@ -1,0 +1,19 @@
+# G-3 (#54): every pull request names the person accountable for it (AI governance).
+# Check name to require on `main` if branch rules ever become enforceable: "governance".
+name: pr-governance
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  governance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Accountable approver named, a person and a code owner
+        run: python3 .github/scripts/pr_governance.py

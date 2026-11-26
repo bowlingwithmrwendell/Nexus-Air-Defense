@@ -3,6 +3,8 @@
 # GitHub Free does not enforce branch rules on a private repo, so this job
 # checks every commit that reached main in the last 26 hours. Any commit that
 # did not arrive through a merged pull request opens an alert issue.
+# G-3 (#54): it also checks every pull request merged in that window: it must carry
+# the `approved` label and be merged by a person, the accountable approver it names.
 # Runs once a night (about 1 minute of Actions time).
 
 name: main-audit
@@ -40,7 +42,46 @@ jobs:
               if (!viaMergedPr) bypassed.push(c);
             }
             core.info(`Checked ${commits.length} commit(s) on main since ${since}; ${bypassed.length} bypassed a PR.`);
-            if (bypassed.length === 0) return;
+
+            // G-3: merged pull requests need a human approver, named, who also merged it.
+            const closed = await github.paginate(github.rest.pulls.list, {
+              owner, repo, state: 'closed', base: 'main', sort: 'updated', direction: 'desc', per_page: 100,
+            });
+            const approverOf = body => {
+              const m = /^\s*-?\s*\*\*Accountable approver:?\*\*:?\s*@?([A-Za-z0-9][A-Za-z0-9-]{0,38})\s*$/im.exec(body || '');
+              return m ? m[1] : null;
+            };
+            const unapproved = [];
+            for (const p of closed.filter(p => p.merged_at && p.merged_at >= since)) {
+              const { data: full } = await github.rest.pulls.get({ owner, repo, pull_number: p.number });
+              const who = approverOf(full.body);
+              const by = full.merged_by;
+              const why = [];
+              if (!full.labels.some(l => l.name === 'approved')) why.push('no `approved` label');
+              if (!who) why.push('no accountable approver named');
+              if (!by || by.type !== 'User') why.push(`merged by ${by ? by.login : 'nobody'}, not a person`);
+              else if (who && by.login.toLowerCase() !== who.toLowerCase()) why.push(`merged by ${by.login}, not the named approver ${who}`);
+              if (why.length) unapproved.push(`- #${p.number} ${p.title}: ${why.join('; ')}`);
+            }
+            core.info(`Checked merged pull requests since ${since}; ${unapproved.length} without a human approver.`);
+            if (unapproved.length) {
+              await github.rest.issues.create({
+                owner, repo,
+                title: `Merge without a named human approver (${unapproved.length})`,
+                body: [
+                  'The nightly audit found pull request(s) merged into `main` without a named human approver (G-3).',
+                  '',
+                  ...unapproved,
+                  '',
+                  'Action: the code owner reviews each change now and records the review on the pull request.',
+                  'See `Repo-Safeguards.MD`.',
+                ].join('\n'),
+              });
+            }
+            if (bypassed.length === 0) {
+              if (unapproved.length) core.setFailed('Merges without a named human approver.');
+              return;
+            }
 
             const lines = bypassed.map(c =>
               `- ${c.sha.slice(0, 7)} by ${c.commit.author?.name ?? 'unknown'}: ${c.commit.message.split('\n')[0]}`);

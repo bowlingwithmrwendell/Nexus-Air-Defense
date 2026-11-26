@@ -1,0 +1,45 @@
+# Secret scanning rules (G-4, story #55). Used by .github/workflows/secret-scan.yml.
+#
+# gitleaks' default rules (cloud keys, tokens, PEM private keys and about 200 more) stay on.
+# The four rules below cover what this project handles and the defaults miss:
+#   - a PIN, password or secret written as a literal value, quoted or as NAME=value
+#     (key store PINs are short and low-entropy, so the default rules miss them)
+#   - a PEM certificate with its body (test certificates are generated at test time, never committed)
+#   - a key or certificate as bare base64 DER, without PEM armour
+#
+# A value that starts with "$" (a shell variable, "$(cat file)" or "${{ secrets.X }}") is a reference,
+# not a secret, so the rules ignore it. Nothing is allowlisted by path: a planted secret anywhere fails.
+
+title = "Nexus Air Defense secret scanning"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "nad-quoted-pin-or-password"
+description = "PIN, password or secret written as a quoted literal value"
+regex = '''(?i)\b\w*(?:pin|password|passwd|passphrase|secret)\w*["']?\s*[=:]\s*["']([^"'$\s{}]{4,})["']'''
+secretGroup = 1
+entropy = 0.0
+keywords = ["pin", "password", "passwd", "passphrase", "secret"]
+
+[[rules]]
+id = "nad-env-pin-or-password"
+description = "PIN, password or secret set as an unquoted environment value (NAME=value)"
+regex = '''\b[A-Z0-9_]*(?:PIN|PASSWORD|PASSWD|PASSPHRASE|SECRET)[A-Z0-9_]*=([^\s"'$]{4,})'''
+secretGroup = 1
+entropy = 0.0
+keywords = ["pin", "password", "passwd", "passphrase", "secret"]
+
+[[rules]]
+id = "nad-pem-certificate"
+description = "PEM certificate with its body (generate test certificates at test time)"
+regex = '''-----BEGIN (?:TRUSTED )?CERTIFICATE-----[\s\\n]*[A-Za-z0-9+/=\s\\n]{64,}'''
+keywords = ["-----begin certificate", "-----begin trusted certificate"]
+
+[[rules]]
+id = "nad-bare-der-key"
+description = "Base64 DER key or certificate without PEM armour (a DER SEQUENCE, at least 75 bytes)"
+regex = '''(?:^|[^A-Za-z0-9+/])(MI[GIJ][A-Za-z0-9+/]{100,}={0,2})'''
+secretGroup = 1
+keywords = ["mig", "mii", "mij"]

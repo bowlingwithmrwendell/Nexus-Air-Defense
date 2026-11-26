@@ -18,6 +18,7 @@ members = [
     "crates/aero-reference",
     "crates/asterix",
     "crates/ingest",
+    "crates/tracker",
     "services/edge",
     "services/core",
     "services/signin-gateway",

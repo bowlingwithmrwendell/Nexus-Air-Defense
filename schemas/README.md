@@ -4,7 +4,8 @@ The blueprint data schemas (`Architecture.MD` section 3) and the aerodrome refer
 
 | File | Blueprint | Used by |
 |---|---|---|
-| `telemetry.track.v1.json` | 3.1 Airspace track telemetry | edge → core telemetry stream |
+| `telemetry.track.v1.json` | 3.1 Airspace track telemetry (version 1, kept for the record) | replaced by v2 |
+| `telemetry.track.v2.json` | 3.1 Airspace track telemetry, version 2: unknown squawk and altitudes are null (2026-11-25) | edge → core telemetry stream (N-2, N-4) |
 | `system.health.v1.json` | 3.2 Node health | health stream, failover decisions |
 | `security.audit.v1.json` | 3.3 Security audit event | WORM security log |
 | `aero.reference.v1.json` | FR-1.4 Aeronautical reference data (ADR-005) | `nasr-bundle` (R-1) → signed import (R-2) → edges (R-3) |

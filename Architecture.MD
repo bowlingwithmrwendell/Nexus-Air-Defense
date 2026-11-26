@@ -45,22 +45,22 @@ Nexus Air Defense ships with the strictest access rules. Logins are never cached
 
 ## 3. Core Data Schemas
 
-### 3.1 Airspace Track Telemetry Schema (telemetry.track.v1)
+### 3.1 Airspace Track Telemetry Schema (telemetry.track.v2)
 
 ```json
 {
-  "schema_version": "1.0.0",
+  "schema_version": "2.0.0",
   "event_id": "uuid-v7",
   "timestamp_utc": "2026-11-14T12:30:00.123456Z",
   "edge_node_id": "string (e.g., EDGE-US-SW-04)",
   "track_id": "string (unique correlated track identifier)",
   "classification": "enum [FRIENDLY, NEUTRAL, UNKNOWN, HOSTILE]",
-  "iff_squawk": "string (4-digit octal or Mode-5 status)",
+  "iff_squawk": "string (4-digit octal or Mode-5 status) or null when no code has been received",
   "kinematics": {
     "latitude_deg": "float64",
     "longitude_deg": "float64",
-    "altitude_baro_ft": "float32",
-    "altitude_geo_ft": "float32",
+    "altitude_baro_ft": "float32 or null when no pressure altitude has been received",
+    "altitude_geo_ft": "float32 or null when no GPS (geometric) height has been received",
     "ground_speed_kts": "float32",
     "heading_deg": "float32",
     "vertical_rate_fpm": "float32"
@@ -73,6 +73,8 @@ Nexus Air Defense ships with the strictest access rules. Logins are never cached
   "signature_hmac": "string (SHA-384 payload signature)"
 }
 ```
+
+A null value means the sensors have not reported it; the system never fills it with an estimate or a default. Version 2 replaces version 1 (Product Owner, 2026-11-25).
 
 ### 3.2 Node Health & Telemetry Schema (system.health.v1)
 

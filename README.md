@@ -18,7 +18,7 @@ This repository holds two things:
 |---|---|
 | 1. System Overview | Deployment topology: regional edge nodes, central aggregation and command core, source control and CI/CD |
 | 2. Functional Requirements | Telemetry ingestion and edge processing (≤ 50 ms), predictive analytics, zero-trust identity and auditing, operator dashboards (≥ 10 Hz) |
-| 3. Core Data Schemas | `telemetry.track.v1`, `system.health.v1`, `security.audit.v1`, and 3.4 System Scalability (5,000-track US standard baseline) |
+| 3. Core Data Schemas | `telemetry.track.v2`, `system.health.v1`, `security.audit.v1`, and 3.4 System Scalability (5,000-track US standard baseline) |
 | 4. Failover & Resilience | 4.1 edge islanding, 4.2 N+1 edge failover, 4.3 multi-region core failover, 4.4 security breach containment |
 
 Key targets from Section 4:

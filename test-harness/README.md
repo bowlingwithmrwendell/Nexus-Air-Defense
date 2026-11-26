@@ -49,7 +49,7 @@ nexus_harness/
   staging.py                 staging adapter: SSH fault injection + event-stream reader
   sim/simulator.py           reference simulator (virtual clock): 4.1, 4.2, 4.3, 3.4, gaps
   sim/security.py            zero-trust model for 4.4: mTLS, tokens, binaries, containment, WORM log
-  schemas/                   JSON Schemas for telemetry.track.v1, system.health.v1, security.audit.v1
+  schemas/                   JSON Schemas for telemetry.track.v1 and v2, system.health.v1, security.audit.v1, aero.reference.v1
   faults/                    exact tc/netem, ip, ipmitool, clock and disk commands
   evidence.py                3x repetition, worst-case reporting, evidence files, sign-offs
   runsheets.py               manual run sheets generated from the catalog

@@ -16,6 +16,8 @@ nexus-worm-log = { path = "../../crates/worm-log" }
 # N-1: radar and ADS-B input (ASTERIX, ADR-007), into one measurement type.
 nexus-asterix = { path = "../../crates/asterix" }
 nexus-ingest = { path = "../../crates/ingest" }
+# N-2: one track per aircraft (IMM Kalman filter).
+nexus-tracker = { path = "../../crates/tracker" }
 serde_json.workspace = true
 nexus-harness-control = { workspace = true, optional = true }
 # Harness builds only: a throwaway stand-in for the core's token key, so the harness can sign

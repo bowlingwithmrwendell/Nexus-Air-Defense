@@ -7,6 +7,9 @@
 
 /// `telemetry.track.v1` — airspace track telemetry (blueprint 3.1).
 pub const TELEMETRY_TRACK_V1: &str = include_str!("../../../schemas/telemetry.track.v1.json");
+/// `telemetry.track.v2` — airspace track telemetry, version 2 (blueprint 3.1): unknown squawk and
+/// altitudes are null, never filled in (Product Owner, 2026-11-25). The edge sends this version.
+pub const TELEMETRY_TRACK_V2: &str = include_str!("../../../schemas/telemetry.track.v2.json");
 /// `system.health.v1` — node health and telemetry (blueprint 3.2).
 pub const SYSTEM_HEALTH_V1: &str = include_str!("../../../schemas/system.health.v1.json");
 /// `security.audit.v1` — security and zero-trust audit event (blueprint 3.3).
@@ -16,8 +19,9 @@ pub const SECURITY_AUDIT_V1: &str = include_str!("../../../schemas/security.audi
 pub const AERO_REFERENCE_V1: &str = include_str!("../../../schemas/aero.reference.v1.json");
 
 /// Every schema as `(id, raw JSON)`.
-pub const ALL: [(&str, &str); 4] = [
+pub const ALL: [(&str, &str); 5] = [
     ("telemetry.track.v1", TELEMETRY_TRACK_V1),
+    ("telemetry.track.v2", TELEMETRY_TRACK_V2),
     ("system.health.v1", SYSTEM_HEALTH_V1),
     ("security.audit.v1", SECURITY_AUDIT_V1),
     ("aero.reference.v1", AERO_REFERENCE_V1),
@@ -39,12 +43,18 @@ mod tests {
         for (id, _) in ALL {
             let doc = schema(id).expect("known id");
             assert_eq!(doc["$id"], id);
-            assert_eq!(doc["properties"]["schema_version"]["const"], "1.0.0");
+            // The schema_version constant matches the file's version: v1 → 1.0.0, v2 → 2.0.0.
+            let major = id.rsplit('.').next().unwrap().trim_start_matches('v');
+            assert_eq!(
+                doc["properties"]["schema_version"]["const"],
+                format!("{major}.0.0")
+            );
         }
     }
 
     #[test]
     fn unknown_id_is_rejected() {
-        assert!(schema("telemetry.track.v2").is_none());
+        assert!(schema("telemetry.track.v99").is_none());
+        assert!(schema("telemetry.track.v2").is_some());
     }
 }

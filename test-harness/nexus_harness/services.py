@@ -120,6 +120,9 @@ class ServicesTarget(Target):
         self._edge_env = dict(edge_env or {})
         self.services: dict[str, _Channel] = {}
         self.info: dict[str, dict[str, Any]] = {}
+        # The simulator starts warmed up with baseline traffic; these services carry none until
+        # a test feeds them. Track counts are a named skip until then, never a misleading 0.
+        self._fed = False
         try:
             for name in SERVICES:
                 self._start(name)
@@ -205,13 +208,37 @@ class ServicesTarget(Target):
     # ---- sensor input (N-1): ASTERIX blocks into the edge's ingest ----------------------
     def ingest_scenario(self, seed: int = 1, count: int = 20, t_s: float = 0.0) -> dict:
         """Feeds the simulator's seeded radar and ADS-B traffic (synthetic, SIM flag set)."""
+        self._fed = True
         return self._need("nexus-edge", "sensor_ingest").call("ingest_scenario", seed=seed, count=count, t_s=t_s)
 
     def ingest_hex(self, hex_block: str) -> dict:
+        self._fed = True
         return self._need("nexus-edge", "sensor_ingest").call("ingest_hex", hex=hex_block)
 
     def ingest_counts(self, sac: int, sic: int) -> dict:
         return self._need("nexus-edge", "sensor_ingest").call("ingest_counts", sac=sac, sic=sic)
+
+    # ---- tracking (N-2) -----------------------------------------------------------------
+    def _need_traffic(self) -> None:
+        if not self._fed:
+            raise Unsupported("baseline traffic (the services target carries none until fed; "
+                              "the 5,000-track replay is N-9)")
+
+    @property
+    def tracks(self) -> int:
+        self._need_traffic()
+        return int(self._need("nexus-edge", "tracking").call("tracks")["count"])
+
+    def track_ids(self) -> set[str]:
+        self._need_traffic()
+        return {str(i) for i in self._need("nexus-edge", "tracking").call("tracks")["ids"]}
+
+    def track_info(self) -> dict:
+        return self._need("nexus-edge", "tracking").call("tracks")
+
+    def track_telemetry(self, track_id: int) -> dict:
+        """One track as telemetry.track.v2, unsigned until N-4 (signature_hmac is null)."""
+        return self._need("nexus-edge", "tracking").call("track_telemetry", id=track_id)
 
     # ---- backhaul faults (E-4): a test link inside the edge service ----------------------
     # On staging the same tests drive the real interface (nexus_harness.faults); here the

@@ -1,8 +1,11 @@
 # Nexus Air Defense — Rust CI (F-6)
 #
 # Builds and checks every Rust crate and service in the workspace (ADR-001).
-# Runs on pull requests only, to stay inside the free GitHub Actions allowance
-# (budget rule). The Python harness runs against the simulator in failover-tests.yml,
+# Runs on pull requests and, since 2026-11-26, on merges to main (Product Owner decision).
+# GitHub lets a pull request reuse build caches only from its own branch or from main; with
+# PR-only runs main never saved one, so every PR built from cold (~12 min, 5.6 of them
+# rebuilding cargo-audit). One run per merge keeps a warm cache on main, and PR runs reuse it:
+# fewer Actions minutes overall (budget rule). The Python harness runs against the simulator in failover-tests.yml,
 # and here against the real services (F-5: pytest --target=services).
 #
 # Check name to require on `main` (once branch rules can be enforced): "rust"
@@ -11,6 +14,8 @@ name: rust-ci
 
 on:
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -18,7 +23,8 @@ permissions:
 
 concurrency:
   group: rust-ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push to a PR cancels the older run; runs on main always finish, so the cache saves.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always

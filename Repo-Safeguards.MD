@@ -62,6 +62,7 @@ Push your branch and open a pull request instead:
 
 - All four safeguards are free.
 - The audit uses about 1 minute of GitHub Actions time per night. Private repos on GitHub Free include a monthly Actions allowance; CI should run on pull requests only to stay well inside it.
+  **Updated 2026-11-26 (Product Owner):** Rust CI also runs once on each merge to `main`. A pull request can reuse build caches only from its own branch or from `main`; with PR-only runs every PR built from cold (about 12 minutes). The merge run keeps a warm cache on `main`, so PR runs are shorter and total Actions time goes down.
 
 ## Limits (accepted)
 

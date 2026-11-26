@@ -40,7 +40,7 @@ Below, "Epic 0–4" in the build order maps to Features 0–4.
 | F-3 | Choose the directory service and hardware token type (smart card / PIV) and HSM or TPM model | Works offline, supports card + co-sign, no credential caching |
 | F-4 | Repository layout for `services/`, shared schemas and infrastructure-as-code | Schemas for `telemetry.track.v1`, `system.health.v1` and `security.audit.v1` live in one place, used by services and the harness |
 | F-5 | Connect services to the harness through the existing `target.py` interface | The same tests run against the simulator and against real services |
-| F-6 | CI builds every service and runs the harness on every pull request | Runs on pull requests only (keeps Actions use inside the free allowance); green CI is part of the Definition of Done |
+| F-6 | CI builds every service and runs the harness on every pull request | Runs on pull requests only (keeps Actions use inside the free allowance); green CI is part of the Definition of Done. _Updated 2026-11-26 (Product Owner): Rust CI also runs on each merge to `main` to keep a warm build cache for PRs (see `Repo-Safeguards.MD`)._ |
 | F-7 | Free-tier repo safeguards: pull-request-only rule, local pre-push hook, nightly `main` audit, CODEOWNERS | All four in place and documented in `Repo-Safeguards.MD`; a test direct commit is caught by the audit |
 
 ## Epic 1 — Access & Identity Service (Sprints 1–3)

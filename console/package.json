@@ -1,0 +1,19 @@
+{
+  "name": "nexus-console",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Operator console (C-1, #213): plain TypeScript and canvas, no UI framework. Served only over mTLS from the node.",
+  "type": "module",
+  "license": "UNLICENSED",
+  "scripts": {
+    "verify-mirror": "node --test test/mirror.test.mjs",
+    "build": "tsc -p . && node scripts/copy-static.mjs",
+    "test": "TZ=Pacific/Kiritimati node --test test/app.test.mjs test/storage.test.mjs test/theme.test.mjs test/mirror.test.mjs"
+  },
+  "devDependencies": {
+    "typescript": "file:mirror/typescript-6.0.3.tgz"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

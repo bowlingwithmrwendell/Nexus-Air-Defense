@@ -36,6 +36,8 @@ pub struct Picture {
     pub link: &'static str,
     /// The tracks as a JSON array (built by the tracker's thread).
     pub tracks_json: String,
+    /// R-3: the aerodrome data status as JSON (`null` when the edge has no import key yet).
+    pub aero_json: String,
 }
 
 #[derive(Debug, Default)]
@@ -68,11 +70,11 @@ impl Feed {
 pub fn frame_json(frame_ms: u64, picture: Option<&Picture>) -> String {
     match picture {
         Some(p) => format!(
-            "{{\"frame_ms\":{frame_ms},\"picture_ms\":{},\"link\":\"{}\",\"tracks\":{}}}",
-            p.at_ms, p.link, p.tracks_json
+            "{{\"frame_ms\":{frame_ms},\"picture_ms\":{},\"link\":\"{}\",\"tracks\":{},\"aero\":{}}}",
+            p.at_ms, p.link, p.tracks_json, p.aero_json
         ),
         None => format!(
-            "{{\"frame_ms\":{frame_ms},\"picture_ms\":null,\"link\":\"UNKNOWN\",\"tracks\":[]}}"
+            "{{\"frame_ms\":{frame_ms},\"picture_ms\":null,\"link\":\"UNKNOWN\",\"tracks\":[],\"aero\":null}}"
         ),
     }
 }
@@ -125,17 +127,19 @@ mod tests {
     fn frames_carry_the_newest_picture() {
         assert_eq!(
             frame_json(7, None),
-            r#"{"frame_ms":7,"picture_ms":null,"link":"UNKNOWN","tracks":[]}"#
+            r#"{"frame_ms":7,"picture_ms":null,"link":"UNKNOWN","tracks":[],"aero":null}"#
         );
         let p = Picture {
             at_ms: 5,
             link: "ISOLATED",
             tracks_json: r#"[{"id":"T1"}]"#.into(),
+            aero_json: r#"{"caution":"Aeronautical data out of date"}"#.into(),
         };
         let v: serde_json::Value = serde_json::from_str(&frame_json(9, Some(&p))).unwrap();
         assert_eq!(v["link"], "ISOLATED");
         assert_eq!(v["picture_ms"], 5);
         assert_eq!(v["tracks"][0]["id"], "T1");
+        assert_eq!(v["aero"]["caution"], "Aeronautical data out of date");
 
         let feed = Arc::new(Mutex::new(Feed::default()));
         let h = spawn(feed.clone(), Instant::now());

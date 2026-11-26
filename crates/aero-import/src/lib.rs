@@ -17,6 +17,8 @@
 //! Anything that fails is refused, audited and changes nothing (fail closed). The core holds only
 //! the import key's **public** half; the private half signs on the outside, in a key store.
 
+pub mod edge;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -321,29 +323,14 @@ impl Importer {
         );
         verify_card_proof(req.officer_cert, &msg, officer_sig).map_err(|_| OfficerProofInvalid)?;
         verify_card_proof(sup_cert, &msg, sup_sig).map_err(|_| CosignerProofInvalid)?;
-        // 3. The bundle's own signature (A-6 wire check), before its contents are read.
-        let body = open_wire(req.wire, WIRE_PREFIX, &self.import_key).map_err(|r| match r {
-            ListRefusal::Unsigned => BundleUnsigned,
-            ListRefusal::SignatureInvalid => BundleSignatureInvalid,
-            _ => BundleMalformed,
-        })?;
-        // 4. Contents.
-        let c = contents(&body).ok_or(BundleContentInvalid)?;
-        // 5. Newer than the cycle held.
-        if let Some(h) = &self.held {
-            if c.effective <= parse_date(&h.cycle_effective).ok_or(BundleRollback)? {
-                return Err(BundleRollback);
-            }
-        }
-        // 6. Dates.
-        let today = Date::from_julian_day((unix(now) / 86_400) as i32 + 2_440_588)
-            .map_err(|_| BundleWronglyDated)?;
-        if c.expires != c.effective + time::Duration::days(CYCLE_DAYS)
-            || c.expires <= today
-            || c.effective > today + time::Duration::days(MAX_DAYS_EARLY)
-        {
-            return Err(BundleWronglyDated);
-        }
+        // 3-6. The bundle itself: signature, contents, no rollback, dates (shared with the edge).
+        let c = check_bundle(
+            req.wire,
+            &self.import_key,
+            self.held.as_ref().map(|h| h.cycle_effective.as_str()),
+            now,
+            false,
+        )?;
         Ok(Held {
             cycle_effective: iso(c.effective),
             cycle_expires: iso(c.expires),
@@ -357,11 +344,48 @@ impl Importer {
     }
 }
 
-struct Contents {
-    effective: Date,
-    expires: Date,
-    records: usize,
-    faa_sha256: String,
+/// Checks a signed bundle the same way at the core (R-2) and at every edge (R-3):
+/// 3. import-key signature (A-6 wire check), before anything in it is read; 4. contents;
+/// 5. newer than the cycle held (`held_effective`); 6. 28-day cycle, not expired, not too early.
+pub(crate) fn check_bundle(
+    wire: &[u8],
+    import_key: &VerifyingKey,
+    held_effective: Option<&str>,
+    now: SystemTime,
+    allow_expired: bool,
+) -> Result<Contents, ImportRefusal> {
+    use ImportRefusal::*;
+    let body = open_wire(wire, WIRE_PREFIX, import_key).map_err(|r| match r {
+        ListRefusal::Unsigned => BundleUnsigned,
+        ListRefusal::SignatureInvalid => BundleSignatureInvalid,
+        _ => BundleMalformed,
+    })?;
+    let c = contents(&body).ok_or(BundleContentInvalid)?;
+    if let Some(h) = held_effective {
+        if c.effective <= parse_date(h).ok_or(BundleRollback)? {
+            return Err(BundleRollback);
+        }
+    }
+    let today = utc_day(now).ok_or(BundleWronglyDated)?;
+    if c.expires != c.effective + time::Duration::days(CYCLE_DAYS)
+        || (c.expires <= today && !allow_expired)
+        || c.effective > today + time::Duration::days(MAX_DAYS_EARLY)
+    {
+        return Err(BundleWronglyDated);
+    }
+    Ok(c)
+}
+
+/// The UTC calendar day of `t`.
+pub(crate) fn utc_day(t: SystemTime) -> Option<Date> {
+    Date::from_julian_day((unix(t) / 86_400) as i32 + 2_440_588).ok()
+}
+
+pub(crate) struct Contents {
+    pub(crate) effective: Date,
+    pub(crate) expires: Date,
+    pub(crate) records: usize,
+    pub(crate) faa_sha256: String,
 }
 
 /// The parts of `aero.reference.v1` the import depends on, all checked. None = not well formed.
@@ -421,7 +445,7 @@ fn nexus_schemas_required() -> Vec<&'static str> {
 }
 
 /// `YYYY-MM-DD` only.
-fn parse_date(s: &str) -> Option<Date> {
+pub(crate) fn parse_date(s: &str) -> Option<Date> {
     let b = s.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
@@ -432,11 +456,11 @@ fn parse_date(s: &str) -> Option<Date> {
     Date::from_calendar_date(y, Month::try_from(m).ok()?, d).ok()
 }
 
-fn iso(d: Date) -> String {
+pub(crate) fn iso(d: Date) -> String {
     format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
 }
 
-fn unix(t: SystemTime) -> u64 {
+pub(crate) fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)

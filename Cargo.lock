@@ -843,8 +843,10 @@ dependencies = [
 name = "nexus-aero-import"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "getrandom 0.3.4",
  "nexus-aero-reference",
+ "nexus-bus",
  "nexus-keystore",
  "nexus-revocation",
  "nexus-schemas",
@@ -855,6 +857,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "time",
+ "tokio",
 ]
 
 [[package]]
@@ -922,6 +925,7 @@ name = "nexus-edge"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
+ "nexus-aero-import",
  "nexus-asterix",
  "nexus-bus",
  "nexus-console-server",

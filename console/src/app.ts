@@ -18,6 +18,8 @@
 //   ◇    stale track: hollow, dimmed, labelled STALE (no update for 6 s; dropped at 20 s)
 //   ISOLATED · VIEW ONLY   edge cut off from the core; the picture keeps running
 //   NO TRACK FEED          no fresh picture for 2 s: every track is drawn as stale
+//   R-3: "Aeronautical data out of date — cycle … expired" in caution colour while the node's
+//   aerodrome cycle has expired (the data stays in use).
 //
 // Rules this file keeps:
 // - Nothing is stored in the browser: no cookies, localStorage, sessionStorage, IndexedDB,
@@ -85,12 +87,22 @@ export interface Track {
   stale: boolean;
 }
 
-/** One air picture: the node's link state and its tracks. */
+/** R-3: the node's aerodrome data status. Old data stays in use; `caution` says when it is old. */
+export interface Aero {
+  cycle_effective: string | null;
+  cycle_expires: string | null;
+  expired: boolean;
+  caution: string | null;
+}
+
+/** One air picture: the node's link state, its tracks and its aerodrome data status. */
 export interface Frame {
   frame_ms: number;
   picture_ms: number | null;
   link: "HEALTHY" | "DEGRADED" | "ISOLATED" | "UNKNOWN";
   tracks: Track[];
+  /** null when the node has no aerodrome data set up at all. */
+  aero: Aero | null;
 }
 
 const LINKS = ["HEALTHY", "DEGRADED", "ISOLATED", "UNKNOWN"];
@@ -123,7 +135,25 @@ export function parseFrame(text: string): Frame | null {
       alt_ft: r.alt_ft, squawk: r.squawk, callsign: r.callsign, stale: r.stale,
     });
   }
-  return { frame_ms: f.frame_ms, picture_ms: f.picture_ms, link: f.link as Frame["link"], tracks };
+  let aero: Aero | null = null;
+  if (f.aero !== undefined && f.aero !== null) {
+    if (typeof f.aero !== "object") return null;
+    const a = f.aero as Record<string, unknown>;
+    if (!strOrNull(a.cycle_effective) || !strOrNull(a.cycle_expires)) return null;
+    if (typeof a.expired !== "boolean" || !strOrNull(a.caution)) return null;
+    aero = {
+      cycle_effective: a.cycle_effective, cycle_expires: a.cycle_expires,
+      expired: a.expired, caution: a.caution,
+    };
+  }
+  return {
+    frame_ms: f.frame_ms, picture_ms: f.picture_ms, link: f.link as Frame["link"], tracks, aero,
+  };
+}
+
+/** R-3: the Caution line for the header, or null when the aerodrome data is current. */
+export function aeroNotice(frame: Frame | null): string | null {
+  return frame?.aero?.caution ?? null;
 }
 
 /** Is this track drawn as stale? Yes if the node says so, or if the feed itself is lost. */
@@ -324,7 +354,8 @@ function boot(): void {
   const clock = document.getElementById("clock");
   const mode = document.getElementById("mode");
   const rates = document.getElementById("rates");
-  if (!(canvas instanceof HTMLCanvasElement) || !clock || !mode || !rates) return;
+  const aero = document.getElementById("aero");
+  if (!(canvas instanceof HTMLCanvasElement) || !clock || !mode || !rates || !aero) return;
   // A console, not a web page: no context menu, no dragging things out of it.
   document.addEventListener("contextmenu", (e) => e.preventDefault());
   document.addEventListener("dragstart", (e) => e.preventDefault());
@@ -367,6 +398,9 @@ function boot(): void {
     const b = banner(frame ? frame.link : null, feedAge);
     if (mode.textContent !== b.text) mode.textContent = b.text;
     mode.className = `mode ${b.level}`;
+    const notice = aeroNotice(frame);
+    if (aero.textContent !== (notice ?? "")) aero.textContent = notice ?? "";
+    aero.hidden = notice === null;
     const g = canvas.getContext("2d");
     if (g && frame) {
       const w = canvas.clientWidth;

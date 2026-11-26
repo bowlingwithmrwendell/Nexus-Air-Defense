@@ -94,14 +94,9 @@ impl std::fmt::Debug for AeroGuard {
 impl AeroGuard {
     /// `import_public_key`: the same import key the core checks (SEC1 or key-store DER form).
     pub fn new(edge_node: &str, import_public_key: &[u8]) -> Result<Self, String> {
-        let point = match import_public_key {
-            [0x04, len, rest @ ..] if usize::from(*len) == rest.len() => rest,
-            other => other,
-        };
         Ok(Self {
             edge_node: edge_node.into(),
-            import_key: VerifyingKey::from_sec1_bytes(point)
-                .map_err(|_| "import key is not a P-256 public key".to_string())?,
+            import_key: crate::import_key(import_public_key)?,
             held: None,
         })
     }

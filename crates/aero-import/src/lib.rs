@@ -31,6 +31,18 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use time::{Date, Month};
 
+/// The import public key from either form: a bare SEC1 point, or the key store's DER OCTET
+/// STRING around an uncompressed point (`04 41 04 …`, 67 bytes). Matched exactly, so a bare
+/// point whose X coordinate happens to start with the right length byte is never mistaken
+/// for the wrapped form (the bug fixed in N-10; same rule as `worm_log::node_key`).
+pub fn import_key(public_key: &[u8]) -> Result<VerifyingKey, String> {
+    let point = match public_key {
+        [0x04, 0x41, rest @ ..] if rest.len() == 65 && rest[0] == 0x04 => rest,
+        p => p,
+    };
+    VerifyingKey::from_sec1_bytes(point).map_err(|_| "import key is not a P-256 public key".into())
+}
+
 /// Wire prefix for a signed aerodrome bundle (A-6 form: `nadaero1.<hex body>.<hex sig>`).
 pub const WIRE_PREFIX: &str = "nadaero1";
 /// The person who imports (ADR-005, Product Owner decision 2).
@@ -208,12 +220,7 @@ impl Importer {
     /// `import_public_key`: SEC1 point (or the key store's DER OCTET STRING form) of the import
     /// key. `trust`: the CA root and its revocation list, for the two people's cards.
     pub fn new(core: &str, import_public_key: &[u8], trust: TrustStore) -> Result<Self, String> {
-        let point = match import_public_key {
-            [0x04, len, rest @ ..] if usize::from(*len) == rest.len() => rest,
-            other => other,
-        };
-        let import_key = VerifyingKey::from_sec1_bytes(point)
-            .map_err(|_| "import key is not a P-256 public key".to_string())?;
+        let import_key = import_key(import_public_key)?;
         Ok(Self {
             core: core.into(),
             import_key,

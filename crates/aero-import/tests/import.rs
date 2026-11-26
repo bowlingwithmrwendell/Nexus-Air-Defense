@@ -520,3 +520,27 @@ impl CloneCards for TestPki {
         }
     }
 }
+
+#[test]
+fn every_import_key_loads_in_both_forms() {
+    // Regression (found in N-10): a bare SEC1 point whose X coordinate starts with 0x3f was
+    // taken for the key store's wrapped form and refused, about one key in 256.
+    let mut tried = 0;
+    let key = loop {
+        let k = import_key();
+        tried += 1;
+        if public(&k)[1] == 0x3f {
+            break k;
+        }
+        assert!(tried < 20_000, "no 0x3f key found");
+    };
+    let bare = public(&key);
+    let mut wrapped = vec![0x04, 0x41];
+    wrapped.extend_from_slice(&bare);
+    for form in [&bare, &wrapped] {
+        let k = nexus_aero_import::import_key(form).expect("loads");
+        assert_eq!(k, *key.0.verifying_key());
+        assert!(nexus_aero_import::edge::AeroGuard::new("edge-a", form).is_ok());
+    }
+    assert!(nexus_aero_import::import_key(&bare[..40]).is_err());
+}

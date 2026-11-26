@@ -175,6 +175,7 @@ impl nexus_harness_control::Service for Svc {
             "track_link",
             "console",
             "aero_reference",
+            "health_report",
         ]
     }
     fn handle(
@@ -463,6 +464,15 @@ impl nexus_harness_control::Service for Svc {
                     Err(r) => json!({"applied": false, "refusal": r.indicator()}),
                 })
             }
+            // N-10: health messages that reached the core (taken), and the outbox counts.
+            "health_sent" => Ok(json!({"messages": std::mem::take(&mut s.health.sent)})),
+            "health_outbox" => {
+                let (recorded, sent, waiting, dropped) = s.health.outbox.counts();
+                Ok(
+                    json!({"recorded": recorded, "sent": sent, "waiting": waiting,
+                    "dropped_oldest": dropped, "interval_ms": s.health.interval_ms}),
+                )
+            }
             "aero_status" => Ok(s.aero.as_ref().map_or(serde_json::Value::Null, |g| {
                 g.status(std::time::SystemTime::now()).to_json()
             })),
@@ -544,6 +554,8 @@ mod link {
         pub track_update_max_us: u64,
         /// C-2: when the last air picture went to the display feed.
         pub picture_ms: Option<u64>,
+        /// N-10: health messages (system.health.v2), recorded locally; sent while connected.
+        pub health: Health,
         /// R-3: the edge's copy of the aerodrome register, once the import key is set.
         pub aero: Option<nexus_aero_import::edge::AeroGuard>,
     }
@@ -633,6 +645,7 @@ mod link {
                 tracker: nexus_tracker::Tracker::new(SITE.0, SITE.1, EDGE_NODE_ID),
                 track_update_max_us: 0,
                 picture_ms: None,
+                health: Health::new(),
                 aero: None,
             };
             // The edge starts holding the core's current list, as it would in the field.
@@ -1123,6 +1136,88 @@ mod link {
         }
     }
 
+    /// N-10: the edge's health reporting. Harness builds send to an in-memory list standing in
+    /// for the bus (the core has no bus loop yet); the real publish is on `nad.health.<node>`.
+    pub struct Health {
+        pub interval_ms: u64,
+        pub last_ms: Option<u64>,
+        pub sampler: nexus_node_health::Sampler,
+        pub outbox: nexus_node_health::Outbox,
+        /// Messages that reached "the core" (the bus stand-in), oldest first.
+        pub sent: Vec<Value>,
+    }
+
+    impl Health {
+        fn new() -> Self {
+            // The field interval is 10 s (HEALTH_INTERVAL); a harness may shorten it.
+            let interval = std::env::var("NEXUS_HEALTH_INTERVAL_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&ms| ms >= 50)
+                .map(Duration::from_millis)
+                .unwrap_or(nexus_node_health::HEALTH_INTERVAL);
+            let mut sampler = nexus_node_health::Sampler::default();
+            sampler.cpu_pct(); // first reading only sets the baseline
+            Self {
+                interval_ms: interval.as_millis() as u64,
+                last_ms: None,
+                sampler,
+                outbox: nexus_node_health::Outbox::new(
+                    interval,
+                    nexus_node_health::ISOLATION_WINDOW,
+                ),
+                sent: vec![],
+            }
+        }
+    }
+
+    /// N-10: one health message every interval, whatever the link is doing. While the backhaul
+    /// is cut they wait in the outbox; on rejoin they go out, oldest first.
+    pub fn health_tick(s: &mut Shared, now_ms: u64) {
+        let due = s
+            .health
+            .last_ms
+            .is_none_or(|t| now_ms.saturating_sub(t) >= s.health.interval_ms);
+        if due {
+            s.health.last_ms = Some(now_ms);
+            let connected = s.link.connected && !s.probe_paused;
+            // CPU and memory come from the kernel; if they cannot be read there is no honest
+            // message to send, so the edge says so instead of sending made-up figures.
+            match (s.health.sampler.cpu_pct(), s.health.sampler.memory_pct()) {
+                (Some(cpu), Some(mem)) => {
+                    let reading = nexus_node_health::Reading {
+                        cpu_utilization_pct: cpu,
+                        memory_utilization_pct: mem,
+                        thermal_c: s.health.sampler.thermal_c(),
+                        packet_loss_pct: if connected { s.link.loss_pct } else { 100.0 },
+                        backhaul_latency_ms: connected.then_some(s.link.latency_ms),
+                        // Fail closed until device posture (E-6) is wired into the edge.
+                        hsm_attestation_valid: false,
+                    };
+                    let msg = nexus_node_health::health_v2(
+                        EDGE_NODE_ID,
+                        REGION,
+                        &utc_now(),
+                        s.monitor.status().as_str(),
+                        &reading,
+                    );
+                    s.health.outbox.record(msg);
+                }
+                _ => s
+                    .events
+                    .push(json!({"kind": "health_sample_failed", "t_ms": now_ms})),
+            }
+        }
+        let up = s.monitor.status() != Status::Isolated;
+        let Health { outbox, sent, .. } = &mut s.health;
+        outbox.flush(&mut |m| {
+            if up {
+                sent.push(m.clone());
+            }
+            up
+        });
+    }
+
     /// C-2: how often the tracker's thread hands the display a new air picture (20 Hz).
     pub const PICTURE_EVERY_MS: u64 = 50;
 
@@ -1175,6 +1270,7 @@ mod link {
             // N-1: sensor silence is checked on every tick, whatever the link is doing.
             ingest_tick(&mut s, now_ms);
             track_tick(&mut s, now_ms);
+            health_tick(&mut s, now_ms);
             let sample = (!s.probe_paused).then_some(s.link);
             let changed = s.monitor.tick(now_ms, sample);
             // C-2: a new air picture for the display, at most every 50 ms. Lock order is always

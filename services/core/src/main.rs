@@ -30,6 +30,8 @@ fn run_harness() -> ExitCode {
         store: Option<KeyStore>,
         receiver: Receiver,
         audits: Vec<Value>,
+        /// N-10: health messages from the edges.
+        health: nexus_node_health::HealthReceiver,
     }
 
     impl Svc {
@@ -54,7 +56,7 @@ fn run_harness() -> ExitCode {
             nexus_schemas::ALL.iter().map(|(id, _)| *id).collect()
         }
         fn capabilities(&self) -> Vec<&'static str> {
-            vec!["track_link"]
+            vec!["track_link", "health_receive"]
         }
         fn handle(&mut self, op: &str, req: &Value) -> Option<Result<Value, String>> {
             let text = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or_default();
@@ -87,6 +89,7 @@ fn run_harness() -> ExitCode {
                         store,
                         receiver,
                         audits,
+                        ..
                     } = self;
                     let store = store.as_ref().expect("opened above");
                     let mut audit = None;
@@ -116,6 +119,31 @@ fn run_harness() -> ExitCode {
                         .map(|r| (r.code().to_string(), json!(self.receiver.refused(*r))))
                         .collect();
                     Ok(json!({"accepted": self.receiver.accepted(), "refused": refused}))
+                }
+                // N-10: a node the core knows, and one health message as it came off the bus.
+                "know_node" => {
+                    self.health.know(text("node_id"));
+                    Ok(json!({}))
+                }
+                "receive_health" => {
+                    let bytes = match req.get("message") {
+                        Some(Value::String(s)) => s.clone().into_bytes(),
+                        Some(v) => v.to_string().into_bytes(),
+                        None => return Some(Err("no message".into())),
+                    };
+                    let mut audit = None;
+                    let r = self
+                        .health
+                        .accept(&bytes, std::time::SystemTime::now(), &mut |e| {
+                            audit = Some(e)
+                        });
+                    self.audits.extend(audit.clone());
+                    Ok(match r {
+                        Ok(_) => json!({"accepted": true}),
+                        Err(why) => {
+                            json!({"accepted": false, "refusal": why.indicator(), "audit": audit})
+                        }
+                    })
                 }
                 "audit_log" => Ok(json!({"entries": self.audits})),
                 _ => return None,

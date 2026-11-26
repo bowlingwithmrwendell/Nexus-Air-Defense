@@ -914,6 +914,7 @@ version = "0.1.0"
 dependencies = [
  "nexus-harness-control",
  "nexus-keystore",
+ "nexus-node-health",
  "nexus-schemas",
  "nexus-security",
  "nexus-track-link",
@@ -935,6 +936,7 @@ dependencies = [
  "nexus-ingest",
  "nexus-keystore",
  "nexus-link-monitor",
+ "nexus-node-health",
  "nexus-revocation",
  "nexus-schemas",
  "nexus-security",
@@ -995,6 +997,19 @@ version = "0.1.0"
 dependencies = [
  "nexus-schemas",
  "serde_json",
+]
+
+[[package]]
+name = "nexus-node-health"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "nexus-bus",
+ "nexus-schemas",
+ "nexus-security",
+ "nexus-test-pki",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

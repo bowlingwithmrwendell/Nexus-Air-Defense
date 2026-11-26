@@ -333,6 +333,20 @@ class ServicesTarget(Target):
             raise Unsupported("console (start the edge with console_env)")
         return int(port)
 
+    # ---- N-10: health messages ------------------------------------------------------------
+    def health_sent(self) -> list[dict]:
+        """system.health.v2 messages that reached the core since the last call, oldest first."""
+        return self._need("nexus-edge", "health_report").call("health_sent")["messages"]
+
+    def health_outbox(self) -> dict:
+        return self._need("nexus-edge", "health_report").call("health_outbox")
+
+    def core_receive_health(self, message: dict | str, know: str | None = None) -> dict:
+        ch = self._need("nexus-core", "health_receive")
+        if know:
+            ch.call("know_node", node_id=know)
+        return ch.call("receive_health", message=message)
+
     # ---- R-3: aerodrome data at the edge --------------------------------------------------
     def aero_key(self, public_key_sec1: bytes) -> None:
         """Gives the edge the import public key (in the field: part of its configuration)."""

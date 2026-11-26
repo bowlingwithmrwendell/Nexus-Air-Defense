@@ -1,0 +1,18 @@
+[package]
+name = "nexus-node-health"
+description = "Edge health messages (N-10, #212; blueprint 3.2, FR-2.2 input): system.health.v2 at a fixed interval, kept while isolated, checked at the core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexus-security.workspace = true
+nexus-schemas.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+nexus-bus = { path = "../bus" }
+nexus-test-pki.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+futures-util = "0.3"

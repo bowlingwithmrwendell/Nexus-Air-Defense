@@ -37,7 +37,7 @@ def test_every_service_answers_hello_with_the_shared_schemas(svc):
         assert info["service"] == name
         assert "clock" in info["capabilities"]
         # aero.reference.v1 (R-1) is embedded too: the core imports it (R-2) and edges hold it (R-3).
-        assert info["schemas"] == ["telemetry.track.v1", "system.health.v1", "security.audit.v1", "aero.reference.v1"]
+        assert info["schemas"] == ["telemetry.track.v1", "telemetry.track.v2", "system.health.v1", "security.audit.v1", "aero.reference.v1"]
 
 
 def test_clock_is_real_time_and_moves_forward(svc):

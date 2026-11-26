@@ -18,7 +18,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 # test-harness/nexus_harness/schemas/__init__.py -> parents[3] is the repo root
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 SCHEMA_DIR = Path(os.environ.get("NEXUS_SCHEMA_DIR", _REPO_ROOT / "schemas"))
-SCHEMA_NAMES = ("telemetry.track.v1", "system.health.v1", "security.audit.v1", "aero.reference.v1")
+SCHEMA_NAMES = ("telemetry.track.v1", "telemetry.track.v2", "system.health.v1", "security.audit.v1", "aero.reference.v1")
 
 
 @lru_cache(maxsize=None)

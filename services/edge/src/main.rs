@@ -82,6 +82,7 @@ impl nexus_harness_control::Service for Svc {
             "core_revocations",
             "containment",
             "sensor_ingest",
+            "tracking",
         ]
     }
     fn handle(
@@ -292,6 +293,34 @@ impl nexus_harness_control::Service for Svc {
                     "measurements": s.measurements,
                 }))
             }
+            // N-2: the edge's tracks. `track_telemetry` gives one track as telemetry.track.v2
+            // with no signature: signing (key store) and encryption are N-4, and nothing is sent
+            // to the core before then.
+            "tracks" => {
+                let ids: Vec<u32> = s.tracker.tracks().map(|t| t.id).collect();
+                Ok(json!({
+                    "count": ids.len(),
+                    "ids": ids,
+                    "stale": s.tracker.tracks().filter(|t| t.stale).count(),
+                    // Total updates across live tracks: rises only while tracking runs.
+                    "updates": s.tracker.tracks().map(|t| u64::from(t.hits)).sum::<u64>(),
+                    "update_max_us": s.track_update_max_us,
+                }))
+            }
+            "track_telemetry" => {
+                let id = num("id").unwrap_or(0.0) as u32;
+                let t = link::now_ms(&s);
+                match s
+                    .tracker
+                    .telemetry(id, t, &link::uuid_v7(), &link::utc_now(), "")
+                {
+                    Some(mut v) => {
+                        v["signature_hmac"] = serde_json::Value::Null;
+                        Ok(json!({"unsigned": true, "telemetry": v}))
+                    }
+                    None => Err(format!("no track {id}")),
+                }
+            }
             // Hands over every event raised since the last call, oldest first.
             "events" => Ok(json!({"events": std::mem::take(&mut s.events)})),
             _ => return None,
@@ -348,8 +377,12 @@ mod link {
         pub snapshots: std::collections::BTreeMap<String, (String, usize)>,
         /// N-1: radar and ADS-B input. Pure logic, no link dependency: islanding never stops it.
         pub ingest: nexus_ingest::Ingest,
-        /// N-1: measurements taken in so far (N-2 tracking reads these).
+        /// N-1: measurements taken in so far.
         pub measurements: u64,
+        /// N-2: one track per aircraft. Pure logic: islanding never stops it.
+        pub tracker: nexus_tracker::Tracker,
+        /// N-2: slowest single track update so far (microseconds), for the 50 ms budget.
+        pub track_update_max_us: u64,
     }
 
     /// The core's side of the revocation lists, as the edge would receive them. Harness only:
@@ -434,6 +467,8 @@ mod link {
                 snapshots: Default::default(),
                 ingest: nexus_ingest::Ingest::new(sensors(), 0),
                 measurements: 0,
+                tracker: nexus_tracker::Tracker::new(SITE.0, SITE.1, EDGE_NODE_ID),
+                track_update_max_us: 0,
             };
             // The edge starts holding the core's current list, as it would in the field.
             push_revocations(&mut s, 0, false);
@@ -465,11 +500,21 @@ mod link {
         ]
     }
 
+    /// N-2: this edge's identity in track messages (telemetry.track.v2 `edge_node_id`).
+    pub const EDGE_NODE_ID: &str = "EDGE-US-SW-04";
+
     /// N-1: take one ASTERIX block. A refusal is counted (inside `Ingest`) and logged as an event.
+    /// N-2: every accepted measurement goes straight to the tracker.
     pub fn ingest_block(s: &mut Shared, block: &[u8], now: u64) -> Value {
         match s.ingest.block(block, now) {
             Ok(m) => {
                 s.measurements += m.len() as u64;
+                for one in &m {
+                    let t0 = Instant::now();
+                    s.tracker.update(one);
+                    s.track_update_max_us =
+                        s.track_update_max_us.max(t0.elapsed().as_micros() as u64);
+                }
                 json!({"accepted": m.len()})
             }
             Err(e) => {
@@ -478,6 +523,68 @@ mod link {
                 json!({"refused": e.code()})
             }
         }
+    }
+
+    /// N-2: tracks that went stale or were dropped, as events (never silent).
+    pub fn track_tick(s: &mut Shared, now: u64) {
+        for e in s.tracker.tick(now) {
+            let ev = match e {
+                nexus_tracker::TrackEvent::Stale { id, at_ms, last_ms } => {
+                    json!({"kind": "track_stale", "t_ms": at_ms, "track": id, "last_ms": last_ms})
+                }
+                nexus_tracker::TrackEvent::Dropped { id, at_ms, last_ms } => {
+                    json!({"kind": "track_dropped", "t_ms": at_ms, "track": id, "last_ms": last_ms})
+                }
+            };
+            s.events.push(ev);
+        }
+    }
+
+    /// A UUID version 7 (time-ordered) for a message's event_id.
+    pub fn uuid_v7() -> String {
+        let ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut b = [0u8; 16];
+        getrandom::fill(&mut b).expect("operating system random number generator");
+        b[..6].copy_from_slice(&ms.to_be_bytes()[2..]);
+        b[6] = 0x70 | (b[6] & 0x0f);
+        b[8] = 0x80 | (b[8] & 0x3f);
+        let h = nexus_edge_access::hex(&b);
+        format!(
+            "{}-{}-{}-{}-{}",
+            &h[0..8],
+            &h[8..12],
+            &h[12..16],
+            &h[16..20],
+            &h[20..32]
+        )
+    }
+
+    /// The current UTC time as RFC 3339 with milliseconds, e.g. 2026-11-26T00:00:07.123Z.
+    pub fn utc_now() -> String {
+        let d = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let (secs, ms) = (d.as_secs() as i64, d.subsec_millis());
+        let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+        // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        format!(
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{ms:03}Z",
+            rem / 3600,
+            rem % 3600 / 60,
+            rem % 60
+        )
     }
 
     /// N-1: sensors that went quiet or came back, as events.
@@ -866,6 +973,7 @@ mod link {
             }
             // N-1: sensor silence is checked on every tick, whatever the link is doing.
             ingest_tick(&mut s, now_ms);
+            track_tick(&mut s, now_ms);
             let sample = (!s.probe_paused).then_some(s.link);
             if let Some(c) = s.monitor.tick(now_ms, sample) {
                 record(&mut s.events, &c);

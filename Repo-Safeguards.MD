@@ -14,6 +14,7 @@
 
 | Check name | Workflow | What it proves |
 |---|---|---|
+| `secrets` | `.github/workflows/secret-scan.yml` | No commit on the branch holds a secret (gitleaks with `.gitleaks.toml`), planted test secrets are still caught, no key or certificate file is committed, and no AI tool is part of the shipped system (G-4) |
 | `simulator` | `.github/workflows/failover-tests.yml` | The Python harness (all 59 test-plan cases) passes against the simulator |
 | `rust` | `.github/workflows/rust-ci.yml` | Every Rust crate and service is formatted, lint-clean (warnings are errors), builds, passes its tests, and has no known-vulnerable dependency (`cargo audit`) |
 | `governance` | `.github/workflows/pr-governance.yml` | The pull request has the AI use section and names its accountable approver: a GitHub login that is a code owner, not a bot or AI tool (G-3) |
@@ -26,6 +27,8 @@ Example of a pull request that must not be merged:
 ✔ simulator   59 cases passed
 ✖ rust        clippy: unused variable `grant` (warnings are errors)
 ```
+
+The `secrets` check (G-4, #55) must be green too. A finding is never ignored or allowlisted; the secret is treated as exposed and replaced (see the data boundary in `docs/ai-governance/policy.md`).
 
 ## Set up the hook (once per clone)
 

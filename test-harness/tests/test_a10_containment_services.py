@@ -43,11 +43,14 @@ def assert_contained(svc, t0: int, host: str, trigger: str, resource: str | None
     alert = svc.log.first("alert", after=t0, where=lambda e: e.data.get("priority") == "P1")
     assert alert is not None and AUDIENCE <= set(alert.data["audience"]), alert
     assert alert.data["trigger"] == trigger
+    # Only this host's steps: `after` is inclusive, so on a fast machine the previous host's
+    # containment can share t0's millisecond (seen once in CI on #250).
     steps = [a.data["payload"] for a in svc.log.select("audit", after=t0)
-             if a.data["payload"]["action"] == "BREACH_CONTAINMENT"]
+             if a.data["payload"]["action"] == "BREACH_CONTAINMENT"
+             and a.data["payload"]["resource"] == (resource or host)]
     assert [s["threat_indicators"] for s in steps] == [
         [trigger, "TOKENS_REVOKED"], [trigger, "HOST_SEGMENTED"], [trigger, "MEMORY_SNAPSHOT"]]
-    assert all(s["decision"] == "QUARANTINE" and s["resource"] == (resource or host) for s in steps)
+    assert all(s["decision"] == "QUARANTINE" for s in steps)
     snap = svc.snapshot(host)
     assert snap["complete"] and len(snap["sha256"]) == 64, snap
     return alert.data

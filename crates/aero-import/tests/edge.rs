@@ -345,6 +345,7 @@ fn over_the_security_link() {
         let edge = nexus_bus::connect(&url, &files[2]).await.unwrap();
         let mut sub = edge.subscribe(AERO_SUBJECT).await.unwrap();
         edge.flush().await.unwrap();
+        wait_for_interest(&core, &mut sub, AERO_SUBJECT).await;
         for m in [&wire, &tampered, &wire] {
             core.publish(AERO_SUBJECT, m.clone().into()).await.unwrap();
         }
@@ -355,7 +356,9 @@ fn over_the_security_link() {
                 .await
                 .unwrap()
                 .unwrap();
-            out.push(m.payload.to_vec());
+            if m.payload.as_ref() != PROBE {
+                out.push(m.payload.to_vec());
+            }
         }
         out
     });
@@ -383,3 +386,30 @@ fn over_the_security_link() {
     );
     assert_eq!(guard.held().unwrap().wire, wire);
 }
+
+/// `flush()` only writes the client's buffer; it does not wait for the server to take the
+/// subscription. Publish a probe until `to` receives one, so the real messages are not dropped
+/// for lack of interest. Probes that arrive later are skipped by the caller.
+async fn wait_for_interest(
+    from: &nexus_bus::async_nats::Client,
+    sub: &mut nexus_bus::async_nats::Subscriber,
+    subject: &str,
+) {
+    use futures_util::StreamExt;
+    let t = std::time::Instant::now();
+    loop {
+        from.publish(subject.to_string(), PROBE.into())
+            .await
+            .unwrap();
+        from.flush().await.unwrap();
+        if let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(200), sub.next()).await {
+            return;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "subscription never reached the server"
+        );
+    }
+}
+
+const PROBE: &[u8] = b"interest-probe";

@@ -906,6 +906,7 @@ dependencies = [
  "getrandom 0.3.4",
  "nexus-asterix",
  "nexus-bus",
+ "nexus-console-server",
  "nexus-containment",
  "nexus-edge-access",
  "nexus-harness-control",

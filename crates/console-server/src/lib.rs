@@ -8,9 +8,13 @@
 //!     │                               ├─ revoked, or the CRL is stale .. refused (ADR-006)
 //!     │                               ├─ test-CA card in a normal build  refused (E-1)
 //!     │                               └─ valid card ─► GET / , /app.js , /theme.css  (nothing else)
+//!     │                                   GET /tracks → the node's newest air picture (C-2)
 //!     └─ every reply: no-store, strict CSP, no cookies; "/" also clears site data, so no
 //!        login, token or cache from one session is there for the next
 //! ```
+//!
+//! C-2: `/tracks` is read-only, like everything here. There is no way to send the node a
+//! command through this server: it answers GET and HEAD only.
 //!
 //! Plain Rust over `std` sockets: one thread per connection, a tiny GET-only responder for three
 //! fixed files. There is no general web server here to misconfigure.
@@ -183,9 +187,17 @@ impl ClientCertVerifier for NodeCardsOnly {
     }
 }
 
-/// The console's three files, read once at start. Nothing else on disk can be served.
+/// Where `/tracks` comes from: the node's newest air picture as JSON (C-2). Read-only.
+pub trait TrackFeed: Send + Sync {
+    /// The newest frame, or None before the first one.
+    fn latest(&self) -> Option<Arc<str>>;
+}
+
+/// The console's three files, read once at start, and the node's track feed if it has one.
+/// Nothing else on disk can be served.
 pub struct Site {
     files: HashMap<&'static str, (Vec<u8>, &'static str)>,
+    feed: Option<Arc<dyn TrackFeed>>,
 }
 
 impl Site {
@@ -197,52 +209,94 @@ impl Site {
                 .map_err(|e| SetupError::Missing(format!("{}: {e}", dir.join(name).display())))?;
             files.insert(name, (body, kind));
         }
-        Ok(Self { files })
+        Ok(Self { files, feed: None })
     }
+
+    /// Serves the node's air picture at `/tracks` (C-2).
+    pub fn with_feed(mut self, feed: Arc<dyn TrackFeed>) -> Self {
+        self.feed = Some(feed);
+        self
+    }
+}
+
+/// One reply, and whether the connection stays open for the next request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub bytes: Vec<u8>,
+    pub keep_alive: bool,
 }
 
 /// The reply to one request head (everything up to the blank line). Pure, so it is tested
 /// without a network.
-pub fn respond(site: &Site, head: &[u8]) -> Vec<u8> {
+pub fn respond(site: &Site, head: &[u8]) -> Reply {
     let text = String::from_utf8_lossy(head);
-    let mut parts = text.lines().next().unwrap_or_default().split(' ');
+    let mut lines = text.lines();
+    let mut parts = lines.next().unwrap_or_default().split(' ');
     let (method, target, version) = (parts.next(), parts.next(), parts.next());
-    if !matches!(version, Some("HTTP/1.1" | "HTTP/1.0")) || parts.next().is_some() {
-        return reply(
-            400,
-            "Bad Request",
+    let close = |code, reason, body: &[u8]| Reply {
+        bytes: reply(
+            code,
+            reason,
             "text/plain; charset=utf-8",
-            b"bad request",
+            body,
             false,
-        );
+            false,
+        ),
+        keep_alive: false,
+    };
+    if !matches!(version, Some("HTTP/1.1" | "HTTP/1.0")) || parts.next().is_some() {
+        return close(400, "Bad Request", b"bad request");
     }
     if !matches!(method, Some("GET" | "HEAD")) {
-        return reply(
-            405,
-            "Method Not Allowed",
-            "text/plain; charset=utf-8",
-            b"GET only",
-            false,
-        );
+        return close(405, "Method Not Allowed", b"GET only");
     }
+    // HTTP/1.1 keeps the connection for the next poll unless the browser says otherwise.
+    let keep_alive = version == Some("HTTP/1.1")
+        && !lines.any(|l| {
+            let l = l.to_ascii_lowercase();
+            l.starts_with("connection:") && l.contains("close")
+        });
     let path = target.unwrap_or_default();
     let path = path.split(['?', '#']).next().unwrap_or_default();
-    let name = match path {
-        "/" | "/index.html" => "index.html",
-        "/app.js" => "app.js",
-        "/theme.css" => "theme.css",
-        _ => {
-            return reply(
-                404,
-                "Not Found",
-                "text/plain; charset=utf-8",
-                b"not found",
+    let mut out = match path {
+        "/tracks" => match site.feed.as_ref().and_then(|f| f.latest()) {
+            Some(frame) => reply(
+                200,
+                "OK",
+                "application/json",
+                frame.as_bytes(),
                 false,
-            )
+                keep_alive,
+            ),
+            None => reply(
+                503,
+                "Service Unavailable",
+                "text/plain; charset=utf-8",
+                b"no air picture yet",
+                false,
+                keep_alive,
+            ),
+        },
+        // Browsers ask for an icon on their own; answer "nothing" rather than log a 404.
+        "/favicon.ico" => reply(
+            204,
+            "No Content",
+            "text/plain; charset=utf-8",
+            b"",
+            false,
+            keep_alive,
+        ),
+        _ => {
+            let name = match path {
+                "/" | "/index.html" => "index.html",
+                "/app.js" => "app.js",
+                "/theme.css" => "theme.css",
+                _ => return close(404, "Not Found", b"not found"),
+            };
+            let (body, kind) = &site.files[name];
+            reply(200, "OK", kind, body, name == "index.html", keep_alive)
         }
     };
-    let (body, kind) = &site.files[name];
-    let mut out = reply(200, "OK", kind, body, name == "index.html");
     if method == Some("HEAD") {
         let head_end = out
             .windows(4)
@@ -250,10 +304,20 @@ pub fn respond(site: &Site, head: &[u8]) -> Vec<u8> {
             .map_or(out.len(), |i| i + 4);
         out.truncate(head_end);
     }
-    out
+    Reply {
+        bytes: out,
+        keep_alive,
+    }
 }
 
-fn reply(code: u16, reason: &str, kind: &str, body: &[u8], fresh_session: bool) -> Vec<u8> {
+fn reply(
+    code: u16,
+    reason: &str,
+    kind: &str,
+    body: &[u8],
+    fresh_session: bool,
+    keep_alive: bool,
+) -> Vec<u8> {
     let mut head = format!(
         "HTTP/1.1 {code} {reason}\r\n\
          Content-Type: {kind}\r\n\
@@ -267,8 +331,9 @@ fn reply(code: u16, reason: &str, kind: &str, body: &[u8], fresh_session: bool) 
          Permissions-Policy: camera=(), microphone=(), geolocation=(), usb=(), payment=()\r\n\
          Cross-Origin-Opener-Policy: same-origin\r\n\
          Cross-Origin-Resource-Policy: same-origin\r\n\
-         Connection: close\r\n",
-        body.len()
+         Connection: {}\r\n",
+        body.len(),
+        if keep_alive { "keep-alive" } else { "close" }
     );
     if fresh_session {
         // Opening the console wipes anything a browser kept for this origin (C-1: no login or
@@ -308,6 +373,9 @@ pub fn serve(
     }
 }
 
+/// Most requests one connection may carry before it is closed (the console polls ~10/s).
+const MAX_REQUESTS_PER_CONNECTION: u32 = 100_000;
+
 fn handle(tcp: TcpStream, config: Arc<ServerConfig>, site: &Site) -> std::io::Result<()> {
     tcp.set_nonblocking(false)?;
     tcp.set_read_timeout(Some(IO_TIMEOUT))?;
@@ -315,19 +383,30 @@ fn handle(tcp: TcpStream, config: Arc<ServerConfig>, site: &Site) -> std::io::Re
     let conn = ServerConnection::new(config).map_err(std::io::Error::other)?;
     let mut tls = StreamOwned::new(conn, tcp);
     // The handshake runs on first read; a refused certificate ends here with an error.
-    let mut head = Vec::new();
     let mut buf = [0u8; 1024];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = tls.read(&mut buf)?;
-        if n == 0 {
-            return Ok(());
-        }
-        head.extend_from_slice(&buf[..n]);
-        if head.len() > MAX_HEAD {
-            return Ok(());
+    let mut pending: Vec<u8> = Vec::new();
+    for _ in 0..MAX_REQUESTS_PER_CONNECTION {
+        let end = loop {
+            if let Some(i) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            if pending.len() > MAX_HEAD {
+                return Ok(());
+            }
+            let n = tls.read(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            pending.extend_from_slice(&buf[..n]);
+        };
+        let head: Vec<u8> = pending.drain(..end).collect();
+        let r = respond(site, &head);
+        tls.write_all(&r.bytes)?;
+        tls.flush()?;
+        if !r.keep_alive {
+            break;
         }
     }
-    tls.write_all(&respond(site, &head))?;
     tls.conn.send_close_notify();
     tls.flush()
 }
@@ -341,15 +420,22 @@ mod tests {
         for (name, kind) in FILES {
             files.insert(name, (format!("<{name}>").into_bytes(), kind));
         }
-        Site { files }
+        Site { files, feed: None }
+    }
+
+    fn text(site: &Site, req: &str) -> String {
+        String::from_utf8(respond(site, req.as_bytes()).bytes).unwrap()
     }
 
     fn get(path: &str) -> String {
-        String::from_utf8(respond(
-            &site(),
-            format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes(),
-        ))
-        .unwrap()
+        text(&site(), &format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n"))
+    }
+
+    struct Fixed(Option<&'static str>);
+    impl TrackFeed for Fixed {
+        fn latest(&self) -> Option<Arc<str>> {
+            self.0.map(Arc::from)
+        }
     }
 
     #[test]
@@ -369,8 +455,9 @@ mod tests {
             "http://x/app.js",
             "",
         ] {
+            let r = get(p);
             assert!(
-                get(p).starts_with("HTTP/1.1 404") || get(p).starts_with("HTTP/1.1 400"),
+                r.starts_with("HTTP/1.1 404") || r.starts_with("HTTP/1.1 400"),
                 "{p}"
             );
         }
@@ -395,20 +482,57 @@ mod tests {
     #[test]
     fn only_get_and_head() {
         for m in ["POST", "PUT", "DELETE", "OPTIONS", "TRACE", "CONNECT"] {
-            let r = String::from_utf8(respond(
-                &site(),
-                format!("{m} / HTTP/1.1\r\n\r\n").as_bytes(),
-            ))
-            .unwrap();
+            let r = text(&site(), &format!("{m} / HTTP/1.1\r\n\r\n"));
             assert!(r.starts_with("HTTP/1.1 405"), "{m}");
         }
-        let head = String::from_utf8(respond(&site(), b"HEAD / HTTP/1.1\r\n\r\n")).unwrap();
+        let head = text(&site(), "HEAD / HTTP/1.1\r\n\r\n");
         assert!(head.starts_with("HTTP/1.1 200") && head.ends_with("\r\n\r\n"));
-        assert!(String::from_utf8(respond(&site(), b"GET / HTTP/2\r\n\r\n"))
-            .unwrap()
-            .starts_with("HTTP/1.1 400"));
-        assert!(String::from_utf8(respond(&site(), b"garbage"))
-            .unwrap()
-            .starts_with("HTTP/1.1 400"));
+        assert!(text(&site(), "GET / HTTP/2\r\n\r\n").starts_with("HTTP/1.1 400"));
+        assert!(text(&site(), "garbage").starts_with("HTTP/1.1 400"));
+    }
+
+    #[test]
+    fn tracks_come_from_the_feed_read_only() {
+        let s = site().with_feed(Arc::new(Fixed(Some(r#"{"link":"ISOLATED","tracks":[]}"#))));
+        let r = text(&s, "GET /tracks HTTP/1.1\r\n\r\n");
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        assert!(r.contains("Content-Type: application/json\r\n"));
+        assert!(r.contains("Cache-Control: no-store\r\n"));
+        assert!(r.ends_with(r#"{"link":"ISOLATED","tracks":[]}"#));
+        assert!(
+            !r.contains("Clear-Site-Data"),
+            "polling must not wipe the page"
+        );
+        for m in ["POST", "PUT", "PATCH", "DELETE"] {
+            let r = text(&s, &format!("{m} /tracks HTTP/1.1\r\n\r\n"));
+            assert!(r.starts_with("HTTP/1.1 405"), "{m}");
+        }
+        let none = site().with_feed(Arc::new(Fixed(None)));
+        assert!(text(&none, "GET /tracks HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 503"));
+        assert!(
+            get("/tracks").starts_with("HTTP/1.1 503"),
+            "no feed, no tracks"
+        );
+    }
+
+    #[test]
+    fn the_browser_icon_request_gets_nothing() {
+        let r = get("/favicon.ico");
+        assert!(r.starts_with("HTTP/1.1 204 No Content"), "{r}");
+        assert!(r.ends_with("\r\n\r\n"), "no body");
+    }
+
+    #[test]
+    fn http_1_1_keeps_the_connection_unless_asked_not_to() {
+        let s = site();
+        assert!(respond(&s, b"GET / HTTP/1.1\r\n\r\n").keep_alive);
+        assert!(text(&s, "GET / HTTP/1.1\r\n\r\n").contains("Connection: keep-alive\r\n"));
+        assert!(!respond(&s, b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n").keep_alive);
+        assert!(!respond(&s, b"GET / HTTP/1.0\r\n\r\n").keep_alive);
+        assert!(
+            !respond(&s, b"POST / HTTP/1.1\r\n\r\n").keep_alive,
+            "errors close"
+        );
+        assert!(!respond(&s, b"GET /nope HTTP/1.1\r\n\r\n").keep_alive);
     }
 }

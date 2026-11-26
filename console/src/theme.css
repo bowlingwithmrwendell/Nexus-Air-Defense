@@ -37,7 +37,11 @@ html, body {
 }
 
 .title { color: var(--text); font-weight: 600; }
-.mode { color: var(--caution); font-weight: 600; }
+.mode { font-weight: 700; padding: 0 0.6rem; border: 1px solid currentColor; border-radius: 3px; }
+.mode.normal { color: var(--text-dim); }
+.mode.caution { color: var(--caution); }
+.mode.warning { color: var(--warning); font-size: 1.15em; }
+.rates { color: var(--text-dim); font-variant-numeric: tabular-nums; font-size: 0.85em; }
 .clock { margin-left: auto; color: var(--text-dim); font-variant-numeric: tabular-nums; }
 
 #scope {

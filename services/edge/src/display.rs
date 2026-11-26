@@ -8,9 +8,16 @@
 //!          slow it down. Seeing never stops.
 //! ```
 //!
-//! Tracking (Feature 2) is not built yet, so each frame carries an empty track list; what
-//! this proves is that the frame path itself is independent of access control. When tracks
-//! arrive they ride the same frames.
+//! C-2 (#214): the frames now carry the air picture. The link monitor's thread, which already
+//! runs the tracker, hands over a finished picture (tracks and link state, already JSON) at most
+//! every 50 ms; the display thread stamps it into the next frame. The console reads the latest
+//! frame through [`Feed::latest`], again without touching access control.
+//!
+//! ```text
+//!  monitor thread (tracker, link) ── Picture every ≤ 50 ms ──► Feed ◄── display thread (20 Hz frames)
+//!                                                               │
+//!  console server  ── GET /tracks ── Feed::latest() ────────────┘   (no session lock anywhere)
+//! ```
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,11 +27,26 @@ pub const PERIOD: Duration = Duration::from_millis(50);
 /// Frames kept for the harness to measure (about 14 hours at 20 Hz).
 const KEEP: usize = 1_000_000;
 
+/// One air picture from the tracker: the link state and the tracks, as a JSON array.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Picture {
+    /// Service-clock time the picture was taken.
+    pub at_ms: u64,
+    /// HEALTHY, DEGRADED or ISOLATED.
+    pub link: &'static str,
+    /// The tracks as a JSON array (built by the tracker's thread).
+    pub tracks_json: String,
+}
+
 #[derive(Debug, Default)]
 pub struct Feed {
     /// Service-clock time of each frame, oldest first.
     frames: Vec<u64>,
     pub stop: bool,
+    /// The newest picture handed over by the tracker's thread.
+    pub picture: Option<Picture>,
+    /// The newest frame as the console receives it (JSON), shared without copying.
+    latest: Option<Arc<str>>,
 }
 
 impl Feed {
@@ -33,6 +55,25 @@ impl Feed {
         let lo = self.frames.partition_point(|&t| t < from_ms);
         let hi = self.frames.partition_point(|&t| t < to_ms);
         hi - lo
+    }
+
+    /// The newest frame for the console (C-2), or None before the first frame.
+    pub fn latest(&self) -> Option<Arc<str>> {
+        self.latest.clone()
+    }
+}
+
+/// The console's frame: when it was sent, how old its picture is, the link state and the tracks.
+/// With no picture yet, the link is UNKNOWN and there are no tracks.
+pub fn frame_json(frame_ms: u64, picture: Option<&Picture>) -> String {
+    match picture {
+        Some(p) => format!(
+            "{{\"frame_ms\":{frame_ms},\"picture_ms\":{},\"link\":\"{}\",\"tracks\":{}}}",
+            p.at_ms, p.link, p.tracks_json
+        ),
+        None => format!(
+            "{{\"frame_ms\":{frame_ms},\"picture_ms\":null,\"link\":\"UNKNOWN\",\"tracks\":[]}}"
+        ),
     }
 }
 
@@ -59,6 +100,8 @@ pub fn spawn(feed: Arc<Mutex<Feed>>, started: Instant) -> std::thread::JoinHandl
                 f.frames.drain(..KEEP / 2);
             }
             f.frames.push(t);
+            let json = frame_json(t, f.picture.as_ref());
+            f.latest = Some(Arc::from(json));
         }
     })
 }
@@ -71,11 +114,37 @@ mod tests {
     fn counts_frames_in_a_window() {
         let f = Feed {
             frames: vec![0, 50, 100, 150, 200],
-            stop: false,
+            ..Feed::default()
         };
         assert_eq!(f.frames_between(50, 150), 2);
         assert_eq!(f.frames_between(0, 1000), 5);
         assert_eq!(f.frames_between(300, 400), 0);
+    }
+
+    #[test]
+    fn frames_carry_the_newest_picture() {
+        assert_eq!(
+            frame_json(7, None),
+            r#"{"frame_ms":7,"picture_ms":null,"link":"UNKNOWN","tracks":[]}"#
+        );
+        let p = Picture {
+            at_ms: 5,
+            link: "ISOLATED",
+            tracks_json: r#"[{"id":"T1"}]"#.into(),
+        };
+        let v: serde_json::Value = serde_json::from_str(&frame_json(9, Some(&p))).unwrap();
+        assert_eq!(v["link"], "ISOLATED");
+        assert_eq!(v["picture_ms"], 5);
+        assert_eq!(v["tracks"][0]["id"], "T1");
+
+        let feed = Arc::new(Mutex::new(Feed::default()));
+        let h = spawn(feed.clone(), Instant::now());
+        feed.lock().unwrap().picture = Some(p);
+        std::thread::sleep(Duration::from_millis(120));
+        let latest = feed.lock().unwrap().latest().unwrap();
+        feed.lock().unwrap().stop = true;
+        h.join().unwrap();
+        assert!(latest.contains(r#""link":"ISOLATED""#), "{latest}");
     }
 
     #[test]

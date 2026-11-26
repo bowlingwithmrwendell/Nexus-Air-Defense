@@ -311,6 +311,28 @@ class ServicesTarget(Target):
         return self._need("nexus-edge", "security_log").call("security_log")
 
     # ---- display feed (A-4): frames to the console, independent of access control ---------
+    # ---- C-2: the console, served from the edge over mTLS ---------------------------------
+    @staticmethod
+    def console_env(pki: Any) -> dict[str, str]:
+        """Edge settings that serve the built console from the node (pass as edge_env)."""
+        dist = REPO_ROOT / "console" / "dist"
+        if not (dist / "app.js").is_file():
+            raise Unsupported(f"built console in {dist} (cd console && npm ci && npm run build)")
+        return {
+            "NAD_CONSOLE_LISTEN": "127.0.0.1:0",
+            "NAD_CONSOLE_CA": str(pki.cert("ca")),
+            "NAD_CONSOLE_CRL": str(pki.crl),
+            "NAD_CONSOLE_CERT": str(pki.node_cert),
+            "NAD_CONSOLE_KEY": str(pki.node_key),
+            "NAD_CONSOLE_DIR": str(dist),
+        }
+
+    def console_port(self) -> int:
+        port = self._need("nexus-edge", "console").call("console")["port"]
+        if port is None:
+            raise Unsupported("console (start the edge with console_env)")
+        return int(port)
+
     def display_rate_hz(self, from_ms: int, to_ms: int) -> float:
         """Console frames per second the edge sent between two service-clock times."""
         n = self._need("nexus-edge", "display_feed").call("display_frames", from_ms=int(from_ms), to_ms=int(to_ms))["frames"]

@@ -38,6 +38,7 @@ fn run_harness() -> ExitCode {
     let mut svc = Svc {
         shared: shared.clone(),
         feed: feed.clone(),
+        track_link: None,
     };
     let stdin = std::io::stdin();
     let result =
@@ -59,6 +60,35 @@ fn run_harness() -> ExitCode {
 struct Svc {
     shared: std::sync::Arc<std::sync::Mutex<link::Shared>>,
     feed: std::sync::Arc<std::sync::Mutex<display::Feed>>,
+    /// N-4: the key store and this edge's track-message keys, once `link_keys` has run.
+    track_link: Option<(nexus_keystore::KeyStore, nexus_track_link::LinkKeys)>,
+}
+
+#[cfg(feature = "harness")]
+impl Svc {
+    /// N-4: opens the key store (settings and PIN from the environment, never the channel) and
+    /// finds or makes this edge's track-message keys. A refused PIN is audited (A-9).
+    fn open_link(&mut self, key_id: &str, generate: bool) -> Result<serde_json::Value, String> {
+        use nexus_keystore::{pin_from_env, KeyStore, KeyStoreConfig};
+        let cfg = KeyStoreConfig::from_env().map_err(|e| e.to_string())?;
+        let pin = pin_from_env("SOFTHSM_USER_PIN").map_err(|e| e.to_string())?;
+        let shared = self.shared.clone();
+        let store = KeyStore::open(&cfg, &pin, link::NODE_ID, &mut |event| {
+            let mut s = shared.lock().unwrap();
+            let t = link::now_ms(&s);
+            link::audit(&mut s, t, event);
+        })
+        .map_err(|e| e.to_string())?;
+        let keys = if generate {
+            nexus_track_link::LinkKeys::generate(&store, link::EDGE_NODE_ID, key_id)
+        } else {
+            nexus_track_link::LinkKeys::load(&store, link::EDGE_NODE_ID, key_id)
+        }
+        .map_err(|e| e.to_string())?;
+        let out = serde_json::json!({"edge_id": keys.edge_id, "key_id": keys.key_id});
+        self.track_link = Some((store, keys));
+        Ok(out)
+    }
 }
 
 #[cfg(feature = "harness")]
@@ -83,6 +113,7 @@ impl nexus_harness_control::Service for Svc {
             "containment",
             "sensor_ingest",
             "tracking",
+            "track_link",
         ]
     }
     fn handle(
@@ -92,6 +123,40 @@ impl nexus_harness_control::Service for Svc {
     ) -> Option<Result<serde_json::Value, String>> {
         use serde_json::json;
         let num = |k: &str| req.get(k).and_then(serde_json::Value::as_f64);
+        // N-4: signed, encrypted track messages. The keys live in the key store (E-2); this
+        // channel only names them. `generate` makes them (CI, one shared token for edge and
+        // core); otherwise they must already be there (ADR-008 key ceremony).
+        if op == "link_keys" {
+            let key_id = req
+                .get("key_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("v1");
+            let generate = req.get("generate").and_then(serde_json::Value::as_bool) == Some(true);
+            return Some(self.open_link(key_id, generate));
+        }
+        if op == "seal_track" {
+            let id = num("id").unwrap_or(0.0) as u32;
+            let Some((store, keys)) = &self.track_link else {
+                return Some(Err("no track-message keys: run link_keys first".into()));
+            };
+            let telemetry = {
+                let s = self.shared.lock().unwrap();
+                let t = link::now_ms(&s);
+                s.tracker
+                    .telemetry(id, t, &link::uuid_v7(), &link::utc_now(), "")
+            };
+            let Some(telemetry) = telemetry else {
+                return Some(Err(format!("no track {id}")));
+            };
+            return Some(
+                nexus_track_link::seal(store, keys, telemetry)
+                    .map(|envelope| {
+                        json!({"subject": nexus_track_link::subject(&keys.edge_id),
+                               "envelope": envelope})
+                    })
+                    .map_err(|e| e.to_string()),
+            );
+        }
         // A-4: answered from the display feed alone, without the access-control lock.
         if op == "display_frames" {
             let from = req
@@ -294,8 +359,8 @@ impl nexus_harness_control::Service for Svc {
                 }))
             }
             // N-2: the edge's tracks. `track_telemetry` gives one track as telemetry.track.v2
-            // with no signature: signing (key store) and encryption are N-4, and nothing is sent
-            // to the core before then.
+            // with no signature, for inspection only; what goes to the core is `seal_track`
+            // (N-4: signed and encrypted in the key store).
             "tracks" => {
                 let ids: Vec<u32> = s.tracker.tracks().map(|t| t.id).collect();
                 Ok(json!({

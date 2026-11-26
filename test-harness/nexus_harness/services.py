@@ -34,6 +34,10 @@ PROTOCOL_VERSION = 1
 MAX_WAIT_MS = 60_000  # same limit the services enforce (crates/harness-control)
 
 
+# N-4: what the services need to reach the key store. The PIN is the CI throwaway token's.
+KEYSTORE_ENV = ("NAD_PKCS11_MODULE", "NAD_TOKEN_LABEL", "SOFTHSM2_CONF", "SOFTHSM_USER_PIN")
+
+
 class ServiceError(RuntimeError):
     """The service answered with an error, broke the protocol or exited."""
 
@@ -109,9 +113,17 @@ class ServicesTarget(Target):
     kind = "services"
 
     def __init__(self, bin_dir: str | Path | None = None, tracks: int | None = None,
-                 edge_env: dict[str, str] | None = None) -> None:
+                 edge_env: dict[str, str] | None = None, keystore: bool = False) -> None:
         if tracks is not None:
             raise Unsupported("track load injection")
+        # N-4: only a test that asks gets the key store settings, passed explicitly to the edge
+        # and the core (which share the one SoftHSM token in CI; ADR-008).
+        self._ks_env: dict[str, str] = {}
+        if keystore:
+            missing = [k for k in KEYSTORE_ENV if not os.environ.get(k)]
+            if missing:
+                raise Unsupported(f"key store not configured for this run ({', '.join(missing)})")
+            self._ks_env = {k: os.environ[k] for k in KEYSTORE_ENV}
         bin_dir = Path(bin_dir or os.environ.get("NEXUS_BIN_DIR") or REPO_ROOT / "target" / "debug")
         if not bin_dir.is_absolute():
             bin_dir = REPO_ROOT / bin_dir
@@ -131,7 +143,8 @@ class ServicesTarget(Target):
             raise
 
     def _start(self, name: str) -> None:
-        ch = _Channel(self._bin_dir / name, self._edge_env if name == "nexus-edge" else None)
+        env = {**self._ks_env, **(self._edge_env if name == "nexus-edge" else {})}
+        ch = _Channel(self._bin_dir / name, env or None)
         self.services[name] = ch
         hello = ch.call("hello")
         if hello.get("protocol") != PROTOCOL_VERSION:
@@ -237,8 +250,29 @@ class ServicesTarget(Target):
         return self._need("nexus-edge", "tracking").call("tracks")
 
     def track_telemetry(self, track_id: int) -> dict:
-        """One track as telemetry.track.v2, unsigned until N-4 (signature_hmac is null)."""
+        """One track as telemetry.track.v2, unsigned, for inspection (signature_hmac is null)."""
         return self._need("nexus-edge", "tracking").call("track_telemetry", id=track_id)
+
+    # ---- N-4: signed, encrypted track messages to the core -------------------------------
+    def link_keys(self, key_id: str, generate: bool = False) -> dict:
+        """The edge finds (or, in CI, makes) its track-message keys; the core trusts them."""
+        if not self._ks_env:
+            raise Unsupported("key store (start the target with keystore=True)")
+        edge = self._need("nexus-edge", "track_link").call("link_keys", key_id=key_id,
+                                                              generate=generate)
+        self._need("nexus-core", "track_link").call("trust_edge", **edge)
+        return edge
+
+    def seal_track(self, track_id: int) -> dict:
+        """The edge's message for one track: {"subject", "envelope"} as it would go on the bus."""
+        return self._need("nexus-edge", "track_link").call("seal_track", id=track_id)
+
+    def core_receive(self, envelope: str | dict) -> dict:
+        """The core opens one envelope: {"accepted": True, "track"} or {"refusal", "audit"}."""
+        return self._need("nexus-core", "track_link").call("receive_track", envelope=envelope)
+
+    def core_track_counts(self) -> dict:
+        return self._need("nexus-core", "track_link").call("track_link_counts")
 
     # ---- backhaul faults (E-4): a test link inside the edge service ----------------------
     # On staging the same tests drive the real interface (nexus_harness.faults); here the

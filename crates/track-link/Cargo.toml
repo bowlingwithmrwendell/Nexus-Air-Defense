@@ -1,0 +1,27 @@
+[package]
+name = "nexus-track-link"
+description = "Signed, encrypted track messages from edge to core (N-4, #206): HMAC-SHA-384 and AES-256-GCM in the key store, refusals audited at the core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Both keys and every operation on them stay in the key store (E-2, ADR-003).
+nexus-keystore = { path = "../keystore" }
+nexus-security.workspace = true
+# The same canonical JSON the security log hashes, so both ends sign identical bytes.
+nexus-worm-log = { path = "../worm-log" }
+nexus-schemas.workspace = true
+# float_roundtrip: the core re-serialises what it parsed and must get the edge's bytes back
+# exactly, or a valid signature would fail on a 1-ulp float difference (tested).
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+# Already in the tree through async-nats (nexus-bus); text encoding only, no cryptography.
+base64 = "0.22"
+
+[dev-dependencies]
+nexus-bus = { path = "../bus" }
+nexus-test-pki.workspace = true
+cryptoki = "0.12"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+futures-util = "0.3"

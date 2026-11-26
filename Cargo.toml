@@ -19,6 +19,7 @@ members = [
     "crates/asterix",
     "crates/ingest",
     "crates/tracker",
+    "crates/track-link",
     "services/edge",
     "services/core",
     "services/signin-gateway",

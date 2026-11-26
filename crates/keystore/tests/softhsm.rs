@@ -9,7 +9,7 @@
 use cryptoki::mechanism::aead::GcmParams;
 use cryptoki::mechanism::Mechanism;
 use cryptoki::object::{Attribute, AttributeType, KeyType, ObjectClass};
-use nexus_keystore::{pin_from_env, AuthPin, KeyStore, KeyStoreConfig, KeyStoreError};
+use nexus_keystore::{pin_from_env, AuthPin, KeyStore, KeyStoreConfig, KeyStoreError, SecretKind};
 use serde_json::Value;
 
 /// Token tests run one at a time: PKCS#11 login is shared by the whole test process, and the
@@ -263,4 +263,183 @@ fn unknown_token_label_is_refused() {
         got.err(),
         Some(KeyStoreError::TokenNotFound("no-such-token".into()))
     );
+}
+
+// ---- N-4 (#206): shared secret keys for track messages ----
+
+#[test]
+fn hmac_sha384_in_the_store_matches_only_the_same_message_and_key() {
+    let Some((_lock, cfg, pin)) = token() else {
+        return;
+    };
+    let store = open(&cfg, &pin);
+    let key = store
+        .generate_secret_key(&unique("n4-hmac"), SecretKind::Hmac)
+        .unwrap();
+    let other = store
+        .generate_secret_key(&unique("n4-hmac-other"), SecretKind::Hmac)
+        .unwrap();
+    let tag = store.hmac_sha384(&key, b"track 1").unwrap();
+    assert_eq!(tag.len(), 48);
+    assert_eq!(
+        tag,
+        store.hmac_sha384(&key, b"track 1").unwrap(),
+        "HMAC is deterministic"
+    );
+    assert!(store.hmac_sha384_verify(&key, b"track 1", &tag).unwrap());
+    assert!(!store.hmac_sha384_verify(&key, b"track 2", &tag).unwrap());
+    assert!(!store.hmac_sha384_verify(&other, b"track 1", &tag).unwrap());
+    let mut flipped = tag.clone();
+    flipped[47] ^= 1;
+    assert!(!store
+        .hmac_sha384_verify(&key, b"track 1", &flipped)
+        .unwrap());
+    assert!(!store
+        .hmac_sha384_verify(&key, b"track 1", &tag[..32])
+        .unwrap());
+    // Found again by label after a fresh lookup.
+    let again = store.secret_key(&key.label, SecretKind::Hmac).unwrap();
+    assert!(store.hmac_sha384_verify(&again, b"track 1", &tag).unwrap());
+    store.destroy_secret(key).unwrap();
+    store.destroy_secret(other).unwrap();
+}
+
+#[test]
+fn aes_256_gcm_round_trips_and_refuses_any_change() {
+    let Some((_lock, cfg, pin)) = token() else {
+        return;
+    };
+    let store = open(&cfg, &pin);
+    let key = store
+        .generate_secret_key(&unique("n4-aes"), SecretKind::Aes)
+        .unwrap();
+    let other = store
+        .generate_secret_key(&unique("n4-aes-other"), SecretKind::Aes)
+        .unwrap();
+    let plain = b"{\"track_id\":\"TRK-1\"}";
+    let a = store.aes_gcm_seal(&key, b"edge-1", plain).unwrap();
+    let b = store.aes_gcm_seal(&key, b"edge-1", plain).unwrap();
+    assert_eq!(a.len(), 12 + plain.len() + 16);
+    assert_ne!(a[..12], b[..12], "a fresh nonce every time");
+    assert!(
+        !a.windows(plain.len()).any(|w| w == plain),
+        "plaintext visible"
+    );
+    assert_eq!(
+        store.aes_gcm_open(&key, b"edge-1", &a).unwrap().as_deref(),
+        Some(&plain[..])
+    );
+
+    // Every single-byte change anywhere (nonce, ciphertext, tag) is refused.
+    for i in 0..a.len() {
+        let mut bad = a.clone();
+        bad[i] ^= 0x01;
+        assert_eq!(
+            store.aes_gcm_open(&key, b"edge-1", &bad).unwrap(),
+            None,
+            "byte {i}"
+        );
+    }
+    assert_eq!(
+        store.aes_gcm_open(&key, b"edge-2", &a).unwrap(),
+        None,
+        "wrong AAD"
+    );
+    assert_eq!(
+        store.aes_gcm_open(&other, b"edge-1", &a).unwrap(),
+        None,
+        "wrong key"
+    );
+    assert_eq!(
+        store.aes_gcm_open(&key, b"edge-1", &a[..20]).unwrap(),
+        None,
+        "truncated"
+    );
+    store.destroy_secret(key).unwrap();
+    store.destroy_secret(other).unwrap();
+}
+
+#[test]
+fn a_secret_key_does_only_its_own_job() {
+    let Some((_lock, cfg, pin)) = token() else {
+        return;
+    };
+    let store = open(&cfg, &pin);
+    let hmac = store
+        .generate_secret_key(&unique("n4-kind-h"), SecretKind::Hmac)
+        .unwrap();
+    let aes = store
+        .generate_secret_key(&unique("n4-kind-a"), SecretKind::Aes)
+        .unwrap();
+    assert!(store.hmac_sha384(&aes, b"x").is_err());
+    assert!(store.aes_gcm_seal(&hmac, b"", b"x").is_err());
+    // Below the crate's own check, the store itself refuses the wrong use.
+    let session = store.session_for_tests();
+    let h = KeyStore::secret_handle_for_tests(&hmac);
+    let a = KeyStore::secret_handle_for_tests(&aes);
+    let mut iv = [0u8; 12];
+    let gcm = GcmParams::new(&mut iv, &[], 128.into()).unwrap();
+    assert!(session.encrypt(&Mechanism::AesGcm(gcm), h, b"x").is_err());
+    assert!(session.sign(&Mechanism::Sha384Hmac, a, b"x").is_err());
+    store.destroy_secret(hmac).unwrap();
+    store.destroy_secret(aes).unwrap();
+}
+
+#[test]
+fn secret_keys_cannot_be_exported() {
+    let Some((_lock, cfg, pin)) = token() else {
+        return;
+    };
+    let store = open(&cfg, &pin);
+    for kind in [SecretKind::Hmac, SecretKind::Aes] {
+        let key = store
+            .generate_secret_key(&unique("n4-export"), kind)
+            .unwrap();
+        let session = store.session_for_tests();
+        let handle = KeyStore::secret_handle_for_tests(&key);
+        let flags = session
+            .get_attributes(
+                handle,
+                &[AttributeType::Sensitive, AttributeType::Extractable],
+            )
+            .unwrap();
+        assert!(
+            flags.contains(&Attribute::Sensitive(true)),
+            "{kind:?} {flags:?}"
+        );
+        assert!(
+            flags.contains(&Attribute::Extractable(false)),
+            "{kind:?} {flags:?}"
+        );
+        match session.get_attributes(handle, &[AttributeType::Value]) {
+            Err(_) => {}
+            Ok(attrs) => assert!(
+                !attrs.iter().any(|a| matches!(a, Attribute::Value(_))),
+                "{kind:?} key value was returned"
+            ),
+        }
+        let wrapping_key = session
+            .generate_key(
+                &Mechanism::AesKeyGen,
+                &[
+                    Attribute::Class(ObjectClass::SECRET_KEY),
+                    Attribute::KeyType(KeyType::AES),
+                    Attribute::ValueLen(32.into()),
+                    Attribute::Token(false),
+                    Attribute::Wrap(true),
+                ],
+            )
+            .unwrap();
+        assert!(
+            session
+                .wrap_key(&Mechanism::AesKeyWrapPad, wrapping_key, handle)
+                .is_err(),
+            "{kind:?} key was wrapped out of the store"
+        );
+        assert!(session
+            .update_attributes(handle, &[Attribute::Extractable(true)])
+            .is_err());
+        session.destroy_object(wrapping_key).unwrap();
+        store.destroy_secret(key).unwrap();
+    }
 }

@@ -882,8 +882,11 @@ name = "nexus-core"
 version = "0.1.0"
 dependencies = [
  "nexus-harness-control",
+ "nexus-keystore",
  "nexus-schemas",
  "nexus-security",
+ "nexus-track-link",
+ "serde_json",
 ]
 
 [[package]]
@@ -897,11 +900,13 @@ dependencies = [
  "nexus-edge-access",
  "nexus-harness-control",
  "nexus-ingest",
+ "nexus-keystore",
  "nexus-link-monitor",
  "nexus-revocation",
  "nexus-schemas",
  "nexus-security",
  "nexus-signin",
+ "nexus-track-link",
  "nexus-tracker",
  "nexus-worm-log",
  "p256",
@@ -1048,6 +1053,23 @@ dependencies = [
  "serde_json",
  "time",
  "x509-parser",
+]
+
+[[package]]
+name = "nexus-track-link"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "cryptoki",
+ "futures-util",
+ "nexus-bus",
+ "nexus-keystore",
+ "nexus-schemas",
+ "nexus-security",
+ "nexus-test-pki",
+ "nexus-worm-log",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

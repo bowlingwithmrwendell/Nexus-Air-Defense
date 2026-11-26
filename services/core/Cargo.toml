@@ -10,8 +10,13 @@ publish.workspace = true
 nexus-schemas.workspace = true
 nexus-security.workspace = true
 nexus-harness-control = { workspace = true, optional = true }
+# N-4 harness builds: receive signed, encrypted track messages; keys in the key store (E-2).
+# Production wiring comes with the core's bus loop (Feature 3).
+nexus-keystore = { path = "../../crates/keystore", optional = true }
+nexus-track-link = { path = "../../crates/track-link", optional = true }
+serde_json = { workspace = true, optional = true }
 
 [features]
 # Test-only control channel for the Python harness (F-5). OFF by default: a normal build
 # refuses `--harness` and exits, so the channel can never be switched on in the field.
-harness = ["dep:nexus-harness-control", "nexus-security/test-ca"]
+harness = ["dep:nexus-harness-control", "nexus-security/test-ca", "dep:nexus-keystore", "dep:nexus-track-link", "dep:serde_json"]

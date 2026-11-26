@@ -840,6 +840,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-aero-import"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "nexus-aero-reference",
+ "nexus-keystore",
+ "nexus-revocation",
+ "nexus-schemas",
+ "nexus-security",
+ "nexus-signin",
+ "nexus-test-pki",
+ "p256",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+]
+
+[[package]]
 name = "nexus-aero-reference"
 version = "0.1.0"
 dependencies = [

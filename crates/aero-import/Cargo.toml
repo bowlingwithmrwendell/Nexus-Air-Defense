@@ -1,0 +1,31 @@
+[package]
+name = "nexus-aero-import"
+description = "Signed, two-person import of aerodrome reference data at the core (R-2, #129; ADR-005, FR-1.4)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# A-6's signed wire form and its checks, reused (open_wire / seal_wire).
+nexus-revocation = { path = "../revocation" }
+# A-1a's card checks and card proofs, reused for the two-person import.
+nexus-signin = { path = "../signin" }
+nexus-security.workspace = true
+nexus-keystore = { path = "../keystore" }
+nexus-aero-reference = { path = "../aero-reference" }
+serde_json.workspace = true
+time.workspace = true
+# All already in the tree (A-5a, A-6): signature checks, hashing, challenges.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+sha2 = "0.10"
+getrandom = "0.3"
+
+[dev-dependencies]
+nexus-test-pki.workspace = true
+# Tests use test-CA cards, so they need the test-build switch (dev builds only).
+nexus-security = { workspace = true, features = ["test-ca"] }
+nexus-schemas.workspace = true
+# Test cards sign the import request with their own (throwaway) keys.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std", "pem", "pkcs8"] }
+getrandom = "0.3"

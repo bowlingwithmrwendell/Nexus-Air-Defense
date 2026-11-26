@@ -241,7 +241,21 @@ impl TrustStore {
     /// Checks a card certificate at `now` (Unix seconds). Returns `(principal, role)`.
     /// Also used at the edge for the isolated two-person co-sign (A-5a), so there is one
     /// card check, not two (R-2).
+    /// Checks a sign-in card: [`TrustStore::check_card_for`] with the sign-in roles
+    /// (`operator`, `supervisor`). Unchanged by R-2: no other role can sign in.
     pub fn check_card(&self, cert_der: &[u8], now: i64) -> Result<(String, String), Refusal> {
+        self.check_card_for(cert_der, now, SIGN_IN_ROLES)
+    }
+
+    /// Every card check (CA root, signature, dates, revocation list in date, not revoked,
+    /// a card and not a CA), accepting only a role in `roles`. R-2 uses it for the aerodrome
+    /// import (`data-officer` with a `supervisor` co-sign) without widening sign-in.
+    pub fn check_card_for(
+        &self,
+        cert_der: &[u8],
+        now: i64,
+        roles: &[&str],
+    ) -> Result<(String, String), Refusal> {
         check_issuer_allowed(cert_der).map_err(issuer_refusal)?;
         let (_, ca) =
             X509Certificate::from_der(&self.ca_der).map_err(|_| Refusal::CertUnreadable)?;
@@ -277,12 +291,15 @@ impl TrustStore {
             it.next().and_then(|a| a.as_str().ok()).map(str::to_string)
         };
         let role = first(&mut cert.subject().iter_organizational_unit())
-            .filter(|r| r == "operator" || r == "supervisor")
+            .filter(|r| roles.contains(&r.as_str()))
             .ok_or(Refusal::CertNoRole)?;
         let principal = first(&mut cert.subject().iter_common_name()).ok_or(Refusal::CertNoRole)?;
         Ok((principal, role))
     }
 }
+
+/// The roles that may sign in to a console (A-1a). Nothing else, whatever its card says.
+pub const SIGN_IN_ROLES: &[&str] = &["operator", "supervisor"];
 
 /// Signature algorithms accepted on card certificates. SHA-1 and anything else is refused.
 fn strong_algorithm(oid: &Oid<'_>) -> bool {

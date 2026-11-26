@@ -21,6 +21,7 @@ members = [
     "crates/tracker",
     "crates/track-link",
     "crates/console-server",
+    "crates/aero-import",
     "services/edge",
     "services/core",
     "services/signin-gateway",

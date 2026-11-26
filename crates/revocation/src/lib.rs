@@ -178,7 +178,7 @@ impl<S: ListSigner> RevocationAuthority<S> {
         let body = serde_json::to_vec(&list).map_err(|e| e.to_string())?;
         let sig = self.signer.sign(&body)?;
         self.seq = list.seq;
-        Ok(format!("{WIRE_PREFIX}.{}.{}", hex(&body), hex(&sig)).into_bytes())
+        Ok(seal_wire(WIRE_PREFIX, &body, &sig))
     }
 
     /// Number of the last list signed.
@@ -325,26 +325,7 @@ impl RevocationGuard {
     }
 
     fn check(&self, wire: &[u8], now: SystemTime) -> Result<RevocationList, ListRefusal> {
-        let text = std::str::from_utf8(wire).map_err(|_| ListRefusal::Malformed)?;
-        let mut parts = text.split('.');
-        let (prefix, body_hex, sig_hex) = match (parts.next(), parts.next(), parts.next()) {
-            (Some(p), Some(b), s) => (p, b, s.unwrap_or("")),
-            _ => return Err(ListRefusal::Malformed),
-        };
-        if prefix != WIRE_PREFIX || parts.next().is_some() {
-            return Err(ListRefusal::Malformed);
-        }
-        if sig_hex.is_empty() {
-            return Err(ListRefusal::Unsigned);
-        }
-        let body = unhex(body_hex).ok_or(ListRefusal::Malformed)?;
-        let sig = unhex(sig_hex)
-            .and_then(|s| Signature::from_slice(&s).ok())
-            .ok_or(ListRefusal::SignatureInvalid)?;
-        // Signature first: nothing in the body is trusted, or even parsed, before this.
-        self.core_key
-            .verify(&body, &sig)
-            .map_err(|_| ListRefusal::SignatureInvalid)?;
+        let body = open_wire(wire, WIRE_PREFIX, &self.core_key)?;
         let list: RevocationList =
             serde_json::from_slice(&body).map_err(|_| ListRefusal::Malformed)?;
         if let Some(held) = &self.held {
@@ -664,6 +645,36 @@ fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// The A-6 signed wire form, shared with other signed data (R-2 aerodrome bundles):
+/// `<prefix>.<hex body>.<hex r‖s ECDSA P-256 signature over SHA-256(body)>`.
+pub fn seal_wire(prefix: &str, body: &[u8], signature: &[u8]) -> Vec<u8> {
+    format!("{prefix}.{}.{}", hex(body), hex(signature)).into_bytes()
+}
+
+/// Checks the A-6 wire form and its signature, and returns the signed body. **Signature first:**
+/// nothing in the body is trusted, or even parsed, before this passes.
+pub fn open_wire(wire: &[u8], prefix: &str, key: &VerifyingKey) -> Result<Vec<u8>, ListRefusal> {
+    let text = std::str::from_utf8(wire).map_err(|_| ListRefusal::Malformed)?;
+    let mut parts = text.split('.');
+    let (got_prefix, body_hex, sig_hex) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(p), Some(b), s) => (p, b, s.unwrap_or("")),
+        _ => return Err(ListRefusal::Malformed),
+    };
+    if got_prefix != prefix || parts.next().is_some() {
+        return Err(ListRefusal::Malformed);
+    }
+    if sig_hex.is_empty() {
+        return Err(ListRefusal::Unsigned);
+    }
+    let body = unhex(body_hex).ok_or(ListRefusal::Malformed)?;
+    let sig = unhex(sig_hex)
+        .and_then(|s| Signature::from_slice(&s).ok())
+        .ok_or(ListRefusal::SignatureInvalid)?;
+    key.verify(&body, &sig)
+        .map_err(|_| ListRefusal::SignatureInvalid)?;
+    Ok(body)
 }
 
 /// Lower-case hex.

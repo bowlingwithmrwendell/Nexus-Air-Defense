@@ -53,6 +53,7 @@ pub const TEST_CA_ORGANIZATION: &str = "Nexus Air Defense TEST CA - test builds 
 pub type Error = rcgen::Error;
 
 /// A virtual card or CA: its certificate and its private key, both generated this run.
+#[derive(Clone)]
 pub struct TestCert {
     /// Short name, also used for file names: `operator`, `revoked`, …
     pub name: &'static str,

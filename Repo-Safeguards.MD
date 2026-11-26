@@ -1,6 +1,6 @@
 # Repo Safeguards (free tier)
 
-**Budget rule:** development uses free-tier tools only. GitHub Free does not enforce branch rules on a private repository, so `main` is protected by process plus four free safeguards. We revisit a paid plan only if a second person gets write access.
+**Budget rule:** development uses free-tier tools only. GitHub Free does not enforce branch rules on a private repository, so `main` is protected by process plus five free safeguards. We revisit a paid plan only if a second person gets write access.
 
 | # | Safeguard | What it does | Where |
 |---|---|---|---|
@@ -8,6 +8,7 @@
 | 2 | Local pre-push hook | Refuses `git push` straight to `main` from your machine | `.github/pre-push` |
 | 3 | Nightly audit | Checks every commit on `main` from the last 26 hours; any commit without a merged PR opens an alert issue | `.github/workflows/main-audit.yml` |
 | 4 | Code owners | Auto-requests the owner's review on every pull request | `CODEOWNERS` |
+| 5 | Named human approver (G-3, #54) | Every pull request names its **accountable approver**: a person and a code owner, never an AI tool. The `governance` check fails without one; the nightly audit flags any merge without the `approved` label or not merged by the named approver | `.github/workflows/pr-governance.yml`, `main-audit.yml` |
 
 ## CI checks on every pull request
 
@@ -15,8 +16,9 @@
 |---|---|---|
 | `simulator` | `.github/workflows/failover-tests.yml` | The Python harness (all 59 test-plan cases) passes against the simulator |
 | `rust` | `.github/workflows/rust-ci.yml` | Every Rust crate and service is formatted, lint-clean (warnings are errors), builds, passes its tests, and has no known-vulnerable dependency (`cargo audit`) |
+| `governance` | `.github/workflows/pr-governance.yml` | The pull request has the AI use section and names its accountable approver: a GitHub login that is a code owner, not a bot or AI tool (G-3) |
 
-Both must be green before a pull request is merged (Definition of Done). If the repo later moves to a plan that enforces branch rules, require exactly these two check names on `main`.
+All three must be green before a pull request is merged (Definition of Done). If the repo later moves to a plan that enforces branch rules, require exactly these three check names on `main`.
 
 Example of a pull request that must not be merged:
 
@@ -43,7 +45,19 @@ Push your branch and open a pull request instead:
   git push origin HEAD:<your-branch>
 ```
 
+## Who approves and merges (G-3)
+
+AI tools draft and open pull requests; they never approve or merge them. Each pull request names one **accountable approver** in its AI use section:
+
+```text
+- **Accountable approver:** bowlingwithmrwendell
+```
+
+That person reviews the change, adds the `approved` label, and merges it. The nightly audit checks every merge from the last 26 hours: `approved` label present, merged by a person (not a bot), and that person is the one named.
+
 ## If the audit raises an alert
+
+For "Merge without a named human approver": the code owner reviews each listed change now and records the review on its pull request.
 
 1. Open the issue "Direct commit to main detected".
 2. Review each listed commit.
@@ -68,3 +82,5 @@ Push your branch and open a pull request instead:
 
 - GitHub Free cannot physically block a push to `main` from the web or from a clone without the hook. The audit detects it within 24 hours (or at once when run by hand).
 - CODEOWNERS review is requested, not required.
+- A failed `governance` check does not block the merge button on GitHub Free; the merge would be flagged by the nightly audit within 24 hours.
+- The audit sees which GitHub account merged, not who sat at the keyboard. AI tools here act through the owner's account to open pull requests, so the rule that they never merge is kept by process (the AI use policy) and shown by the `approved` label the owner adds.

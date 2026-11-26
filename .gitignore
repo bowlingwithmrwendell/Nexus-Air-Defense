@@ -4,3 +4,4 @@
 *.key.pem
 *.cert.pem
 *.crl.pem
+__pycache__/

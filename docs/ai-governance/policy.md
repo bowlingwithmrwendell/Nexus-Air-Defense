@@ -26,13 +26,13 @@
 
 - Review every AI-assisted change against the story's acceptance criteria and write down what they checked (R-1, R-4).
 - Review code that touches crypto, authentication, tokens, certificates or keys line by line (R-2).
-- Own the outcome. The human who merges is accountable for the change, not the tool.
+- Own the outcome. The human who merges is accountable for the change, not the tool. Every pull request names that person as its **Accountable approver** (G-3): a code owner, never an AI tool. They add the `approved` label and merge.
 
 ## Disclosure
 
 | Where | What is required | Enforced by |
 |---|---|---|
-| Every pull request | The **AI use** section in [`.github/pull_request_template.md`](../../.github/pull_request_template.md) is complete: tool used, what AI produced, human reviewer, what the reviewer checked, risks touched | Definition of Done item 5 (`Phase-3-Backlog.MD`) |
+| Every pull request | The **AI use** section in [`.github/pull_request_template.md`](../../.github/pull_request_template.md) is complete: tool used, what AI produced, human reviewer, **accountable approver**, what the reviewer checked, risks touched | Definition of Done item 5 (`Phase-3-Backlog.MD`); the `governance` check (G-3) for the approver |
 | Every story created from 2026-11-17 | An **AI governance** line citing the R-numbers that apply | Definition of Ready item 6 (`Phase-3-Backlog.MD`) and the story template |
 
 ## Related

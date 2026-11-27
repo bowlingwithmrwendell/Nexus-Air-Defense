@@ -22,6 +22,8 @@ sha2 = "0.10"
 getrandom = "0.3"
 
 [dev-dependencies]
+# Ports never handed out twice; NATS start check by server name (test-only, std only).
+nexus-test-net = { path = "../test-net" }
 nexus-test-pki.workspace = true
 # R-3: push over a real mTLS NATS server (all already in the tree through nexus-bus).
 nexus-bus = { path = "../bus" }

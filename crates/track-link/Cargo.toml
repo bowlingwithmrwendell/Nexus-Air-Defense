@@ -20,6 +20,8 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 base64 = "0.22"
 
 [dev-dependencies]
+# Ports never handed out twice; NATS start check by server name (test-only, std only).
+nexus-test-net = { path = "../test-net" }
 nexus-bus = { path = "../bus" }
 nexus-test-pki.workspace = true
 cryptoki = "0.12"

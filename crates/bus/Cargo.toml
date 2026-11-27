@@ -12,6 +12,8 @@ publish.workspace = true
 async-nats = { version = "0.53", default-features = false, features = ["ring", "jetstream", "server_2_10", "server_2_11", "server_2_12"] }
 
 [dev-dependencies]
+# Ports never handed out twice; NATS start check by server name (test-only, std only).
+nexus-test-net = { path = "../test-net" }
 nexus-test-pki.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 futures-util = "0.3"

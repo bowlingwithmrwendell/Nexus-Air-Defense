@@ -23,6 +23,7 @@ members = [
     "crates/console-server",
     "crates/aero-import",
     "crates/node-health",
+    "crates/test-net",
     "services/edge",
     "services/core",
     "services/signin-gateway",

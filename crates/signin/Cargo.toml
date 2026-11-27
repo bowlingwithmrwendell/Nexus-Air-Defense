@@ -18,6 +18,8 @@ p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pem",
 getrandom = "0.3"
 
 [dev-dependencies]
+# Ports never handed out twice; NATS start check by server name (test-only, std only).
+nexus-test-net = { path = "../test-net" }
 nexus-schemas.workspace = true
 nexus-test-pki.workspace = true
 # Test cards come from the throwaway test CA (E-1), which only a test build accepts.

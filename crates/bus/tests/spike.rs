@@ -12,7 +12,6 @@
 //! | #99 leaf serves while cut, mirrors in order | `leaf_keeps_serving_while_cut_off_then_core_mirrors_in_order` |
 //! | #100 p99 latency vs 50 ms | `p99_publish_to_deliver_latency_*` |
 
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -44,11 +43,8 @@ fn server_binary() -> Option<PathBuf> {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // Never the same port twice in this test run (see nexus-test-net).
+    nexus_test_net::free_port()
 }
 
 fn write(dir: &Path, name: &str, contents: &str) -> PathBuf {
@@ -125,25 +121,20 @@ impl Cluster {
             edge_port,
         };
         c.start_hub();
-        c.leaf = Some(c.spawn("leaf.conf", edge_port));
+        c.leaf = Some(c.spawn("leaf.conf", edge_port, "edge-01"));
         c
     }
 
-    fn spawn(&self, conf: &str, port: u16) -> Child {
-        let child = Command::new(&self.bin)
+    fn spawn(&self, conf: &str, port: u16, name: &str) -> Child {
+        let mut child = Command::new(&self.bin)
             .arg("-c")
             .arg(self.dir.join(conf))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("start nats-server");
-        let t = Instant::now();
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(
-                t.elapsed() < Duration::from_secs(10),
-                "nats-server did not start ({conf})"
-            );
-            std::thread::sleep(Duration::from_millis(20));
+        if let Err(e) = nexus_test_net::wait_nats(&mut child, port, name, Duration::from_secs(10)) {
+            panic!("nats-server did not start ({conf}): {e:?}");
         }
         child
     }
@@ -155,7 +146,7 @@ impl Cluster {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        self.hub = Some(self.spawn(&conf, self.hub_port));
+        self.hub = Some(self.spawn(&conf, self.hub_port, "core-hub"));
     }
 
     /// Cuts the edge off from the core by stopping the hub (as a backhaul loss looks to the leaf).

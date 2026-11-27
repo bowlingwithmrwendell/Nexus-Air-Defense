@@ -361,16 +361,13 @@ fn over_the_bus_after_a_cut() {
             key: dir.join(format!("{name}.key.pem")),
         });
     }
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = nexus_test_net::free_port();
+    let name = nexus_test_net::unique_name("nad");
     let d = dir.display();
     std::fs::write(
         dir.join("server.conf"),
         format!(
-            "listen: 127.0.0.1:{port}\ntls {{ cert_file: \"{d}/server.cert.pem\", key_file: \
+            "server_name: {name}\nlisten: 127.0.0.1:{port}\ntls {{ cert_file: \"{d}/server.cert.pem\", key_file: \
              \"{d}/server.key.pem\", ca_file: \"{d}/ca.cert.pem\", verify: true, timeout: 2 }}\n"
         ),
     )
@@ -382,10 +379,9 @@ fn over_the_bus_after_a_cut() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let t = std::time::Instant::now();
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(t.elapsed() < Duration::from_secs(10));
-        std::thread::sleep(Duration::from_millis(20));
+    if let Err(e) = nexus_test_net::wait_nats(&mut server, port, &name, Duration::from_secs(10)) {
+        let _ = server.kill();
+        panic!("nats-server did not start: {e:?}");
     }
     let url = format!("tls://127.0.0.1:{port}");
     let subj = subject("EDGE-US-SW-04");

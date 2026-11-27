@@ -12,10 +12,9 @@
 //!
 //! Needs `nats-server` (CI installs a pinned release); missing in CI is a failure.
 
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use nexus_bus::async_nats::{self, jetstream};
 
@@ -59,16 +58,13 @@ impl Drop for Server {
 
 impl Server {
     fn start(bin: &PathBuf) -> Self {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = nexus_test_net::free_port();
+        let name = nexus_test_net::unique_name("nad");
         let dir = std::env::temp_dir().join(format!("nad-e5-{}-{port}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // Throwaway passwords for a throwaway local server; nothing real.
         let conf = format!(
-            "listen: 127.0.0.1:{port}\njetstream {{ store_dir: \"{}\" }}\n\
+            "server_name: {name}\nlisten: 127.0.0.1:{port}\njetstream {{ store_dir: \"{}\" }}\n\
              accounts {{ AUDIT: {{ jetstream: enabled, users: [\n\
                {{ user: writer, password: w, permissions: {{ publish: {{ allow: [\">\"], deny: [\"$JS.API.STREAM.DELETE.>\", \"$JS.API.STREAM.PURGE.>\", \"$JS.API.STREAM.MSG.DELETE.>\", \"$JS.API.STREAM.UPDATE.>\"] }} }} }},\n\
                {{ user: admin, password: a }}\n\
@@ -77,20 +73,17 @@ impl Server {
         );
         let path = dir.join("worm.conf");
         std::fs::write(&path, conf).unwrap();
-        let child = Command::new(bin)
+        let mut child = Command::new(bin)
             .arg("-c")
             .arg(&path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("start nats-server");
-        let t = Instant::now();
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(
-                t.elapsed() < Duration::from_secs(10),
-                "nats-server did not start"
-            );
-            std::thread::sleep(Duration::from_millis(20));
+        if let Err(e) = nexus_test_net::wait_nats(&mut child, port, &name, Duration::from_secs(10))
+        {
+            let _ = child.kill();
+            panic!("nats-server did not start: {e:?}");
         }
         Self { child, dir, port }
     }

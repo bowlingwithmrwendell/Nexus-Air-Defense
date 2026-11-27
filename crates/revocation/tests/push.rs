@@ -21,7 +21,6 @@
 //! | #103 load test, evidence saved | `revocation_lands_within_1_s_while_telemetry_saturates_*` |
 //! | #104 acknowledgement; missing ack → P1 | `revocation_reaches_*`, `edge_that_never_acknowledges_*` |
 
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -63,11 +62,8 @@ fn server_binary() -> Option<PathBuf> {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // Never the same port twice in this test run (see nexus-test-net).
+    nexus_test_net::free_port()
 }
 
 fn write(dir: &Path, name: &str, contents: &str) -> PathBuf {
@@ -170,27 +166,24 @@ impl Cluster {
                 remote("TEL", "link_tel"),
             ),
         );
-        let spawn = |conf: &str, port: u16| {
+        let spawn = |conf: &str, port: u16, name: &str| {
             let log = std::fs::File::create(dir.join(format!("{conf}.log"))).unwrap();
-            let child = Command::new(bin)
+            let mut child = Command::new(bin)
                 .arg("-c")
                 .arg(dir.join(conf))
                 .stdout(Stdio::null())
                 .stderr(log)
                 .spawn()
                 .expect("start nats-server");
-            let t = Instant::now();
-            while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-                assert!(
-                    t.elapsed() < Duration::from_secs(10),
-                    "nats-server did not start ({conf})"
-                );
-                std::thread::sleep(Duration::from_millis(20));
+            if let Err(e) =
+                nexus_test_net::wait_nats(&mut child, port, name, Duration::from_secs(10))
+            {
+                panic!("nats-server did not start ({conf}): {e:?}");
             }
             child
         };
-        let hub = spawn("hub.conf", hub_port);
-        let leaf = spawn("leaf.conf", edge_port);
+        let hub = spawn("hub.conf", hub_port, "core-hub");
+        let leaf = spawn("leaf.conf", edge_port, "edge-01");
         Self {
             dir,
             hub,

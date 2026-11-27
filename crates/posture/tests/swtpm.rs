@@ -6,7 +6,6 @@
 //! Needs `swtpm` and `tpm2-tools` (CI installs both). Locally without them the tests print a
 //! skip line; **in CI (`CI=true`) missing tools are a failure, never a silent skip.**
 
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -36,21 +35,13 @@ fn tools_present() -> bool {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // Never the same port twice in this test run (see nexus-test-net).
+    nexus_test_net::free_port()
 }
 
 /// The swtpm TCTI always uses `port` for commands and `port + 1` for control.
 fn free_port_pair() -> (u16, u16) {
-    loop {
-        let p = free_port();
-        if p < u16::MAX && TcpListener::bind(("127.0.0.1", p + 1)).is_ok() {
-            return (p, p + 1);
-        }
-    }
+    nexus_test_net::free_port_pair()
 }
 
 /// One running swtpm with an enrolled attestation key. Stopped when dropped.

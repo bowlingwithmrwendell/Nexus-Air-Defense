@@ -11,11 +11,10 @@
 //! | core refuses and audits bad signature, bad tag, replay, unknown edge | `every_bad_message_is_refused_and_audited` and the time/replay tests |
 //! | no key in a log or a message | `no_key_appears_in_an_envelope_an_audit_or_debug_output` |
 
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -473,11 +472,8 @@ fn nats_server() -> Option<PathBuf> {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // Never the same port twice in this test run (see nexus-test-net).
+    nexus_test_net::free_port()
 }
 
 fn write(dir: &Path, name: &str, contents: &str) -> PathBuf {
@@ -528,31 +524,28 @@ fn over_the_mtls_bus_good_tracks_arrive_and_tampered_ones_are_refused() {
     })
     .collect();
     let port = free_port();
+    let name = nexus_test_net::unique_name("nad-n4");
     let d = dir.display();
     let conf = write(
         &dir,
         "server.conf",
         &format!(
-            "listen: 127.0.0.1:{port}\ntls {{ cert_file: \"{d}/server.cert.pem\", key_file: \
+            "server_name: {name}\nlisten: 127.0.0.1:{port}\ntls {{ cert_file: \"{d}/server.cert.pem\", key_file: \
              \"{d}/server.key.pem\", ca_file: \"{}\", verify: true, timeout: 2 }}\n",
             ca.display()
         ),
     );
-    let child = Command::new(&bin)
+    let mut child = Command::new(&bin)
         .arg("-c")
         .arg(&conf)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    let up = nexus_test_net::wait_nats(&mut child, port, &name, Duration::from_secs(10));
     let _server = Server(child, dir.clone());
-    let started = Instant::now();
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "nats-server did not start"
-        );
-        std::thread::sleep(Duration::from_millis(20));
+    if let Err(e) = up {
+        panic!("nats-server did not start: {e:?}");
     }
 
     let rt = tokio::runtime::Runtime::new().unwrap();

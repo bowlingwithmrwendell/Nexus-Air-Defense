@@ -1,0 +1,10 @@
+[package]
+name = "nexus-test-net"
+description = "Test-only helpers: local ports that are never handed out twice, and a NATS start check that knows which server answered"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Standard library only. Used as a dev-dependency; never part of a shipped binary.
+[dependencies]

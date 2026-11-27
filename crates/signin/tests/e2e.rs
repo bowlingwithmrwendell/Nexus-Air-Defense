@@ -7,7 +7,6 @@
 
 mod common;
 
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -61,16 +60,8 @@ struct Swtpm {
 
 impl Swtpm {
     fn start() -> Self {
-        let port = loop {
-            let p = TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            if p < u16::MAX && TcpListener::bind(("127.0.0.1", p + 1)).is_ok() {
-                break p;
-            }
-        };
+        // Never the same pair twice in this test run (see nexus-test-net).
+        let (port, _ctrl) = nexus_test_net::free_port_pair();
         let dir = std::env::temp_dir().join(format!("nad-a1a-swtpm-{}-{port}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let child = Command::new("swtpm")

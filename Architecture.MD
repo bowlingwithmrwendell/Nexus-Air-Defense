@@ -76,11 +76,11 @@ Nexus Air Defense ships with the strictest access rules. Logins are never cached
 
 A null value means the sensors have not reported it; the system never fills it with an estimate or a default. Version 2 replaces version 1 (Product Owner, 2026-11-25).
 
-### 3.2 Node Health & Telemetry Schema (system.health.v1)
+### 3.2 Node Health & Telemetry Schema (system.health.v2)
 
 ```json
 {
-  "schema_version": "1.0.0",
+  "schema_version": "2.0.0",
   "timestamp_utc": "2026-11-14T12:30:00.000Z",
   "node_id": "string",
   "region": "string",
@@ -88,13 +88,16 @@ A null value means the sensors have not reported it; the system never fills it w
   "metrics": {
     "cpu_utilization_pct": "float32",
     "memory_utilization_pct": "float32",
+    "thermal_c": "float32 (hottest sensor, °C) or null when the node has no thermal sensor",
     "packet_loss_pct": "float32",
-    "backhaul_latency_ms": "float32",
+    "backhaul_latency_ms": "float32 or null while the backhaul is down",
     "hsm_attestation_valid": "boolean"
   },
-  "predicted_failure_probability_1h": "float32 (0.0 - 1.0)"
+  "predicted_failure_probability_1h": "float32 (0.0 - 1.0) or null until the FR-2.2 predictor runs"
 }
 ```
+
+A null value means it was not measured or not predicted; the node never fills it with an estimate or a default. Version 2 replaces version 1 for periodic health reports (Product Owner, 2026-11-26).
 
 ### 3.3 Security & Zero-Trust Audit Event Schema (security.audit.v1)
 

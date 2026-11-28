@@ -174,6 +174,38 @@ pub struct Ingest {
 }
 
 impl Ingest {
+    /// N-8: each sensor's liveness (last good report, silent or not) and the start time, for
+    /// a standby joining a running primary. Counters are statistics and start again.
+    pub fn liveness(&self) -> (u64, Vec<(SensorId, Option<u64>, bool)>) {
+        let v = self
+            .sensors
+            .iter()
+            .map(|(id, st)| (*id, st.last_good_ms, st.silent))
+            .collect();
+        (self.started_ms, v)
+    }
+
+    /// N-8: sets what [`Ingest::liveness`] gave. Refused if it names a sensor this edge does
+    /// not have, or leaves one out (the two hosts of a site have the same sensors).
+    pub fn set_liveness(
+        &mut self,
+        started_ms: u64,
+        v: &[(SensorId, Option<u64>, bool)],
+    ) -> Result<(), String> {
+        if v.len() != self.sensors.len()
+            || v.iter().any(|(id, _, _)| !self.sensors.contains_key(id))
+        {
+            return Err("sensor list differs from this edge's".into());
+        }
+        for (id, last, silent) in v {
+            let st = self.sensors.get_mut(id).expect("checked above");
+            st.last_good_ms = *last;
+            st.silent = *silent;
+        }
+        self.started_ms = started_ms;
+        Ok(())
+    }
+
     /// `started_ms` is the edge time ingest starts: a sensor never heard from is reported
     /// silent `SILENCE_MS` after that.
     pub fn new(sensors: Vec<Sensor>, started_ms: u64) -> Self {

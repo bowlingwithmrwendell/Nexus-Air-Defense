@@ -640,6 +640,7 @@ impl nexus_harness_control::Service for Svc {
                 | "fail_attestation"
                 | "restore_attestation"
                 | "last_heartbeat_wire"
+                | "degrade"
         ) {
             let Some(c) = &self.cluster else {
                 return Some(Err("cluster not started: run cluster_start first".into()));
@@ -648,6 +649,26 @@ impl nexus_harness_control::Service for Svc {
                 Ok(c.status())
             } else {
                 c.fault(op, req)
+            });
+        }
+        // N-8: re-admission of a fenced host, a person's step in three parts.
+        if matches!(op, "readmit_check" | "join_as_standby" | "accept_standby") {
+            let Some(c) = &self.cluster else {
+                return Some(Err("cluster not started: run cluster_start first".into()));
+            };
+            let by = req
+                .get("by")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if by.is_empty() {
+                return Some(Err(
+                    "by (the person re-admitting the host) is required".into()
+                ));
+            }
+            return Some(match op {
+                "readmit_check" => Ok(c.readmit_check(by)),
+                "join_as_standby" => c.join_as_standby(req),
+                _ => c.accept_standby(req),
             });
         }
         // N-7: only the primary holding the virtual IP takes sensor input. The others refuse,
@@ -1797,6 +1818,37 @@ mod link {
             }
             up
         });
+    }
+
+    /// N-8: a health report now, outside the regular interval, with `status` (the site lost a
+    /// host, or has none healthy): the core hears it as soon as the link allows.
+    pub fn report_health(s: &mut Shared, now_ms: u64, status: &str) {
+        let connected = s.link.connected && !s.probe_paused;
+        match (s.health.sampler.cpu_pct(), s.health.sampler.memory_pct()) {
+            (Some(cpu), Some(mem)) => {
+                let reading = nexus_node_health::Reading {
+                    cpu_utilization_pct: cpu,
+                    memory_utilization_pct: mem,
+                    thermal_c: s.health.sampler.thermal_c(),
+                    packet_loss_pct: if connected { s.link.loss_pct } else { 100.0 },
+                    backhaul_latency_ms: connected.then_some(s.link.latency_ms),
+                    hsm_attestation_valid: false,
+                };
+                let msg = nexus_node_health::health_v2(
+                    EDGE_NODE_ID,
+                    REGION,
+                    &utc_now(),
+                    status,
+                    &reading,
+                );
+                s.health.outbox.record(msg);
+                s.events
+                    .push(json!({"kind": "health_reported", "t_ms": now_ms, "status": status}));
+            }
+            _ => s
+                .events
+                .push(json!({"kind": "health_sample_failed", "t_ms": now_ms})),
+        }
     }
 
     /// C-2: how often the tracker's thread hands the display a new air picture (20 Hz).

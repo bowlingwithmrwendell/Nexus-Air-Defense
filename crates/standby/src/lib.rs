@@ -18,8 +18,11 @@ use std::path::{Path, PathBuf};
 pub const TAG_LEN: usize = 48;
 const HB_MAGIC: &[u8; 4] = b"NHB1";
 const REP_MAGIC: &[u8; 4] = b"NRP1";
-/// Longest replication frame accepted (an ASTERIX block is at most 65,535 bytes).
-pub const MAX_FRAME: usize = 70_000;
+/// Longest replication frame accepted: a state snapshot (N-8) of up to 7,500 tracks fits.
+/// Blocks and ticks are much smaller (an ASTERIX block is at most 65,535 bytes).
+pub const MAX_FRAME: usize = 16 << 20;
+/// Longest block frame accepted.
+pub const MAX_BLOCK: usize = 70_000;
 /// Longest node name in a heartbeat.
 pub const MAX_NODE: usize = 64;
 
@@ -303,6 +306,9 @@ pub enum Op {
     Block { now_ms: u64, bytes: Vec<u8> },
     /// A tracker/ingest tick at `now_ms` (stale and dropped tracks, sensor silence).
     Tick { now_ms: u64 },
+    /// N-8: the primary's whole state at `now_ms`, always the first frame of a stream, so a
+    /// standby can join a primary that is already running (re-admission).
+    Snapshot { now_ms: u64, bytes: Vec<u8> },
 }
 
 /// Why a replication frame was refused. The stream stops there: a standby never applies a
@@ -352,7 +358,11 @@ pub fn frame(seq: u64, op: &Op, mac: &dyn Mac) -> Result<Vec<u8>, String> {
     let (kind, now, data): (u8, u64, &[u8]) = match op {
         Op::Block { now_ms, bytes } => (1, *now_ms, bytes),
         Op::Tick { now_ms } => (2, *now_ms, &[]),
+        Op::Snapshot { now_ms, bytes } => (3, *now_ms, bytes),
     };
+    if kind == 1 && data.len() > MAX_BLOCK {
+        return Err(format!("block of {} bytes exceeds {MAX_BLOCK}", data.len()));
+    }
     let mut body = Vec::with_capacity(4 + 8 + 1 + 8 + data.len());
     body.extend_from_slice(REP_MAGIC);
     body.extend_from_slice(&seq.to_be_bytes());
@@ -416,11 +426,16 @@ impl FrameReader {
         }
         let now_ms = u64::from_be_bytes(body[13..21].try_into().unwrap());
         let op = match body[12] {
-            1 => Op::Block {
+            1 if body.len() - 21 <= MAX_BLOCK => Op::Block {
                 now_ms,
                 bytes: body[21..].to_vec(),
             },
             2 if body.len() == 21 => Op::Tick { now_ms },
+            // A snapshot only ever opens a stream.
+            3 if seq == 1 => Op::Snapshot {
+                now_ms,
+                bytes: body[21..].to_vec(),
+            },
             _ => return Err(FrameError::Malformed),
         };
         self.applied = seq;
@@ -435,9 +450,29 @@ impl FrameReader {
 /// The site's virtual IP. Claiming it is like a gratuitous ARP: the last host to claim it is
 /// the one the network sends to. In the harness it is a file both hosts can reach, replaced
 /// atomically; on staging it is the real address (keepalived / BMC).
+///
+/// N-8: a fenced host cannot claim it, as a switch port shut by the fence carries nothing.
+/// The fence list (`fenced/<host>` next to the address file) is written only by the BMC.
 #[derive(Debug, Clone)]
 pub struct Vip {
     path: PathBuf,
+}
+
+/// Why a claim was refused.
+#[derive(Debug)]
+pub enum ClaimError {
+    /// This host is fenced: it returns only through a person's re-admission step.
+    Fenced,
+    Io(io::Error),
+}
+
+impl std::fmt::Display for ClaimError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClaimError::Fenced => write!(f, "host is fenced"),
+            ClaimError::Io(e) => write!(f, "{e}"),
+        }
+    }
 }
 
 impl Vip {
@@ -447,8 +482,29 @@ impl Vip {
         }
     }
 
+    /// The fence list's directory, beside the address file.
+    pub fn fence_dir(&self) -> PathBuf {
+        self.path.with_file_name("fenced")
+    }
+
+    /// Is `node` fenced? An unreadable fence list counts as fenced (fail closed).
+    pub fn fenced(&self, node: &str) -> bool {
+        match std::fs::metadata(self.fence_dir().join(node)) {
+            Ok(_) => true,
+            Err(e) => e.kind() != io::ErrorKind::NotFound,
+        }
+    }
+
     /// Takes the address for `node` (atomic: readers see the old owner or the new one).
-    pub fn claim(&self, node: &str) -> io::Result<()> {
+    /// Refused for a fenced host.
+    pub fn claim(&self, node: &str) -> Result<(), ClaimError> {
+        if self.fenced(node) {
+            return Err(ClaimError::Fenced);
+        }
+        self.claim_unfenced(node).map_err(ClaimError::Io)
+    }
+
+    fn claim_unfenced(&self, node: &str) -> io::Result<()> {
         let tmp = self.path.with_extension(format!("{node}.tmp"));
         std::fs::write(&tmp, node.as_bytes())?;
         std::fs::rename(&tmp, &self.path)

@@ -38,6 +38,8 @@
 //!
 //! Pure logic with the time passed in: islanding never stops tracking (Design Principle 3).
 
+mod snapshot;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexus_asterix::geo;

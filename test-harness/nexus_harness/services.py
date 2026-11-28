@@ -279,6 +279,30 @@ class ServicesTarget(Target):
     def buffer_status(self) -> dict:
         return self._need("nexus-edge", "track_buffer").call("buffer_status")
 
+    # ---- N-6: chronological replay on rejoin (the harness carries it, as the bus will) -----
+    def replay_batch(self, max_records: int = 100) -> dict:
+        r = self._need("nexus-edge", "track_buffer").call("replay_batch", max=max_records)
+        self._pull_events()
+        return r
+
+    def replay_ack(self, through: int) -> dict:
+        r = self._need("nexus-edge", "track_buffer").call("replay_ack", through=through)
+        self._pull_events()
+        return r
+
+    def replay_to_core(self, max_records: int = 100, batches: int = 1_000) -> list[dict]:
+        """Replays everything pending: each envelope to the core, then the core's answers
+        confirmed back to the edge. Returns the core's answer for every record sent."""
+        answers: list[dict] = []
+        for _ in range(batches):
+            b = self.replay_batch(max_records)
+            if not b["ready"] or not b["envelopes"]:
+                break
+            for e in b["envelopes"]:
+                answers.append({"seq": e["seq"], **self.core_receive(e["envelope"])})
+            self.replay_ack(b["envelopes"][-1]["seq"])
+        return answers
+
     def seal_track(self, track_id: int) -> dict:
         """The edge's message for one track: {"subject", "envelope"} as it would go on the bus."""
         return self._need("nexus-edge", "track_link").call("seal_track", id=track_id)

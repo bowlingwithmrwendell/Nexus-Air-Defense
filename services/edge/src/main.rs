@@ -99,8 +99,16 @@ mod buffer {
     /// A write failure raises at most one Warning a minute (every failure is still logged).
     pub const FAIL_ALERT_EVERY_MS: u64 = 60_000;
 
-    #[derive(Debug, Default)]
+    /// The buffer, shared by the buffer thread (appends) and N-6 replay (reads and confirms).
+    /// Its own lock: neither ever holds the tracking lock while touching the disk.
+    pub type BufRing = Arc<Mutex<Ring<StoreSealer>>>;
+
+    #[derive(Default)]
     pub struct Status {
+        pub ring: Option<BufRing>,
+        /// N-6: a replay is under way (announced) and how many records it has delivered.
+        pub replaying: bool,
+        pub replayed: u64,
         pub running: bool,
         pub sizing: Option<Sizing>,
         pub capacity: u64,
@@ -110,7 +118,7 @@ mod buffer {
     }
 
     /// The buffer key never leaves the key store; the store is shared with N-4 sealing.
-    struct StoreSealer {
+    pub struct StoreSealer {
         store: LinkStore,
         key: SecretKey,
     }
@@ -157,6 +165,108 @@ mod buffer {
                "record_bytes": z.record_bytes(), "capacity_bytes": capacity})
     }
 
+    /// N-6: the next records the core has not confirmed, oldest first, as the envelopes the
+    /// core would have received. Only after rejoin **and** once the core's revocation list has
+    /// been applied (A-7a order); otherwise nothing, with the reason.
+    pub fn replay_batch(
+        shared: &Arc<Mutex<link::Shared>>,
+        status: &Arc<Mutex<Status>>,
+        max: usize,
+    ) -> Result<Value, String> {
+        let (ready, reason, now) = {
+            let s = shared.lock().unwrap();
+            let isolated = s.monitor.status().as_str() == "ISOLATED";
+            // A-7a's rule, kept in one place: connected, and revocations applied since rejoining.
+            let reason = if isolated {
+                Some("ISOLATED")
+            } else if !s.sessions.may_replay() {
+                Some("REVOCATIONS_PENDING")
+            } else {
+                None
+            };
+            (reason.is_none(), reason, link::now_ms(&s))
+        };
+        if !ready {
+            return Ok(json!({"ready": false, "reason": reason, "envelopes": []}));
+        }
+        let ring = status
+            .lock()
+            .unwrap()
+            .ring
+            .clone()
+            .ok_or("buffer not started")?;
+        let (records, bad, pending) = {
+            let r = ring.lock().unwrap();
+            let (records, bad) = r.pending(max).map_err(|e| e.to_string())?;
+            (records, bad, r.stats().pending)
+        };
+        let mut events = Vec::new();
+        if bad > 0 {
+            events.push(json!({"kind": "replay_record_unreadable", "t_ms": now, "records": bad}));
+            events.push(json!({"kind": "alert", "t_ms": now, "level": "WARNING",
+                "message": format!("{} buffered record unreadable during replay; later records in \
+                    that segment are held back", link::EDGE_NODE_ID)}));
+        }
+        let mut envelopes = Vec::new();
+        for rec in &records {
+            match serde_json::from_slice::<Value>(&rec.payload) {
+                Ok(env) => envelopes.push(json!({"seq": rec.seq, "ts_ms": rec.ts_ms,
+                    "subject": nexus_track_link::subject(link::EDGE_NODE_ID), "envelope": env})),
+                // Stored by this edge, opened with its key: should never happen. Sent as it is
+                // so the core refuses and audits it; never skipped silently.
+                Err(_) => envelopes.push(json!({"seq": rec.seq, "ts_ms": rec.ts_ms,
+                    "subject": nexus_track_link::subject(link::EDGE_NODE_ID),
+                    "envelope": String::from_utf8_lossy(&rec.payload)})),
+            }
+        }
+        {
+            let mut st = status.lock().unwrap();
+            if !st.replaying && !records.is_empty() {
+                st.replaying = true;
+                st.replayed = 0;
+                events.push(
+                    json!({"kind": "replay_started", "t_ms": now, "pending": pending,
+                    "from_seq": records[0].seq}),
+                );
+            }
+        }
+        if !events.is_empty() {
+            shared.lock().unwrap().events.extend(events);
+        }
+        Ok(json!({"ready": true, "envelopes": envelopes, "pending": pending}))
+    }
+
+    /// N-6: the core has answered for every record up to `through` (accepted, or refused and
+    /// audited at the core). Those records are released; when none are left, replay is done.
+    pub fn replay_ack(
+        shared: &Arc<Mutex<link::Shared>>,
+        status: &Arc<Mutex<Status>>,
+        through: u64,
+    ) -> Result<Value, String> {
+        let ring = status
+            .lock()
+            .unwrap()
+            .ring
+            .clone()
+            .ok_or("buffer not started")?;
+        let (released, pending) = {
+            let mut r = ring.lock().unwrap();
+            let released = r.ack_through(through).map_err(|e| e.to_string())?;
+            (released, r.stats().pending)
+        };
+        let mut st = status.lock().unwrap();
+        st.replayed += released;
+        st.stats = Some(ring.lock().unwrap().stats());
+        if st.replaying && pending == 0 {
+            st.replaying = false;
+            let mut s = shared.lock().unwrap();
+            let now = link::now_ms(&s);
+            s.events.push(json!({"kind": "replay_complete", "t_ms": now,
+                "records": st.replayed, "through_seq": through}));
+        }
+        Ok(json!({"released": released, "pending": pending}))
+    }
+
     pub fn status_json(st: &Status) -> Value {
         let s = st.stats;
         json!({
@@ -165,6 +275,8 @@ mod buffer {
             "records": s.map(|s| s.records), "bytes": s.map(|s| s.bytes),
             "oldest_ms": s.and_then(|s| s.oldest_ms), "newest_ms": s.and_then(|s| s.newest_ms),
             "dropped_records": s.map(|s| s.dropped_records),
+            "pending": s.map(|s| s.pending), "acked": s.and_then(|s| s.acked),
+            "replaying": st.replaying,
             "stored": st.stored,
             "last_error": st.last_error,
         })
@@ -209,14 +321,16 @@ mod buffer {
             store: store.clone(),
             key,
         };
-        let (mut ring, report) =
+        let (ring, report) =
             Ring::open(std::path::Path::new(&dir), capacity, sealer).map_err(|e| e.to_string())?;
+        let ring: BufRing = Arc::new(Mutex::new(ring));
         {
             let mut st = status.lock().unwrap();
+            st.ring = Some(ring.clone());
             st.running = true;
             st.sizing = Some(size);
             st.capacity = capacity;
-            st.stats = Some(ring.stats());
+            st.stats = Some(ring.lock().unwrap().stats());
         }
         {
             let mut s = shared.lock().unwrap();
@@ -266,6 +380,8 @@ mod buffer {
                     };
                     let result = match sealed {
                         Ok(env) => ring
+                            .lock()
+                            .unwrap()
                             .append(now, &serde_json::to_vec(&env).unwrap_or_default())
                             .map_err(|e| e.to_string()),
                         Err(e) => Err(format!("track message could not be sealed: {e}")),
@@ -301,7 +417,7 @@ mod buffer {
                 }
                 {
                     let mut st = status.lock().unwrap();
-                    st.stats = Some(ring.stats());
+                    st.stats = Some(ring.lock().unwrap().stats());
                     st.stored += stored;
                     if error.is_some() {
                         st.last_error = error;
@@ -449,6 +565,21 @@ impl nexus_harness_control::Service for Svc {
                 generate,
                 self.buffer.clone(),
             ));
+        }
+        // N-6: replay through the harness, standing in for the bus (WIRE-1): the harness hands
+        // each envelope to the core and reports how far the core has answered.
+        if op == "replay_batch" {
+            let max = req
+                .get("max")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(100) as usize;
+            return Some(buffer::replay_batch(&self.shared, &self.buffer, max));
+        }
+        if op == "replay_ack" {
+            let Some(through) = req.get("through").and_then(serde_json::Value::as_u64) else {
+                return Some(Err("through is required".into()));
+            };
+            return Some(buffer::replay_ack(&self.shared, &self.buffer, through));
         }
         if op == "buffer_status" {
             return Some(Ok(buffer::status_json(&self.buffer.lock().unwrap())));

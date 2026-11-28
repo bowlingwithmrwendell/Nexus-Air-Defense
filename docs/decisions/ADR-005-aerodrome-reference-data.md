@@ -95,3 +95,26 @@ Use in FR-2.1 incursion detection is sized with the FR-2.1 stories, which do not
 - [x] **5. Stories R-1 to R-6:** create in the backlog as sized (23 pts)
 
 > **Record note (2026-11-24):** this ADR merged on 2026-11-23 (#122) before review. The Product Owner decided on 2026-11-24 by accepting the recommended defaults.
+
+## R-5 as built (2026-11-28, #132)
+
+How the IATA display label is joined (`crates/aero-reference/src/iata.rs`, `nasr-bundle --iata`):
+
+| Case | What happens |
+|---|---|
+| One OurAirports row matches the field by ICAO, or by LID in the same country | `iata_label` = its IATA code |
+| The matching rows give different codes | No label; reported as a conflict, with the OurAirports lines |
+| One code would label two fields | Neither gets it; reported |
+| A code that is not 3 letters or digits | Ignored; reported |
+| A US code that matches no field | Reported (US only: NASR lists only some fields abroad, so foreign codes would be noise) |
+
+A label problem never holds back the register. Only the label is left off, and every case is listed for a person to check before signing (R-2).
+
+The bundle records where the labels came from in `labels_source`, with `"use": "DISPLAY_ONLY"`. Each record carries `iata_label`, which is null when there is none.
+
+The key stays the FAA LID. A test confirms that no code outside the register builder reads the label.
+
+Measured against the 2026-10-01 cycle:
+- 2,158 of 19,427 fields labelled
+- 0 conflicts
+- 20 US codes matched no field (closed or unlisted strips and seaplane bases)

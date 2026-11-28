@@ -6,6 +6,8 @@
 //! no bundle while any problem is open.** A register with a missing or shifted airfield is worse
 //! than no new register, because the last good cycle stays in use (ADR-005 section 5).
 
+pub mod iata;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
@@ -54,6 +56,9 @@ pub struct Aerodrome {
     pub longitude_deg: f64,
     pub datum: &'static str,
     pub elevation_ft: f64,
+    /// R-5: the IATA code, for display next to the field only. Never a key, never used to
+    /// find a field or in any safety logic (ADR-005). From OurAirports; null when it has none.
+    pub iata_label: Option<String>,
 }
 
 /// What is wrong with one row.
@@ -144,9 +149,20 @@ pub struct Bundle {
     pub source: Source,
     pub record_count: usize,
     pub records: Vec<Aerodrome>,
+    /// R-5: where the IATA display labels came from, if they were joined.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels_source: Option<iata::LabelsSource>,
 }
 
 impl Bundle {
+    /// R-5: puts IATA display labels on the records (OurAirports `airports.csv`), records
+    /// where they came from, and returns what the join could not do.
+    pub fn add_iata_labels(&mut self, rows: &[iata::Row], sha256: &str) -> iata::Report {
+        let report = iata::join(&mut self.records, rows, sha256);
+        self.labels_source = Some(report.source());
+        report
+    }
+
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("bundle serialises")
     }
@@ -186,6 +202,7 @@ impl Reading {
             },
             record_count: records.len(),
             records,
+            labels_source: None,
         })
     }
 
@@ -472,6 +489,7 @@ fn parse_row<'a>(get: &dyn Fn(&str) -> Result<&'a str, String>) -> Result<Aerodr
         longitude_deg: lon,
         datum: "NAD83",
         elevation_ft,
+        iata_label: None,
     })
 }
 

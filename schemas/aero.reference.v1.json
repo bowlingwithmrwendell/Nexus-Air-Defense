@@ -21,6 +21,19 @@
         "licence": {"const": "Public domain (FAA digital products)"}
       }
     },
+    "labels_source": {
+      "type": "object",
+      "description": "R-5: where the IATA display labels came from; absent when none were joined",
+      "required": ["publication", "file", "sha256", "licence", "use"],
+      "additionalProperties": false,
+      "properties": {
+        "publication": {"const": "OurAirports"},
+        "file": {"const": "airports.csv"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "licence": {"const": "Public domain (OurAirports); no guarantee of accuracy"},
+        "use": {"const": "DISPLAY_ONLY"}
+      }
+    },
     "record_count": {"type": "integer", "minimum": 1},
     "records": {
       "type": "array",
@@ -28,7 +41,8 @@
       "items": {
         "type": "object",
         "required": ["lid", "icao", "name", "city", "state", "country", "facility_type", "ownership",
-                     "military", "status", "latitude_deg", "longitude_deg", "datum", "elevation_ft"],
+                     "military", "status", "latitude_deg", "longitude_deg", "datum", "elevation_ft",
+                     "iata_label"],
         "additionalProperties": false,
         "properties": {
           "lid": {"type": "string", "pattern": "^[A-Z0-9]{3,4}$", "description": "FAA location identifier: the primary key"},
@@ -44,7 +58,8 @@
           "latitude_deg": {"type": "number", "minimum": -90, "maximum": 90},
           "longitude_deg": {"type": "number", "minimum": -180, "maximum": 180},
           "datum": {"const": "NAD83"},
-          "elevation_ft": {"type": "number", "minimum": -1500, "maximum": 30000}
+          "elevation_ft": {"type": "number", "minimum": -1500, "maximum": 30000},
+          "iata_label": {"type": ["string", "null"], "pattern": "^[A-Z0-9]{3}$", "description": "R-5: IATA code for display next to the field only. Never a key, never used to find a field or in safety logic (ADR-005)"}
         }
       }
     }

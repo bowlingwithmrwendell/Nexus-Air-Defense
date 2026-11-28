@@ -16,6 +16,12 @@
 //! segment is reported with its time range. A write error is returned to the caller, which logs
 //! and alerts; tracking never waits on the buffer.
 //!
+//! **Replay (N-6, #208).** [`Ring::pending`] hands out the records the core has not yet
+//! confirmed, oldest first; [`Ring::ack_through`] records the core's confirmation in a small
+//! `acked` file (written whole and renamed into place) and deletes segments that are wholly
+//! confirmed. After a restart, replay resumes after the last confirmed record: nothing is sent
+//! twice from the edge's side, nothing is skipped.
+//!
 //! **Torn tails.** Records are flushed but not synced one by one, so a power cut can lose the
 //! last few. On open, a record that is cut short or fails its check ends that segment: it is
 //! truncated there and counted in [`OpenReport`], never returned.
@@ -28,6 +34,8 @@ use std::path::{Path, PathBuf};
 use nexus_keystore::{KeyStore, KeyStoreError, SecretKey};
 
 const MAGIC: &[u8; 8] = b"NADBUF01";
+/// N-6: the last sequence number the core has confirmed (8 bytes, big-endian).
+const ACKED_FILE: &str = "acked";
 /// Bytes of clear framing per record: length (4) and sequence number (8).
 const FRAME: u64 = 12;
 /// Bytes AES-256-GCM adds: nonce (12) and tag (16).
@@ -145,6 +153,8 @@ pub struct OpenReport {
     pub foreign_files: Vec<String>,
     /// Segments with a damaged header: renamed `*.nadbuf.bad`, kept, not read.
     pub damaged_segments: Vec<String>,
+    /// N-6: the last record the core confirmed, if any.
+    pub acked: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +165,9 @@ pub struct Stats {
     pub oldest_ms: Option<u64>,
     pub newest_ms: Option<u64>,
     pub dropped_records: u64,
+    /// N-6: records not yet confirmed by the core.
+    pub pending: u64,
+    pub acked: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -211,6 +224,7 @@ pub struct Ring<S: Sealer> {
     writer: Option<File>,
     next_seq: u64,
     dropped_records: u64,
+    acked: Option<u64>,
 }
 
 fn segment_name(first_seq: u64) -> String {
@@ -234,6 +248,7 @@ impl<S: Sealer> Ring<S> {
             let name = entry?.file_name().to_string_lossy().into_owned();
             match parse_segment_name(&name) {
                 Some(seq) => found.push(seq),
+                None if name == ACKED_FILE || name == format!("{ACKED_FILE}.tmp") => {}
                 None => report.foreign_files.push(name),
             }
         }
@@ -247,6 +262,7 @@ impl<S: Sealer> Ring<S> {
             writer: None,
             next_seq: 0,
             dropped_records: 0,
+            acked: None,
         };
         for first_seq in found {
             let path = dir.join(segment_name(first_seq));
@@ -267,6 +283,19 @@ impl<S: Sealer> Ring<S> {
             ring.segments.push_back(seg);
         }
         report.segments = ring.segments.len();
+        // N-6: where the core's confirmations got to. A position past the last record (a file
+        // from another buffer, or records lost since) is capped: what is here is still sent.
+        if let Ok(b) = std::fs::read(dir.join(ACKED_FILE)) {
+            if let Ok(a) = <[u8; 8]>::try_from(b.as_slice()) {
+                let a = u64::from_be_bytes(a);
+                ring.acked = Some(match ring.next_seq.checked_sub(1) {
+                    Some(last) => a.min(last),
+                    None => a,
+                });
+                ring.next_seq = ring.next_seq.max(a + 1);
+            }
+        }
+        report.acked = ring.acked;
         Ok((ring, report))
     }
 
@@ -488,9 +517,105 @@ impl<S: Sealer> Ring<S> {
         Ok((out, bad))
     }
 
+    fn last_seq(seg: &Segment) -> Option<u64> {
+        (seg.records > 0).then(|| seg.first_seq + seg.records - 1)
+    }
+
+    /// N-6: up to `limit` records the core has not confirmed yet, oldest first. A record that
+    /// fails its check is counted (second value), never returned.
+    pub fn pending(&self, limit: usize) -> Result<(Vec<Record>, u64), RingError> {
+        let after = self.acked;
+        let mut out = Vec::new();
+        let mut bad = 0;
+        for seg in &self.segments {
+            if out.len() >= limit {
+                break;
+            }
+            if Self::last_seq(seg).is_none_or(|l| after.is_some_and(|a| l <= a)) {
+                continue;
+            }
+            let mut data = Vec::new();
+            File::open(&seg.path)?.read_to_end(&mut data)?;
+            let mut at = MAGIC.len().min(data.len());
+            let mut expected = seg.first_seq;
+            while at < data.len() && out.len() < limit {
+                match self
+                    .parse_record(&data[at..])
+                    .filter(|(rec, _)| rec.seq == expected)
+                {
+                    Some((rec, used)) => {
+                        at += used;
+                        expected += 1;
+                        if after.is_none_or(|a| rec.seq > a) {
+                            out.push(rec);
+                        }
+                    }
+                    None => {
+                        bad += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((out, bad))
+    }
+
+    /// N-6: the core has confirmed every record up to and including `seq`. The position is
+    /// written whole and renamed into place; segments wholly confirmed are deleted. Returns
+    /// how many records were released. A position behind the current one changes nothing.
+    pub fn ack_through(&mut self, seq: u64) -> Result<u64, RingError> {
+        if self.acked.is_some_and(|a| seq <= a) {
+            return Ok(0);
+        }
+        let last = self.next_seq.checked_sub(1);
+        let seq = match last {
+            Some(l) => seq.min(l),
+            None => return Ok(0),
+        };
+        let pending_before = self.stats().pending;
+        let tmp = self.dir.join(format!("{ACKED_FILE}.tmp"));
+        {
+            let mut f = File::create(&tmp)?;
+            f.write_all(&seq.to_be_bytes())?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, self.dir.join(ACKED_FILE))?;
+        self.acked = Some(seq);
+        // Delete segments that are wholly confirmed (the one being written stays open).
+        while let Some(front) = self.segments.front() {
+            let wholly = Self::last_seq(front).is_some_and(|l| l <= seq);
+            let writing = self.segments.len() == 1;
+            if !wholly || writing {
+                break;
+            }
+            let old = self.segments.pop_front().expect("front exists");
+            std::fs::remove_file(&old.path)?;
+        }
+        Ok(pending_before - self.stats().pending)
+    }
+
+    pub fn acked(&self) -> Option<u64> {
+        self.acked
+    }
+
     pub fn stats(&self) -> Stats {
+        let records: u64 = self.segments.iter().map(|s| s.records).sum();
+        let pending = self
+            .segments
+            .iter()
+            .filter_map(|s| {
+                let last = Self::last_seq(s)?;
+                Some(match self.acked {
+                    Some(a) if a >= last => 0,
+                    Some(a) if a >= s.first_seq => last - a,
+                    _ => s.records,
+                })
+            })
+            .sum();
         Stats {
-            records: self.segments.iter().map(|s| s.records).sum(),
+            pending,
+            acked: self.acked,
+            records,
             bytes: self.total_bytes(),
             capacity: self.capacity,
             oldest_ms: self.segments.iter().find_map(|s| s.first_ms),

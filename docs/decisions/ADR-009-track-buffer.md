@@ -39,7 +39,7 @@ Only the length and sequence number are in the clear. Within a segment, each seq
 
 - A power cut can lose the last records written since the operating system last flushed them. Records are not synced one by one, for throughput; this is stated and tested.
 - The production edge isn't wired yet; only harness builds run the buffer. This is the same open item as the bus wiring (WIRE-1, Sprint 7 proposal).
-- N-6 reads the records in order and, once each is accepted at the core, removes it.
+- **N-6 (replay):** records are handed out oldest first, only after rejoin and once the core's revocation list is applied (A-7a's `may_replay`). The core's answers are confirmed back, and the position is kept in a small `acked` file, written whole and renamed into place, so a restart resumes after it. Wholly confirmed segments are deleted. A damaged `acked` file means everything is replayed again; the core refuses the repeats as REPLAYED, so nothing is ever skipped.
 
 ## Review
 

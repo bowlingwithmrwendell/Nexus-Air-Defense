@@ -44,6 +44,66 @@ pub struct EdgeCopy {
     pub wire: Vec<u8>,
 }
 
+/// R-6 (#133): one aerodrome as the console's map layer needs it, from the held bundle.
+/// `iata` is the display label only (R-5): never a key, never used to find a field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub lid: String,
+    pub icao: Option<String>,
+    pub iata: Option<String>,
+    pub name: String,
+    pub facility_type: String,
+    pub ownership: String,
+    pub military: bool,
+    pub status: String,
+    pub latitude_deg: f64,
+    pub longitude_deg: f64,
+}
+
+impl Field {
+    /// How the field is named on the console: its ICAO code, or its FAA LID if it has none.
+    pub fn display_id(&self) -> &str {
+        self.icao.as_deref().unwrap_or(&self.lid)
+    }
+}
+
+/// The fields of a checked bundle that carry a position. A record without one is skipped and
+/// counted (the core checked the bundle; this is only what can be drawn).
+fn fields(body: &[u8]) -> (Vec<Field>, usize) {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return (vec![], 0);
+    };
+    let Some(records) = v.get("records").and_then(Value::as_array) else {
+        return (vec![], 0);
+    };
+    let mut out = Vec::with_capacity(records.len());
+    let mut skipped = 0;
+    for r in records {
+        let s = |k: &str| r.get(k).and_then(Value::as_str).map(str::to_string);
+        let f = |k: &str| r.get(k).and_then(Value::as_f64);
+        match (s("lid"), f("latitude_deg"), f("longitude_deg")) {
+            (Some(lid), Some(lat), Some(lon))
+                if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) =>
+            {
+                out.push(Field {
+                    lid,
+                    icao: s("icao"),
+                    iata: s("iata_label"),
+                    name: s("name").unwrap_or_default(),
+                    facility_type: s("facility_type").unwrap_or_default(),
+                    ownership: s("ownership").unwrap_or_default(),
+                    military: r.get("military").and_then(Value::as_bool).unwrap_or(false),
+                    status: s("status").unwrap_or_default(),
+                    latitude_deg: lat,
+                    longitude_deg: lon,
+                })
+            }
+            _ => skipped += 1,
+        }
+    }
+    (out, skipped)
+}
+
 /// What the consoles show about the aerodrome data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AeroStatus {
@@ -80,6 +140,9 @@ pub struct AeroGuard {
     edge_node: String,
     import_key: VerifyingKey,
     held: Option<EdgeCopy>,
+    /// R-6: the held bundle's fields with a position, and how many records had none.
+    fields: Vec<Field>,
+    fields_skipped: usize,
 }
 
 impl std::fmt::Debug for AeroGuard {
@@ -98,12 +161,20 @@ impl AeroGuard {
             edge_node: edge_node.into(),
             import_key: crate::import_key(import_public_key)?,
             held: None,
+            fields: Vec::new(),
+            fields_skipped: 0,
         })
     }
 
     /// The copy held now.
     pub fn held(&self) -> Option<&EdgeCopy> {
         self.held.as_ref()
+    }
+
+    /// R-6: the held copy's fields that have a position (empty before the first good bundle),
+    /// and how many records were skipped for having none.
+    pub fn fields(&self) -> (&[Field], usize) {
+        (&self.fields, self.fields_skipped)
     }
 
     /// Checks a bundle from the core; a good one replaces the held copy, a bad one changes
@@ -137,6 +208,7 @@ impl AeroGuard {
                 )];
                 let cycle = copy.cycle_effective.clone();
                 self.held = Some(copy);
+                (self.fields, self.fields_skipped) = fields(&c.body);
                 Applied {
                     result: Ok(cycle),
                     audit,

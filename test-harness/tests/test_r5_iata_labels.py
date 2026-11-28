@@ -103,14 +103,19 @@ def test_every_code_left_unused_is_reported(run):
 
 def test_the_label_is_display_only(run):
     # Nothing outside the register builder (and the console that shows it, R-6) reads the label.
+    # R-6 added the edge reading it into the console's display field (Field.iata).
     allowed = {"crates/aero-reference/src/lib.rs", "crates/aero-reference/src/iata.rs",
-               "crates/aero-reference/src/bin/nasr-bundle.rs"}
+               "crates/aero-reference/src/bin/nasr-bundle.rs", "crates/aero-import/src/edge.rs"}
     files = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "*.rs"],
                            cwd=REPO_ROOT, capture_output=True, text=True, check=True).stdout.split()
     users = {f for f in files
              if not f.startswith("crates/aero-reference/tests/")
              and "iata_label" in (REPO_ROOT / f).read_text(encoding="utf-8", errors="replace")}
     assert users <= allowed, f"iata_label read outside the register builder: {sorted(users - allowed)}"
+    # R-6: finding the nearest airfield uses positions only, never the IATA code.
+    src = (REPO_ROOT / "services" / "edge" / "src" / "airfields.rs").read_text()
+    nearest = src[src.index("pub fn nearest"):src.index("#[cfg(test)]")]
+    assert "iata" not in nearest and "lid" not in nearest
     # And the register is still keyed by LID: an IATA code is no way in (LBJ Ranch is 0TE7, not JCY).
     bundle, _, _ = run
     assert "JCY" not in {r["lid"] for r in bundle["records"]}

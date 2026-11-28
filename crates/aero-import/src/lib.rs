@@ -367,7 +367,8 @@ pub(crate) fn check_bundle(
         ListRefusal::SignatureInvalid => BundleSignatureInvalid,
         _ => BundleMalformed,
     })?;
-    let c = contents(&body).ok_or(BundleContentInvalid)?;
+    let mut c = contents(&body).ok_or(BundleContentInvalid)?;
+    c.body = body;
     if let Some(h) = held_effective {
         if c.effective <= parse_date(h).ok_or(BundleRollback)? {
             return Err(BundleRollback);
@@ -393,6 +394,8 @@ pub(crate) struct Contents {
     pub(crate) expires: Date,
     pub(crate) records: usize,
     pub(crate) faa_sha256: String,
+    /// The checked bundle itself (R-6 reads the fields for the console's map layer).
+    pub(crate) body: Vec<u8>,
 }
 
 /// The parts of `aero.reference.v1` the import depends on, all checked. None = not well formed.
@@ -437,6 +440,7 @@ fn contents(body: &[u8]) -> Option<Contents> {
         expires: parse_date(o.get("cycle_expires")?.as_str()?)?,
         records: count,
         faa_sha256,
+        body: Vec::new(),
     })
 }
 

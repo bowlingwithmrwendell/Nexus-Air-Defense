@@ -20,6 +20,10 @@ fn main() -> ExitCode {
 #[cfg(feature = "harness")]
 mod display;
 
+/// R-6: airfields on the console's map layer, and "near KDFW" on track labels.
+#[cfg(feature = "harness")]
+mod airfields;
+
 /// N-7: this host's part in the site's N+1 pair (ADR-010).
 #[cfg(feature = "harness")]
 mod cluster;
@@ -1089,6 +1093,8 @@ mod link {
         pub health: Health,
         /// R-3: the edge's copy of the aerodrome register, once the import key is set.
         pub aero: Option<nexus_aero_import::edge::AeroGuard>,
+        /// R-6: the airfields the console draws, from the held register.
+        pub airfields: crate::airfields::Layer,
         /// N-7 standby: the tracker moves only with the primary's replicated inputs.
         pub replica: bool,
         /// N-7 primary: every input, queued for the standby.
@@ -1183,6 +1189,7 @@ mod link {
                 picture_ms: None,
                 health: Health::new(),
                 aero: None,
+                airfields: Default::default(),
                 replica: false,
                 replicate: None,
             };
@@ -1810,7 +1817,11 @@ mod link {
             .tracker
             .tracks()
             .map(|t| {
+                // R-6: the nearest airfield, from the track's position (display only).
+                let near =
+                    crate::airfields::nearest(&s.airfields, t.x[0], t.x[1]).map(|f| f.id.clone());
                 json!({
+                    "near": near,
                     "id": format!("{EDGE_NODE_ID}-T{:05}", t.id),
                     "e": t.x[0], "n": t.x[1],
                     "ve_kt": t.x[2] * 3600.0, "vn_kt": t.x[3] * 3600.0,
@@ -1826,6 +1837,7 @@ mod link {
             link: s.monitor.status().as_str(),
             tracks_json: Value::Array(tracks).to_string(),
             // R-3: every console sees whether the aerodrome data is out of date.
+            airfields_json: crate::airfields::layer_json(s),
             aero_json: s
                 .aero
                 .as_ref()
@@ -1864,6 +1876,7 @@ mod link {
                 || s.picture_ms
                     .is_none_or(|p| now_ms.saturating_sub(p) >= PICTURE_EVERY_MS)
             {
+                crate::airfields::refresh(&mut s);
                 let p = picture(&s, now_ms);
                 s.picture_ms = Some(now_ms);
                 feed.lock().unwrap().picture = Some(p);

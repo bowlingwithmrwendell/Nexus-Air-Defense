@@ -6,6 +6,7 @@
 //! no bundle while any problem is open.** A register with a missing or shifted airfield is worse
 //! than no new register, because the last good cycle stays in use (ADR-005 section 5).
 
+pub mod airspace;
 pub mod iata;
 
 use std::collections::{BTreeMap, HashMap};
@@ -152,6 +153,14 @@ pub struct Bundle {
     /// R-5: where the IATA display labels came from, if they were joined.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub labels_source: Option<iata::LabelsSource>,
+    /// R-4: where the Class B, C and D airspace came from, if it was added.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub airspace_source: Option<airspace::AirspaceSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub airspace_count: Option<usize>,
+    /// R-4: Class B, C and D volumes, sorted by id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub airspace: Option<Vec<airspace::Airspace>>,
 }
 
 impl Bundle {
@@ -163,8 +172,69 @@ impl Bundle {
         report
     }
 
+    /// R-4: adds the Class B, C and D airspace. Refused, changing nothing, while the shapefile
+    /// has any problem or `CLS_ARSP.csv` is from another cycle than this bundle.
+    pub fn add_airspace(
+        &mut self,
+        reading: airspace::Reading,
+        table: &airspace::ClassTable,
+    ) -> Result<airspace::Report, Vec<airspace::Problem>> {
+        let mut problems = reading.problems;
+        let cycle = iso(table.cycle_effective);
+        if cycle != self.cycle_effective {
+            problems.insert(
+                0,
+                airspace::Problem {
+                    record: 0,
+                    ident: None,
+                    why: format!(
+                        "CLS_ARSP.csv is cycle {cycle}, the register is cycle {}: the shapefile \
+                         carries no date, so it is taken from the same release only",
+                        self.cycle_effective
+                    ),
+                },
+            );
+        }
+        if reading.airspace.is_empty() && problems.is_empty() {
+            problems.push(airspace::Problem {
+                record: 0,
+                ident: None,
+                why: "no Class B, C or D records".into(),
+            });
+        }
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+        let mut issues = reading.issues;
+        issues.extend(airspace::cross_check(&reading.airspace, table));
+        let mut by_class = BTreeMap::new();
+        for a in &reading.airspace {
+            *by_class.entry(a.class).or_default() += 1;
+        }
+        self.airspace_source = Some(airspace::AirspaceSource {
+            publication: "FAA NASR 28-day subscription",
+            file: "Class_Airspace.shp",
+            sha256: reading.shp_sha256,
+            dbf_sha256: reading.dbf_sha256,
+            cycle_file: "CLS_ARSP.csv",
+            cycle_file_sha256: table.sha256.clone(),
+            licence: "Public domain (FAA digital products)",
+            datum: "NAD83",
+            simplify_tolerance_m: airspace::SIMPLIFY_TOLERANCE_M,
+            coordinate_decimals: airspace::COORD_DECIMALS,
+            records_read: reading.records_read,
+            points_read: reading.points_read,
+            points_stored: reading.points_stored,
+        });
+        self.airspace_count = Some(reading.airspace.len());
+        self.airspace = Some(reading.airspace);
+        Ok(airspace::Report { by_class, issues })
+    }
+
+    /// Compact JSON (R-4): with airspace, indenting every point made the file four times larger.
+    /// A person reads the summary nasr-bundle prints, not the bundle file.
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).expect("bundle serialises")
+        serde_json::to_string(self).expect("bundle serialises")
     }
 }
 
@@ -203,6 +273,9 @@ impl Reading {
             record_count: records.len(),
             records,
             labels_source: None,
+            airspace_source: None,
+            airspace_count: None,
+            airspace: None,
         })
     }
 

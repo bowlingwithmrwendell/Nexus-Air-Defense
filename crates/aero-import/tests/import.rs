@@ -428,8 +428,13 @@ fn a_data_officer_card_still_cannot_sign_in() {
     assert_eq!(nexus_signin::SIGN_IN_ROLES, ["operator", "supervisor"]);
 }
 
+/// Tests that use the key store take turns: one PKCS#11 token, one session at a time (as in
+/// keystore/tests/softhsm.rs).
+static TOKEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn the_real_nasr_bundle_signed_in_the_key_store_imports() {
+    let _token = TOKEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use nexus_keystore::{pin_from_env, KeyStore, KeyStoreConfig};
     let (cfg, pin) = match (KeyStoreConfig::from_env(), pin_from_env("SOFTHSM_USER_PIN")) {
         (Ok(c), Ok(p)) => (c, p),
@@ -543,4 +548,198 @@ fn every_import_key_loads_in_both_forms() {
         assert!(nexus_aero_import::edge::AeroGuard::new("edge-a", form).is_ok());
     }
     assert!(nexus_aero_import::import_key(&bare[..40]).is_err());
+}
+
+/// R-4: a synthetic airspace part (test data): one Class D square around a made-up field.
+fn with_airspace(mut b: Value) -> Value {
+    let ring = json!([
+        [-97.1, 32.8],
+        [-97.1, 32.9],
+        [-97.0, 32.9],
+        [-97.0, 32.8],
+        [-97.1, 32.8]
+    ]);
+    b["airspace_source"] = json!({
+        "publication": "FAA NASR 28-day subscription", "file": "Class_Airspace.shp",
+        "sha256": "7ced9451".repeat(8), "dbf_sha256": "20251ad6".repeat(8),
+        "cycle_file": "CLS_ARSP.csv", "cycle_file_sha256": "748b9bff".repeat(8),
+        "licence": "Public domain (FAA digital products)", "datum": "NAD83",
+        "simplify_tolerance_m": 1.0, "coordinate_decimals": 7, "records_read": 2,
+        "points_read": 10, "points_stored": 10});
+    let vol = |id: &str| {
+        json!({
+        "id": id, "ident": "DFW", "name": "TEST CLASS D", "class": "D", "sector": null,
+        "floor": {"ft": 0, "reference": "SFC", "inclusive": true},
+        "ceiling": {"ft": 2500, "reference": "MSL", "inclusive": true},
+        "exclusion": false, "hours": "CONTINUOUS", "hours_remark": null,
+        "rings": [{"hole": false, "points": ring.clone()}], "source_record": 1, "source_points": 5})
+    };
+    b["airspace"] = json!([vol("DFW-D-01"), vol("DFW-D-02")]);
+    b["airspace_count"] = json!(2);
+    b
+}
+
+#[test]
+fn a_bundle_with_airspace_imports_under_the_same_rules() {
+    let mut d = desk();
+    let wire = seal(
+        &d.key,
+        &serde_json::to_vec(&with_airspace(bundle(0))).unwrap(),
+    )
+    .unwrap();
+    let (officer, sup) = (d.officer.clone(), d.pki.supervisor.clone());
+    // One person alone is still refused: airspace changes none of the R-2 rules.
+    let alone = run(&mut d, &wire, &officer, None);
+    assert_eq!(alone.result.unwrap_err().indicator(), "NO_COSIGN");
+    let r = run(&mut d, &wire, &officer, Some(&sup));
+    assert!(r.result.is_ok(), "{:?}", r.result.err());
+}
+
+#[test]
+fn malformed_airspace_is_refused_and_audited() {
+    let mut d = desk();
+    let mut bad: Vec<(&str, Value)> = Vec::new();
+    let mut edit = |what: &'static str, f: &dyn Fn(&mut Value)| {
+        let mut b = with_airspace(bundle(0));
+        f(&mut b);
+        bad.push((what, b));
+    };
+    edit("unclosed ring", &|b| {
+        b["airspace"][0]["rings"][0]["points"][4] = json!([-97.1, 32.81]);
+    });
+    edit("three points", &|b| {
+        b["airspace"][0]["rings"][0]["points"] =
+            json!([[-97.1, 32.8], [-97.0, 32.9], [-97.1, 32.8]]);
+    });
+    edit("off the globe", &|b| {
+        b["airspace"][0]["rings"][0]["points"][1] = json!([-197.1, 32.9]);
+    });
+    edit("only a hole", &|b| {
+        b["airspace"][0]["rings"][0]["hole"] = json!(true)
+    });
+    edit("count", &|b| b["airspace_count"] = json!(3));
+    edit("unsorted ids", &|b| {
+        b["airspace"][1]["id"] = json!("DFW-D-00")
+    });
+    edit("duplicate ids", &|b| {
+        b["airspace"][1]["id"] = json!("DFW-D-01")
+    });
+    edit("class E", &|b| b["airspace"][0]["class"] = json!("E"));
+    edit("floor above ceiling", &|b| {
+        b["airspace"][0]["floor"] = json!({"ft": 3000, "reference": "MSL", "inclusive": true});
+    });
+    edit("fractional feet", &|b| {
+        b["airspace"][0]["ceiling"]["ft"] = json!(2500.5)
+    });
+    edit("no source", &|b| {
+        b.as_object_mut().unwrap().remove("airspace_source");
+    });
+    edit("source only", &|b| {
+        b.as_object_mut().unwrap().remove("airspace");
+    });
+    edit("other publication", &|b| {
+        b["airspace_source"]["publication"] = json!("Somebody's map");
+    });
+    let (officer, sup) = (d.officer.clone(), d.pki.supervisor.clone());
+    for (what, b) in bad {
+        let wire = seal(&d.key, &serde_json::to_vec(&b).unwrap()).unwrap();
+        let r = run(&mut d, &wire, &officer, Some(&sup));
+        assert_eq!(
+            r.result.unwrap_err().indicator(),
+            "AERO_BUNDLE_CONTENT_INVALID",
+            "{what}"
+        );
+        assert_audit(&r.audit, "DENY", Some("AERO_BUNDLE_CONTENT_INVALID"));
+    }
+    assert!(d.imp.held().is_none(), "nothing refused was held");
+}
+
+/// Unpacks one of the harness's gzip test files (no gzip library in the tree).
+fn gunzip(rel: &str) -> Vec<u8> {
+    let out = std::process::Command::new("gzip")
+        .arg("-dc")
+        .arg(format!(
+            "{}/../../test-harness/data/nasr/{rel}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .output()
+        .expect("gzip");
+    assert!(out.status.success(), "{rel}");
+    out.stdout
+}
+
+#[test]
+fn the_real_airspace_bundle_signed_in_the_key_store_imports() {
+    let _token = TOKEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use nexus_aero_reference::airspace::{read_cls_arsp, read_shapefile};
+    use nexus_keystore::{pin_from_env, KeyStore, KeyStoreConfig};
+    let (cfg, pin) = match (KeyStoreConfig::from_env(), pin_from_env("SOFTHSM_USER_PIN")) {
+        (Ok(c), Ok(p)) => (c, p),
+        _ if std::env::var_os("CI").is_some() => panic!("CI must run R-4 against the key store"),
+        _ => {
+            eprintln!("skipping: key store not configured");
+            return;
+        }
+    };
+    // The R-4 fixture (FAA NASR 2026-10-29, public domain): register, CLS_ARSP and the Class
+    // B/C/D extract around the edge site; re-dated to the current cycle after it is built.
+    let mut bundle = nexus_aero_reference::read_apt_base(&gunzip("2026-10-29/APT_BASE.csv.gz"))
+        .unwrap()
+        .into_bundle()
+        .unwrap();
+    let reading = read_shapefile(
+        &gunzip("2026-10-29/Class_Airspace_DFW.shp.gz"),
+        &gunzip("2026-10-29/Class_Airspace_DFW.dbf.gz"),
+    )
+    .unwrap();
+    let table = read_cls_arsp(&gunzip("2026-10-29/CLS_ARSP.csv.gz")).unwrap();
+    bundle.add_airspace(reading, &table).unwrap();
+    let mut b: Value = serde_json::from_str(&bundle.to_json()).unwrap();
+    b["cycle_effective"] = json!(day(-1));
+    b["cycle_expires"] = json!(day(27));
+    let body = serde_json::to_vec(&b).unwrap();
+
+    let store = KeyStore::open(&cfg, &pin, "aero-import-test", &mut |e| panic!("{e}")).unwrap();
+    let label = format!(
+        "nad-aero-import-test-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let key = store.generate_signing_key(&label).unwrap();
+    let signer = KeyStoreBundleSigner {
+        store: &store,
+        key: &key,
+    };
+    let wire = seal(&signer, &body).unwrap();
+    // The same bytes with one ring left open, signed by the same real key: refused.
+    let mut open = b.clone();
+    open["airspace"][0]["rings"][0]["points"][0][0] = json!(-97.5);
+    let bad = seal(&signer, &serde_json::to_vec(&open).unwrap()).unwrap();
+
+    let pki = TestPki::generate().unwrap();
+    let officer = pki
+        .issue_card("officer", OFFICER_ROLE, "Test Data Officer 01")
+        .unwrap();
+    let trust = TrustStore::new(&pki.ca.cert_der, &pki.crl_der).unwrap();
+    let imp = Importer::new(CORE, &store.public_key(&key).unwrap(), trust).unwrap();
+    let mut d = Desk {
+        pki,
+        officer: officer.clone(),
+        key: import_key(),
+        imp,
+    };
+    let sup = d.pki.supervisor.clone();
+    let r = run(&mut d, &bad, &officer, Some(&sup));
+    assert_eq!(
+        r.result.unwrap_err().indicator(),
+        "AERO_BUNDLE_CONTENT_INVALID"
+    );
+    let r = run(&mut d, &wire, &officer, Some(&sup));
+    let held = r
+        .result
+        .expect("key-store-signed real airspace bundle imports");
+    assert_eq!(held.record_count, 19_434);
+    store.destroy(key).unwrap();
 }

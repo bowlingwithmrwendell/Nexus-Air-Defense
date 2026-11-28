@@ -131,3 +131,22 @@ The console map layer and the "near" label (`services/edge/src/airfields.rs`, `c
 | A new cycle | The layer is worked out again from the new held bundle | A closed field leaves the scope (tested) |
 
 The 60 NM and 10 NM limits and the public-or-military rule are open to the Product Owner's review, and are constants in `airfields.rs`.
+
+## R-4 as built (2026-11-28, #131)
+
+Class B, C and D airspace goes into the same `aero.reference.v1` bundle (`crates/aero-reference/src/airspace.rs`; `nasr-bundle --airspace <Class_Airspace.shp> <CLS_ARSP.csv>`):
+
+| | Rule | Why |
+|---|---|---|
+| Source | The NASR class airspace shapefile (`Additional_Data/Shape_Files/Class_Airspace`, NAD83), one polygon and one attribute row per record. Public domain | The FAA's own geometry for every class airspace volume; FAA files, so the §3 licence holds |
+| Which records | Class **B, C and D**; Class E is counted and not carried | The story's scope. In the 2026-10-29 file: 369 B, 340 C, 578 D, 4,334 E |
+| Its cycle | The shapefile has no date. The cycle comes from `CLS_ARSP.csv` of the same release, and must equal the register's or **no bundle** is built | A boundary from one cycle next to fields from another is wrong data, so the build stops instead (tested) |
+| Bad records | Each one is named by record number, and **no bundle** is built while any is open (as R-1). The checks: a ring not closed, fewer than 4 points, a point off the globe, no area, only holes, a null shape; a floor not below the ceiling; an unknown unit, code or limit wording; a deleted row; and `LOCAL_TYPE` disagreeing with `CLASS` (a second column for the same fact, which catches a shifted row) | The story: "never silently dropped". Records read = kept + other classes + problems (tested) |
+| Limits | Floor and ceiling in whole feet, each with `SFC` or `MSL` and whether the altitude itself is inside. Example: Arlington's Class D ceiling is "up to but not including 2,000 ft MSL" (`TNI`) | So an incursion check (FR-2.1) can apply the exact edge |
+| No airport identifier | 3 records in this file (Lynden ×2, Sault Ste Marie). Each is kept with a null ident and listed for a person | A missing label is not a missing boundary |
+| Cross-check | Fields that `CLS_ARSP.csv` flags with no polygon filed under them, and polygons under fields it does not flag, are listed and never block. Example: **DAL** is under the Dallas Class B, which the FAA files under DFW | 23 in this file, nearly all shared Class B areas or fields outside the US |
+| Points | Each ring is simplified so that **every published vertex lies within 1 m** of the stored ring (Douglas-Peucker: vertices are dropped, never moved). Coordinates are stored to 7 decimals (1.1 cm). 4,151,664 points become 319,557, and the bundle is 14 MB | The FAA draws arcs with a vertex about every 18 m. At full detail the bundle would be over 100 MB for no change at the scale of a radar fix. Every vertex is checked against the bound in the real-data test |
+| Bundle file | Compact JSON (no indentation) | Indenting every point made the file four times larger. A person checks the summary `nasr-bundle` prints, not the file |
+| Import | The core and every edge check the airspace part as closely as the records before holding anything: ids sorted and unique, B/C/D only, whole-foot limits, closed rings on the globe, an outer ring, counts that agree. If anything fails, the whole bundle is refused and audited (R-2, R-3) | The same signing and import rules as R-2 (tested with the key store and at the real edge) |
+
+The 1 m tolerance is open to the Product Owner's review, and is the constant `SIMPLIFY_TOLERANCE_M`. Setting it to 0 keeps every vertex.

@@ -435,6 +435,13 @@ fn contents(body: &[u8]) -> Option<Contents> {
         }
         last = Some(lid);
     }
+    // R-4: airspace, when carried, is checked as closely as the records.
+    if o.contains_key("airspace")
+        || o.contains_key("airspace_source")
+        || o.contains_key("airspace_count")
+    {
+        airspace_ok(o)?;
+    }
     Some(Contents {
         effective: parse_date(o.get("cycle_effective")?.as_str()?)?,
         expires: parse_date(o.get("cycle_expires")?.as_str()?)?,
@@ -442,6 +449,68 @@ fn contents(body: &[u8]) -> Option<Contents> {
         faa_sha256,
         body: Vec::new(),
     })
+}
+
+/// R-4: the `airspace` part of a bundle. All three keys or none; ids sorted and unique; every
+/// volume B, C or D with whole-foot limits; every ring closed, at least 4 points, on the globe;
+/// at least one outer ring. None = not well formed (the bundle is refused).
+fn airspace_ok(o: &serde_json::Map<String, Value>) -> Option<()> {
+    let source = o.get("airspace_source")?.as_object()?;
+    if source.get("publication")?.as_str()? != "FAA NASR 28-day subscription"
+        || source.get("file")?.as_str()? != "Class_Airspace.shp"
+        || source.get("datum")?.as_str()? != "NAD83"
+    {
+        return None;
+    }
+    let list = o.get("airspace")?.as_array()?;
+    if list.is_empty() || o.get("airspace_count")?.as_u64()? as usize != list.len() {
+        return None;
+    }
+    let mut last: Option<&str> = None;
+    for a in list {
+        let id = a.get("id")?.as_str()?;
+        if id.is_empty() || last.is_some_and(|l| l >= id) {
+            return None;
+        }
+        last = Some(id);
+        if !matches!(a.get("class")?.as_str()?, "B" | "C" | "D") {
+            return None;
+        }
+        let limit = |k: &str| -> Option<(i64, &str)> {
+            let l = a.get(k)?.as_object()?;
+            let ft = l.get("ft")?.as_i64()?;
+            let r = l.get("reference")?.as_str()?;
+            l.get("inclusive")?.as_bool()?;
+            ((0..=60_000).contains(&ft) && matches!(r, "SFC" | "MSL")).then_some((ft, r))
+        };
+        let (floor, ceiling) = (limit("floor")?, limit("ceiling")?);
+        if floor.1 == ceiling.1 && floor.0 >= ceiling.0 {
+            return None;
+        }
+        let rings = a.get("rings")?.as_array()?;
+        let mut outer = false;
+        for r in rings {
+            outer |= !r.get("hole")?.as_bool()?;
+            let pts = r.get("points")?.as_array()?;
+            if pts.len() < 4 || pts.first()? != pts.last()? {
+                return None;
+            }
+            for p in pts {
+                let p = p.as_array()?;
+                let (lon, lat) = (p.first()?.as_f64()?, p.get(1)?.as_f64()?);
+                if p.len() != 2
+                    || !(-180.0..=180.0).contains(&lon)
+                    || !(-90.0..=90.0).contains(&lat)
+                {
+                    return None;
+                }
+            }
+        }
+        if !outer {
+            return None;
+        }
+    }
+    Some(())
 }
 
 fn nexus_schemas_required() -> Vec<&'static str> {

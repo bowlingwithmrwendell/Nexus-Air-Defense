@@ -19,6 +19,23 @@
 //! **Never invented (telemetry.track.v2).** A track's squawk and altitudes come only from
 //! sensor reports; until one arrives they are `None` and go out as `null`.
 //!
+//! **Spoofed or faulty data (N-3, #205).** A report joined to a track by its aircraft address
+//! is checked before it moves the track:
+//!
+//! ```text
+//!  outside the 99.999 % gate of BOTH motion models ......... flagged: OUTSIDE_PREDICTION
+//!  ADS-B that disagrees with a radar fix from the last 6 s .. flagged: DISAGREES_WITH_RADAR
+//!  (each only when the report is also at least 0.5 NM off: see [`SPOOF_MIN_NM`])
+//! ```
+//!
+//! ADS-B that radar contradicts by less than 0.5 NM is **withheld**: not used, counted, not
+//! alerted. Without that, a slow spoofer could drag the track off radar a little at a time.
+//!
+//! A flagged report never moves the track and never refreshes it; the track's confidence halves
+//! for [`FLAG_HOLD_MS`]. Nothing else happens automatically: the edge logs every flag and alerts
+//! the operator ([`Tracker::drain_flags`]). The cross-check against radar is what catches a
+//! spoofer who drifts slowly enough to stay inside the gate.
+//!
 //! Pure logic with the time passed in: islanding never stops tracking (Design Principle 3).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,6 +60,20 @@ pub const SWITCH: [[f64; 2]; 2] = [[0.98, 0.02], [0.05, 0.95]];
 const SIGMAS: [f64; 2] = [ACCEL_SIGMA, MANEUVER_ACCEL_SIGMA];
 /// 99.9 % gate for a 2-D position innovation (chi-square, 2 degrees of freedom).
 pub const GATE_CHI2: f64 = 13.82;
+/// N-3: 99.999 % gate (chi-square, 2 degrees of freedom). A report joined by its address that
+/// neither motion model can explain at this level is flagged instead of used. Wider than the
+/// association gate so a real manoeuvre is not flagged (no flag across the N-2 turn and
+/// straight-line runs, 20 seeds each).
+pub const SPOOF_GATE_CHI2: f64 = 23.03;
+/// N-3: a report is flagged only when it is also at least this far off (NM). Real sensors in a
+/// hard turn or at long range produce rare statistical outliers: over 1,000 straight and 1,000
+/// turning runs every one was 0.33 NM or less. They are used, not flagged. A spoof that matters
+/// moves an aircraft further than this.
+pub const SPOOF_MIN_NM: f64 = 0.5;
+/// N-3: ADS-B is cross-checked against a radar fix of the same aircraft this recent.
+pub const CROSS_CHECK_MS: u64 = 6_000;
+/// N-3: a flag lowers the track's confidence for this long after the last flagged report.
+pub const FLAG_HOLD_MS: u64 = 30_000;
 /// No report for this long: the track is STALE (shown differently on the console).
 pub const STALE_MS: u64 = 6_000;
 /// No report for this long: the track is DROPPED, with an event.
@@ -108,6 +139,13 @@ pub struct Track {
     /// Sensors that updated this track, with when.
     pub sources: BTreeMap<SensorId, u64>,
     pub stale: bool,
+    /// N-3: last radar fix (east NM, north NM, ms, noise) for the ADS-B cross-check.
+    radar_fix: Option<(f64, f64, u64, [[f64; 2]; 2])>,
+    /// N-3: when the last flagged report arrived, and how many have been flagged.
+    pub last_flag_ms: Option<u64>,
+    pub flags: u32,
+    /// N-3: ADS-B reports not used because they disagreed with radar by less than [`SPOOF_MIN_NM`].
+    pub withheld: u32,
 }
 
 impl Track {
@@ -122,12 +160,20 @@ impl Track {
 pub enum Outcome {
     Created(u32),
     Updated(u32),
+    /// N-3: the report was flagged and did not move the track. Details in [`Tracker::drain_flags`].
+    Flagged(u32),
+    /// N-3: ADS-B statistically at odds with recent radar but under [`SPOOF_MIN_NM`]: not used,
+    /// counted ([`Tracker::withheld`]), not alerted.
+    Withheld(u32),
 }
 
 impl Outcome {
     pub fn track_id(&self) -> u32 {
         match *self {
-            Outcome::Created(id) | Outcome::Updated(id) => id,
+            Outcome::Created(id)
+            | Outcome::Updated(id)
+            | Outcome::Flagged(id)
+            | Outcome::Withheld(id) => id,
         }
     }
 }
@@ -137,6 +183,46 @@ impl Outcome {
 pub enum TrackEvent {
     Stale { id: u32, at_ms: u64, last_ms: u64 },
     Dropped { id: u32, at_ms: u64, last_ms: u64 },
+}
+
+/// N-3: why a report was flagged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlagReason {
+    /// Neither motion model can explain the report (99.999 % gate).
+    OutsidePrediction,
+    /// ADS-B position disagrees with a recent radar fix of the same aircraft.
+    DisagreesWithRadar,
+}
+
+impl FlagReason {
+    pub fn code(&self) -> &'static str {
+        match self {
+            FlagReason::OutsidePrediction => "OUTSIDE_PREDICTION",
+            FlagReason::DisagreesWithRadar => "DISAGREES_WITH_RADAR",
+        }
+    }
+}
+
+/// N-3: what the checks decided about one report.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Verdict {
+    Use,
+    Withhold,
+    Flag(FlagReason, f64, f64),
+}
+
+/// N-3: one flagged report, for the edge's log and alert.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Flag {
+    pub track: u32,
+    pub sensor: SensorId,
+    pub kind: SensorKind,
+    pub reason: FlagReason,
+    pub at_ms: u64,
+    /// How far the report was from what it was checked against (NM).
+    pub distance_nm: f64,
+    /// Squared Mahalanobis distance of that check.
+    pub score: f64,
 }
 
 /// Constant-velocity prediction by `dt` seconds with white-acceleration noise `sigma`.
@@ -253,6 +339,8 @@ pub struct Tracker {
     pub edge_node_id: String,
     tracks: BTreeMap<u32, Track>,
     next_id: u32,
+    flags: Vec<Flag>,
+    withheld: u64,
 }
 
 impl Tracker {
@@ -263,6 +351,8 @@ impl Tracker {
             edge_node_id: edge_node_id.to_string(),
             tracks: BTreeMap::new(),
             next_id: 1,
+            flags: Vec::new(),
+            withheld: 0,
         }
     }
 
@@ -353,13 +443,118 @@ impl Tracker {
             .map(|(_, id)| id)
     }
 
-    /// Take one measurement: update its track, or start a new one.
+    /// N-3: ADS-B reports held back since start (at odds with radar, under [`SPOOF_MIN_NM`]).
+    pub fn withheld(&self) -> u64 {
+        self.withheld
+    }
+
+    /// N-3: flagged reports since the last call, oldest first. The edge logs each one.
+    pub fn drain_flags(&mut self) -> Vec<Flag> {
+        std::mem::take(&mut self.flags)
+    }
+
+    /// N-3: is this report, joined to track `t` by its address, believable?
+    fn check(t: &Track, m: &Measurement, e: f64, n: f64, r: &[[f64; 2]; 2]) -> Verdict {
+        // ADS-B with a recent radar fix: radar is the better witness, so ask it first.
+        if let Some(v) = Self::cross_check(t, m, e, n, r) {
+            return v;
+        }
+        let (predicted, _, combined) = imm_predict(t, m.received_ms);
+        let fits = predicted
+            .iter()
+            .any(|pm| innovation(pm, r, e, n).0 <= SPOOF_GATE_CHI2);
+        if !fits {
+            let (d2, _, v, _) = innovation(&combined, r, e, n);
+            let dist = (v[0] * v[0] + v[1] * v[1]).sqrt();
+            if dist >= SPOOF_MIN_NM {
+                return Verdict::Flag(FlagReason::OutsidePrediction, dist, d2);
+            }
+        }
+        Verdict::Use
+    }
+
+    /// N-3: ADS-B against the latest radar fix of the same aircraft (within [`CROSS_CHECK_MS`]).
+    /// `None` when there is nothing to check against or they agree.
+    fn cross_check(
+        t: &Track,
+        m: &Measurement,
+        e: f64,
+        n: f64,
+        r: &[[f64; 2]; 2],
+    ) -> Option<Verdict> {
+        if m.kind != SensorKind::Adsb {
+            return None;
+        }
+        let (fe, fn_, at, rr) = t.radar_fix?;
+        let age = m.received_ms.saturating_sub(at);
+        if age > CROSS_CHECK_MS {
+            return None;
+        }
+        // The radar fix moved on by the track's velocity; the uncertainty of that velocity over
+        // the gap, the radar noise and the ADS-B noise all count.
+        let dt = age as f64 / 1000.0;
+        let (pe, pn) = (fe + t.x[2] * dt, fn_ + t.x[3] * dt);
+        let s = [
+            [
+                rr[0][0] + r[0][0] + t.p[2][2] * dt * dt,
+                rr[0][1] + r[0][1] + t.p[2][3] * dt * dt,
+            ],
+            [
+                rr[1][0] + r[1][0] + t.p[3][2] * dt * dt,
+                rr[1][1] + r[1][1] + t.p[3][3] * dt * dt,
+            ],
+        ];
+        let det = s[0][0] * s[1][1] - s[0][1] * s[1][0];
+        let v = [e - pe, n - pn];
+        let d2 = (v[0] * (s[1][1] * v[0] - s[0][1] * v[1])
+            + v[1] * (-s[1][0] * v[0] + s[0][0] * v[1]))
+            / det;
+        if d2 <= SPOOF_GATE_CHI2 {
+            return None;
+        }
+        // Statistically at odds with radar: never used, so ADS-B cannot drag the track away from
+        // radar a little at a time. Flagged (and alerted) once it is far.
+        let dist = (v[0] * v[0] + v[1] * v[1]).sqrt();
+        Some(if dist >= SPOOF_MIN_NM {
+            Verdict::Flag(FlagReason::DisagreesWithRadar, dist, d2)
+        } else {
+            Verdict::Withhold
+        })
+    }
+
+    /// Take one measurement: update its track, start a new one, or (N-3) flag it.
     pub fn update(&mut self, m: &Measurement) -> Outcome {
         let (e, n) = self.local(m.latitude_deg, m.longitude_deg);
         let r = self.noise(m, e, n);
         match self.associate(m, e, n, &r) {
             Some(id) => {
                 let t = self.tracks.get_mut(&id).expect("associated track exists");
+                let verdict = Self::check(t, m, e, n, &r);
+                if verdict == Verdict::Withhold {
+                    // Counted, never silent; too small to alert on.
+                    t.withheld += 1;
+                    self.withheld += 1;
+                    return Outcome::Withheld(id);
+                }
+                if let Verdict::Flag(reason, distance_nm, score) = verdict {
+                    // Flagged: the track does not move and is not refreshed. Nothing else happens
+                    // automatically; the edge logs it and alerts the operator.
+                    t.last_flag_ms = Some(
+                        t.last_flag_ms
+                            .map_or(m.received_ms, |f| f.max(m.received_ms)),
+                    );
+                    t.flags += 1;
+                    self.flags.push(Flag {
+                        track: id,
+                        sensor: m.sensor,
+                        kind: m.kind,
+                        reason,
+                        at_ms: m.received_ms,
+                        distance_nm,
+                        score,
+                    });
+                    return Outcome::Flagged(id);
+                }
                 let (predicted, c, _) = imm_predict(t, m.received_ms);
                 let mut models = predicted;
                 let mut like = [0.0; 2];
@@ -384,6 +579,9 @@ impl Tracker {
                 t.hits += 1;
                 t.stale = false;
                 absorb(t, m);
+                if m.kind == SensorKind::Radar {
+                    t.radar_fix = Some((e, n, m.received_ms, r));
+                }
                 Outcome::Updated(id)
             }
             None => {
@@ -427,6 +625,10 @@ impl Tracker {
                     alt_at: None,
                     sources: BTreeMap::new(),
                     stale: false,
+                    radar_fix: (m.kind == SensorKind::Radar).then_some((e, n, m.received_ms, r)),
+                    last_flag_ms: None,
+                    flags: 0,
+                    withheld: 0,
                 };
                 absorb(&mut t, m);
                 self.tracks.insert(id, t);
@@ -566,12 +768,21 @@ fn absorb(t: &mut Track, m: &Measurement) {
     t.sources.insert(m.sensor, m.received_ms);
 }
 
-/// 0–1: grows with confirmed updates (five reach full confidence), halves when stale.
+/// 0–1: grows with confirmed updates (five reach full confidence), halves when stale, and
+/// (N-3) halves again for [`FLAG_HOLD_MS`] after a flagged report.
 pub fn confidence(t: &Track, now_ms: u64) -> f64 {
-    let hits = (t.hits.min(5) as f64) / 5.0;
+    let mut c = (t.hits.min(5) as f64) / 5.0;
     if now_ms.saturating_sub(t.last_ms) > STALE_MS {
-        hits * 0.5
-    } else {
-        hits
+        c *= 0.5;
     }
+    if flagged(t, now_ms) {
+        c *= 0.5;
+    }
+    c
+}
+
+/// N-3: a report for this track was flagged within the last [`FLAG_HOLD_MS`].
+pub fn flagged(t: &Track, now_ms: u64) -> bool {
+    t.last_flag_ms
+        .is_some_and(|f| now_ms.saturating_sub(f) <= FLAG_HOLD_MS)
 }

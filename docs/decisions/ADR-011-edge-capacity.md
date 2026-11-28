@@ -56,15 +56,15 @@ The edge is **over capacity** while it holds more than **5,000 tracks** (`RATED_
 | Log | `edge_overload` is logged with the track count and the slowest block | For the record |
 | Clearing | after **10 s** with no breach, it logs `edge_overload_cleared` with the worst figures | No flapping at the boundary |
 
-### 5. Results (release build, harness host)
+### 5. Results (release build, harness host, 20 consecutive runs and more)
 
 | Case | Result |
 |---|---|
-| **TC-S-01** 5,000 tracks, connected | slowest block **19.5 ms** (p99 0.15 ms) · slowest scan 41 ms · slowest track **10.03 Hz** · every report delivered (3,010,000) · 5,000 tracks for 5,000 aircraft · console pictures at 20 Hz · no overload |
-| **TC-S-04** islanded, with the encrypted buffer | **8,500 tracks** within every limit. At 9,000 the edge fell behind (12 late scans, up to 152 ms). Before the buffer fix: 6,000, and once 5,000 itself failed |
-| **TC-S-05** 6,000, then 10,000 | warned once (at 5,040 tracks, during the ramp). Every report processed and no aircraft lost. 6,000 is still within the time limits. At 10,000 the edge falls behind: 71 late scans, up to 0.4 s behind, slowest block 102 ms. Cleared once the load was gone |
+| **TC-S-01** 5,000 tracks, connected | Passed in every run (29). Slowest block **15–35 ms** (p99 about 0.15 ms). Slowest track **10.03 Hz**. Every report delivered (3,010,000 per run). 5,000 tracks for 5,000 aircraft. Console pictures at 20 Hz. No overload |
+| **TC-S-04** islanded, with the encrypted buffer | 5,000 held in every run. Measured capacity **7,000 to over 12,000** tracks (median about 9,000). Before the buffer fix it was 6,000, and once 5,000 itself failed (a 67 ms block) |
+| **TC-S-05** 6,000, then 10,000 | Warned once, at 5,040 tracks during the ramp. Every report processed and no aircraft lost. 6,000 is within the time limits. At 10,000 it depends on the host: from 0 to 130 late scans and a slowest block of 30–102 ms. Cleared once the load was gone |
 
-The figures are kept as CI evidence (`harness-evidence` artifact, `TC-S-0*.json`). They depend on the host. The harness host is a shared cloud VM, so a site's hardware should be measured with the same test before it goes live.
+The figures are kept as CI evidence (`harness-evidence` artifact, `TC-S-0*.json`). They depend on the host. The harness host is a shared cloud VM, which is why the islanded capacity spreads so widely. **The low end is the figure to plan on**, and a site's hardware should be measured with the same test before it goes live.
 
 ## Consequences
 

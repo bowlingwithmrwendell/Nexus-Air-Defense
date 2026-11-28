@@ -20,9 +20,33 @@ fn main() -> ExitCode {
 #[cfg(feature = "harness")]
 mod display;
 
+/// N-7: this host's part in the site's N+1 pair (ADR-010).
+#[cfg(feature = "harness")]
+mod cluster;
+
+/// N-7: the edge clock. Both hosts of a pair count from one origin (NAD_CLOCK_ORIGIN_UNIX_MS,
+/// set by whoever starts the second host) so their events and heartbeat times compare.
+#[cfg(feature = "harness")]
+fn clock_start() -> std::time::Instant {
+    let now = std::time::Instant::now();
+    let Some(origin) = std::env::var("NAD_CLOCK_ORIGIN_UNIX_MS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+    else {
+        return now;
+    };
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+        * 1000.0;
+    let ago = std::time::Duration::from_secs_f64((unix_ms - origin).max(0.0) / 1000.0);
+    now.checked_sub(ago).unwrap_or(now)
+}
+
 #[cfg(feature = "harness")]
 fn run_harness() -> ExitCode {
-    let started = std::time::Instant::now();
+    let started = clock_start();
     let shared = match link::Shared::new(started) {
         Ok(s) => std::sync::Arc::new(std::sync::Mutex::new(s)),
         Err(e) => {
@@ -50,10 +74,15 @@ fn run_harness() -> ExitCode {
         track_link: None,
         console_port,
         buffer: std::sync::Arc::new(std::sync::Mutex::new(buffer::Status::default())),
+        cluster: None,
+        started,
     };
     let stdin = std::io::stdin();
     let result =
         nexus_harness_control::serve_from(&mut svc, stdin.lock(), std::io::stdout(), started);
+    if let Some(c) = &svc.cluster {
+        c.stop();
+    }
     shared.lock().unwrap().stop = true;
     feed.lock().unwrap().stop = true;
     let _ = probe.join();
@@ -78,6 +107,10 @@ struct Svc {
     console_port: Option<u16>,
     /// N-5: the encrypted ring buffer's state, once `buffer_start` has run.
     buffer: std::sync::Arc<std::sync::Mutex<buffer::Status>>,
+    /// N-7: this host's part in the N+1 pair, once `cluster_start` has run.
+    cluster: Option<cluster::Cluster>,
+    /// The edge clock's zero (shared by both hosts of a pair).
+    started: std::time::Instant,
 }
 
 /// N-5 (#207): while the edge is ISOLATED, every live track is sealed as it would go to the
@@ -416,6 +449,7 @@ impl nexus_harness_control::Service for Svc {
             "aero_reference",
             "health_report",
             "track_buffer",
+            "cluster_roles",
         ]
     }
     fn handle(
@@ -452,6 +486,54 @@ impl nexus_harness_control::Service for Svc {
         }
         if op == "buffer_status" {
             return Some(Ok(buffer::status_json(&self.buffer.lock().unwrap())));
+        }
+        // N-7: the N+1 pair. Settings in the request; the heartbeat key from the key store.
+        if op == "cluster_start" {
+            if self.cluster.is_some() {
+                return Some(Err("cluster already started".into()));
+            }
+            return Some(
+                cluster::start(self.shared.clone(), self.started, req).map(|c| {
+                    let st = c.status();
+                    self.cluster = Some(c);
+                    st
+                }),
+            );
+        }
+        if matches!(
+            op,
+            "cluster_status"
+                | "suppress_heartbeats"
+                | "drop_heartbeats"
+                | "delay_heartbeat"
+                | "fail_attestation"
+                | "restore_attestation"
+                | "last_heartbeat_wire"
+        ) {
+            let Some(c) = &self.cluster else {
+                return Some(Err("cluster not started: run cluster_start first".into()));
+            };
+            return Some(if op == "cluster_status" {
+                Ok(c.status())
+            } else {
+                c.fault(op, req)
+            });
+        }
+        // N-7: only the primary holding the virtual IP takes sensor input. The others refuse,
+        // and say so (sensors send to the virtual IP; anything else reaching a host is stray).
+        if matches!(op, "ingest_hex" | "ingest_scenario" | "ingest_spoof") {
+            if let Some(c) = &self.cluster {
+                let st = c.state.lock().unwrap();
+                if !st.may_ingest() {
+                    let role = st.role.as_str();
+                    drop(st);
+                    let mut s = self.shared.lock().unwrap();
+                    let t = link::now_ms(&s);
+                    s.events.push(json!({"kind": "ingest_refused", "t_ms": t,
+                        "reason": "NOT_VIP_OWNER", "detail": format!("this host is {role}")}));
+                    return Some(Ok(json!({"refused": "NOT_VIP_OWNER", "accepted": 0})));
+                }
+            }
         }
         // C-2: where the console is served, if it is (the page and /tracks need a card).
         if op == "console" {
@@ -730,6 +812,12 @@ impl nexus_harness_control::Service for Svc {
             // N-2: the edge's tracks. `track_telemetry` gives one track as telemetry.track.v2
             // with no signature, for inspection only; what goes to the core is `seal_track`
             // (N-4: signed and encrypted in the key store).
+            // N-7: each track's filter state, exactly, to check a standby holds what its
+            // primary holds (same IDs, same estimates).
+            "track_state" => Ok(json!({"tracks": s.tracker.tracks().map(|t| json!({
+                "id": t.id, "x": t.x, "p": t.p, "mode": t.mode, "hits": t.hits,
+                "created_ms": t.created_ms, "last_ms": t.last_ms, "stale": t.stale,
+                "flags": t.flags, "withheld": t.withheld})).collect::<Vec<_>>()})),
             "tracks" => {
                 let now_ms = link::now_ms(&s);
                 let ids: Vec<u32> = s.tracker.tracks().map(|t| t.id).collect();
@@ -870,6 +958,10 @@ mod link {
         pub health: Health,
         /// R-3: the edge's copy of the aerodrome register, once the import key is set.
         pub aero: Option<nexus_aero_import::edge::AeroGuard>,
+        /// N-7 standby: the tracker moves only with the primary's replicated inputs.
+        pub replica: bool,
+        /// N-7 primary: every input, queued for the standby.
+        pub replicate: Option<std::sync::mpsc::SyncSender<nexus_standby::Op>>,
     }
 
     /// The core's side of the revocation lists, as the edge would receive them. Harness only:
@@ -960,6 +1052,8 @@ mod link {
                 picture_ms: None,
                 health: Health::new(),
                 aero: None,
+                replica: false,
+                replicate: None,
             };
             // The edge starts holding the core's current list, as it would in the field.
             push_revocations(&mut s, 0, false);
@@ -997,6 +1091,15 @@ mod link {
     /// N-1: take one ASTERIX block. A refusal is counted (inside `Ingest`) and logged as an event.
     /// N-2: every accepted measurement goes straight to the tracker.
     pub fn ingest_block(s: &mut Shared, block: &[u8], now: u64) -> Value {
+        // N-7: the standby gets the same input, in the same order, before it is applied.
+        crate::cluster::replicate(
+            s,
+            nexus_standby::Op::Block {
+                now_ms: now,
+                bytes: block.to_vec(),
+            },
+            now,
+        );
         match s.ingest.block(block, now) {
             Ok(m) => {
                 s.measurements += m.len() as u64;
@@ -1615,8 +1718,12 @@ mod link {
                 return;
             }
             // N-1: sensor silence is checked on every tick, whatever the link is doing.
-            ingest_tick(&mut s, now_ms);
-            track_tick(&mut s, now_ms);
+            // N-7: a standby's tracker moves only with its primary's ticks (replicated).
+            if !s.replica {
+                crate::cluster::replicate(&mut s, nexus_standby::Op::Tick { now_ms }, now_ms);
+                ingest_tick(&mut s, now_ms);
+                track_tick(&mut s, now_ms);
+            }
             health_tick(&mut s, now_ms);
             let sample = (!s.probe_paused).then_some(s.link);
             let changed = s.monitor.tick(now_ms, sample);

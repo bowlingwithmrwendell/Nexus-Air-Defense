@@ -49,12 +49,14 @@ def test_clock_is_real_time_and_moves_forward(svc):
 
 
 def test_missing_capability_is_a_named_skip_not_a_pass(svc):
-    # The edge service has no cluster roles yet (E-7), and no service fails nodes over, so
-    # the harness must say so rather than pass.
+    # N-7: the N+1 pair runs only when a test starts it (cluster=True), and fencing and
+    # re-admission are not built yet (N-8), so the harness must say so rather than pass.
     with pytest.raises(Unsupported, match="cluster_roles on nexus-edge"):
         _ = svc.vip_owner
-    with pytest.raises(Unsupported, match="BMC power control"):
-        svc.power_off("edge-a")
+    with pytest.raises(Unsupported, match="cluster_roles on nexus-edge"):
+        svc.power_off("edge-us-sw-04a")
+    with pytest.raises(Unsupported, match="service restart"):
+        svc.restart_services("edge-us-sw-04a")
 
 
 def test_edge_islands_through_its_own_monitor(svc):

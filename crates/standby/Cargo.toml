@@ -1,0 +1,15 @@
+[package]
+name = "nexus-standby"
+description = "N-7 (#209): edge N+1 standby: signed heartbeats, miss detection, state replication, virtual IP claim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Pure logic and std only. Heartbeats and replication frames carry an HMAC-SHA-384 tag
+# computed by whatever `Mac` the caller supplies: the key store (E-2) in the edge.
+
+[dev-dependencies]
+# A software HMAC for the unit tests only (already in the tree through rustls).
+ring = "0.17"

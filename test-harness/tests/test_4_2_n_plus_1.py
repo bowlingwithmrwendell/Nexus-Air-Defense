@@ -17,10 +17,12 @@ def _failover(t, how: str) -> tuple[int, int, int]:
     time for an attestation failure (which needs no missed heartbeats to detect).
     """
     node = t.primary
-    last_hb = t.last_heartbeat_ms() if how != "attestation" else None
     t0 = t.now
     {"heartbeats": t.suppress_heartbeats, "power": t.power_off,
      "attestation": t.fail_attestation}[how](node)
+    # Read after the fault, so on a real-time target no heartbeat lands between reading and
+    # faulting (N-7 correction; on the simulator no time passes, so the value is the same).
+    last_hb = t.last_heartbeat_ms() if how != "attestation" else None
     t.wait(1000)
     det = t.log.first("failure_detected", after=t0)
     take = t.log.first("takeover", after=t0)

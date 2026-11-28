@@ -20,7 +20,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import socket
 import subprocess
+import tempfile
+import time
 import weakref
 from pathlib import Path
 from typing import Any
@@ -36,6 +40,16 @@ MAX_WAIT_MS = 60_000  # same limit the services enforce (crates/harness-control)
 
 # N-4: what the services need to reach the key store. The PIN is the CI throwaway token's.
 KEYSTORE_ENV = ("NAD_PKCS11_MODULE", "NAD_TOKEN_LABEL", "SOFTHSM2_CONF", "SOFTHSM_USER_PIN")
+
+# N-7: the site's two edge hosts. Each is the normal edge binary in its own process.
+NODE_A, NODE_B = "edge-us-sw-04a", "edge-us-sw-04b"
+CHANNEL = {NODE_A: "nexus-edge", NODE_B: "nexus-edge-b"}
+
+
+def _free_port(kind: int) -> int:
+    with socket.socket(socket.AF_INET, kind) as sk:
+        sk.bind(("127.0.0.1", 0))
+        return sk.getsockname()[1]
 
 
 class ServiceError(RuntimeError):
@@ -113,13 +127,18 @@ class ServicesTarget(Target):
     kind = "services"
 
     def __init__(self, bin_dir: str | Path | None = None, tracks: int | None = None,
-                 edge_env: dict[str, str] | None = None, keystore: bool = False) -> None:
+                 edge_env: dict[str, str] | None = None, keystore: bool = False,
+                 cluster: bool = False) -> None:
         if tracks is not None:
             raise Unsupported("track load injection")
         # N-4: only a test that asks gets the key store settings, passed explicitly to the edge
         # and the core (which share the one SoftHSM token in CI; ADR-008).
+        # N-7: the N+1 pair signs its heartbeats with a key-store key, so it needs the store.
         self._ks_env: dict[str, str] = {}
-        if keystore:
+        self._paired = False
+        self._dead: set[str] = set()
+        self._vip_dir: str | None = None
+        if keystore or cluster:
             missing = [k for k in KEYSTORE_ENV if not os.environ.get(k)]
             if missing:
                 raise Unsupported(f"key store not configured for this run ({', '.join(missing)})")
@@ -136,15 +155,21 @@ class ServicesTarget(Target):
         # a test feeds them. Track counts are a named skip until then, never a misleading 0.
         self._fed = False
         try:
+            if cluster:
+                # Both hosts count from one clock origin, so their times compare.
+                self._edge_env.setdefault("NAD_CLOCK_ORIGIN_UNIX_MS", repr(time.time() * 1000.0))
             for name in SERVICES:
                 self._start(name)
+            if cluster:
+                self._pair()
         except BaseException:
             self.close()
             raise
 
-    def _start(self, name: str) -> None:
-        env = {**self._ks_env, **(self._edge_env if name == "nexus-edge" else {})}
-        ch = _Channel(self._bin_dir / name, env or None)
+    def _start(self, name: str, binary: str | None = None) -> None:
+        edge = (binary or name) == "nexus-edge"
+        env = {**self._ks_env, **(self._edge_env if edge else {})}
+        ch = _Channel(self._bin_dir / (binary or name), env or None)
         self.services[name] = ch
         hello = ch.call("hello")
         if hello.get("protocol") != PROTOCOL_VERSION:
@@ -166,11 +191,74 @@ class ServicesTarget(Target):
     def _need(self, service: str, capability: str) -> _Channel:
         if capability not in self.capabilities(service):
             raise Unsupported(f"{capability} on {service}")
+        if service == "nexus-edge" and self._paired:
+            # N-7: "the edge" is the host the site's virtual IP points at, while it is up.
+            return self._edge_channel()
         return self.services[service]
+
+    # ---- N-7: the N+1 pair ---------------------------------------------------------------
+    def _pair(self) -> None:
+        """Starts host B as standby to host A, before any traffic (it replicates from input 1)."""
+        from .config import targets
+        n2 = targets()["n_plus_1"]
+        if "cluster_roles" not in self.capabilities("nexus-edge"):
+            raise Unsupported("cluster_roles on nexus-edge")
+        self._start(CHANNEL[NODE_B], binary="nexus-edge")
+        self._vip_dir = tempfile.mkdtemp(prefix="nad-vip-")
+        hb = {NODE_A: _free_port(socket.SOCK_DGRAM), NODE_B: _free_port(socket.SOCK_DGRAM)}
+        self._hb_ports = hb
+        common = {"vip_file": os.path.join(self._vip_dir, "vip"), "rep_port": _free_port(socket.SOCK_STREAM),
+                  "interval_ms": n2["heartbeat_interval_ms"], "misses": n2["missed_heartbeats"]}
+        for node, peer, role in ((NODE_A, NODE_B, "primary"), (NODE_B, NODE_A, "standby")):
+            self.services[CHANNEL[node]].call(
+                "cluster_start", node=node, peer=peer, role=role, hb_port=hb[node],
+                peer_hb_port=hb[peer], generate=(role == "primary"), **common)
+        self._paired = True
+        deadline = time.monotonic() + 3.0
+        while True:
+            st = self._status(NODE_B)
+            if st["last_heartbeat_ms"] is not None and st["rep_connected"]:
+                break
+            if time.monotonic() > deadline:
+                raise ServiceError(f"standby did not pair with the primary: {st}")
+            time.sleep(0.01)
+
+    def _alive(self) -> list[str]:
+        return [n for n in (NODE_A, NODE_B) if n not in self._dead]
+
+    def _status(self, node: str) -> dict:
+        return self.services[CHANNEL[node]].call("cluster_status")
+
+    def _edge_channel(self) -> _Channel:
+        owner = self._vip_file_owner()
+        node = owner if owner in self._alive() else (self._alive() or [None])[0]
+        if node is None:
+            raise Unsupported("losing both edge hosts: the services target has no neighbor site (DD-04, 4.5)")
+        return self.services[CHANNEL[node]]
+
+    def _vip_file_owner(self) -> str | None:
+        # The simulated network: the last host to claim the address is the one it reaches.
+        try:
+            with open(os.path.join(self._vip_dir or "", "vip")) as fh:
+                return fh.read().strip() or None
+        except FileNotFoundError:
+            return None
+
+    def _node(self, node: str) -> _Channel:
+        if not self._paired:
+            raise Unsupported("cluster_roles on nexus-edge (start the target with cluster=True)")
+        if node not in CHANNEL:
+            raise ServiceError(f"no edge host {node!r} (hosts: {NODE_A}, {NODE_B})")
+        if node in self._dead:
+            raise ServiceError(f"{node} is powered off")
+        return self.services[CHANNEL[node]]
 
     def close(self) -> None:
         for ch in self.services.values():
             ch.close()
+        if self._vip_dir:
+            shutil.rmtree(self._vip_dir, ignore_errors=True)
+            self._vip_dir = None
 
     # ---- clock (real time, read from the edge service) -----------------------------------
     @property
@@ -181,7 +269,11 @@ class ServicesTarget(Target):
         if ms > MAX_WAIT_MS:
             # Real time cannot be fast-forwarded: soak and 72 h buffer runs belong on staging.
             raise Unsupported(f"real-time wait of {int(ms)} ms (services limit {MAX_WAIT_MS} ms)")
-        self._need("nexus-edge", "clock").call("wait", ms=int(ms))
+        if self._paired:
+            # Not on a host that may be powered off part-way; both share one clock.
+            time.sleep(ms / 1000.0)
+        else:
+            self._need("nexus-edge", "clock").call("wait", ms=int(ms))
         self._pull_events()
 
     # ---- events: status changes, health records and alerts raised inside the services ----
@@ -193,6 +285,17 @@ class ServicesTarget(Target):
         """
         if "events" not in self.capabilities("nexus-edge"):
             return
+        if self._paired:
+            # N-7: both hosts, merged in time order; each event names the host that raised it.
+            batch = []
+            for node in self._alive():
+                for ev in self.services[CHANNEL[node]].call("events")["events"]:
+                    batch.append((int(ev["t_ms"]), node, ev))
+            batch.sort(key=lambda b: b[0])
+            for t_ms, node, ev in batch:
+                data = {k: v for k, v in ev.items() if k not in ("kind", "t_ms")}
+                self.log.emit(t_ms, node, ev["kind"], **data)
+            return
         for ev in self.services["nexus-edge"].call("events")["events"]:
             data = {k: v for k, v in ev.items() if k not in ("kind", "t_ms")}
             self.log.emit(int(ev["t_ms"]), "nexus-edge", ev["kind"], **data)
@@ -202,17 +305,88 @@ class ServicesTarget(Target):
         return super().first_status(status, after)
 
     # ---- edge cluster: answered only once the edge service reports the capability --------
+    # N-7: the primary is the host the site's virtual IP points at; the standby is the other.
     @property
     def primary(self) -> str:
-        return self._need("nexus-edge", "cluster_roles").call("primary")["node"]
+        return self.vip_owner
 
     @property
     def standby(self) -> str:
-        return self._need("nexus-edge", "cluster_roles").call("standby")["node"]
+        return NODE_B if self.vip_owner == NODE_A else NODE_A
 
     @property
     def vip_owner(self) -> str:
-        return self._need("nexus-edge", "cluster_roles").call("vip_owner")["node"]
+        if not self._paired:
+            raise Unsupported("cluster_roles on nexus-edge (the N+1 pair starts with cluster=True)")
+        owner = self._vip_file_owner()
+        if owner is None:
+            raise ServiceError("no host holds the site's virtual IP")
+        return owner
+
+    def role(self, node: str) -> str:
+        if node in self._dead:
+            return "off"
+        return self._status_of(node)["role"]
+
+    def _status_of(self, node: str) -> dict:
+        return self._node(node).call("cluster_status")
+
+    def cluster_status(self, node: str) -> dict:
+        return self._status_of(node)
+
+    def last_heartbeat_ms(self) -> int:
+        """When the standby last received a good heartbeat (its clock, shared with the primary's)."""
+        t = self._status_of(self.standby)["last_heartbeat_ms"]
+        if t is None:
+            raise ServiceError("the standby has not heard a heartbeat")
+        return int(t)
+
+    def suppress_heartbeats(self, node: str) -> None:
+        self._node(node).call("suppress_heartbeats", on=True)
+
+    def resume_heartbeats(self, node: str) -> None:
+        self._node(node).call("suppress_heartbeats", on=False)
+
+    def drop_heartbeats(self, node: str, n: int) -> None:
+        self._node(node).call("drop_heartbeats", n=int(n))
+
+    def delay_heartbeat(self, node: str, ms: int) -> None:
+        """The next heartbeat from `node` goes `ms` late (jitter; up to 1 s)."""
+        self._node(node).call("delay_heartbeat", ms=int(ms))
+
+    def fail_attestation(self, node: str) -> None:
+        self._node(node).call("fail_attestation")
+
+    def restore_attestation(self, node: str) -> None:
+        self._node(node).call("restore_attestation")
+
+    def last_heartbeat_wire(self, node: str) -> bytes:
+        """The last heartbeat datagram `node` sent, as it went on the wire (for replay tests)."""
+        return bytes.fromhex(self._node(node).call("last_heartbeat_wire")["hex"])
+
+    def heartbeat_port(self, node: str) -> int:
+        """The UDP port `node` listens for heartbeats on (127.0.0.1), for forged-packet tests."""
+        self._node(node)
+        return self._hb_ports[node]
+
+    def track_state_of(self, node: str) -> list[dict]:
+        """Every track's filter state on one host, exactly as held (N-7 continuity checks)."""
+        return self._node(node).call("track_state")["tracks"]
+
+    def ingest_at(self, node: str, seed: int, count: int, t_s: float) -> dict:
+        """Scenario traffic sent to one host directly, whatever the virtual IP says."""
+        self._fed = True
+        return self._node(node).call("ingest_scenario", seed=seed, count=count, t_s=t_s)
+
+    def power_off(self, node: str) -> None:
+        """Hard power loss: the host's process is killed outright, mid-whatever (4.2, TC-4.2-04)."""
+        ch = self._node(node)
+        if len(self._alive()) == 1:
+            raise Unsupported("losing both edge hosts: the services target has no neighbor site (DD-04, 4.5)")
+        self._pull_events()
+        ch.proc.kill()
+        ch.proc.wait()
+        self._dead.add(node)
 
     @property
     def edge_status(self) -> str:

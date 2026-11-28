@@ -95,7 +95,9 @@ def make_target(request: pytest.FixtureRequest):
             return t
         if kind == "services":
             from nexus_harness.services import ServicesTarget
-            t = ServicesTarget(tracks=tracks)
+            # N-7: the 4.2 cases get the site's two edge hosts (primary and standby).
+            m = request.node.get_closest_marker("case")
+            t = ServicesTarget(tracks=tracks, cluster=bool(m and m.args[0].startswith("TC-4.2-")))
             started.append(t)
             return t
         from nexus_harness.sim import SimTarget

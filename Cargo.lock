@@ -944,6 +944,7 @@ dependencies = [
  "nexus-schemas",
  "nexus-security",
  "nexus-signin",
+ "nexus-standby",
  "nexus-track-link",
  "nexus-tracker",
  "nexus-worm-log",
@@ -1105,6 +1106,13 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "x509-parser",
+]
+
+[[package]]
+name = "nexus-standby"
+version = "0.1.0"
+dependencies = [
+ "ring",
 ]
 
 [[package]]

@@ -322,11 +322,17 @@ impl Tracker {
         if !r.0.is_empty() {
             return Err("snapshot: trailing bytes".into());
         }
+        let by_address = tracks
+            .values()
+            .filter_map(|t| t.address.map(|a| (a, t.id)))
+            .rev()
+            .collect();
         Ok(Tracker {
             site_lat,
             site_lon,
             edge_node_id,
             tracks,
+            by_address,
             next_id,
             flags: pending,
             withheld,

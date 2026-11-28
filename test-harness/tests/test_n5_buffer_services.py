@@ -78,6 +78,23 @@ def test_nothing_is_buffered_while_connected_and_tracks_are_buffered_when_cut(bu
         t.close()
 
 
+def test_only_live_tracks_are_buffered(buffer_dir):
+    # N-9 moved the buffer's work off the edge's lock (it now copies the tracker); a track that
+    # has gone stale (no report for 6 s) must still not be stored.
+    t = start(buffer_dir)
+    try:
+        t.buffer_start(generate=True)
+        t.cut_backhaul()
+        feed(t, range(2))
+        assert t.buffer_status()["records"] >= COUNT
+        t.wait(7_000, step=100)                  # every track stale (6 s without a report)
+        before = t.buffer_status()["records"]
+        t.wait(1_000, step=100)                  # five more buffer ticks
+        assert t.buffer_status()["records"] == before, "stale tracks are not buffered"
+    finally:
+        t.close()
+
+
 def test_the_buffer_files_hold_nothing_readable(buffer_dir):
     # TC-4.1-07: copy the files and scan them for what an attacker would look for.
     t = start(buffer_dir)

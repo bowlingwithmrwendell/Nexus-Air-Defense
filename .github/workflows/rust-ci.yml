@@ -36,7 +36,7 @@ env:
 jobs:
   rust:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -210,6 +210,25 @@ jobs:
         run: |
           python -m pip install --quiet -r requirements.txt
           python -m pytest --target=services -q -rps
+
+      - name: Release build of the services for the capacity tests (N-9)
+        # Capacity is measured on optimised code, as it ships; a debug build is ~20x slower.
+        run: cargo build --release --locked -p nexus-edge -p nexus-core --features nexus-edge/harness,nexus-core/harness
+
+      - name: Capacity at the edge, release build (N-9 TC-S-01, TC-S-04, TC-S-05)
+        working-directory: test-harness
+        env:
+          NEXUS_REQUIRE_RELEASE: "1"
+        run: python -m pytest --target=services -q -rps tests/test_n9_capacity_services.py
+
+      - name: Keep harness evidence (N-9 capacity results and every other case)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: harness-evidence
+          path: test-harness/evidence/
+          if-no-files-found: warn
+          retention-days: 90
 
       - name: Sprint 3 demo as an acceptance check (fails if any step misbehaves)
         working-directory: test-harness

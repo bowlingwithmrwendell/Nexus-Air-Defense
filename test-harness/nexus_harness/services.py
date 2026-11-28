@@ -738,6 +738,17 @@ class ServicesTarget(Target):
         """A signed bundle as it arrives from the core on the security link."""
         return self._need("nexus-edge", "aero_reference").call("aero_push", wire=wire.decode())
 
+    # ---- N-9: capacity (TC-S-01, TC-S-04, TC-S-05) ------------------------------------------
+
+    def load_start(self, count: int, hz: float = 10.0, seed: int = 21, t0_s: float = 0.0) -> dict:
+        """Starts a full-rate simulated sensor feed of `count` aircraft inside the edge."""
+        return self._need("nexus-edge", "capacity_feed").call(
+            "load_start", count=int(count), hz=float(hz), seed=int(seed), t0_s=float(t0_s))
+
+    def load_stop(self) -> dict:
+        """Stops the feed; what the edge did with it (latency, rates, drops, overload)."""
+        return self._need("nexus-edge", "capacity_feed").call("load_stop")
+
     def aero_status(self) -> dict | None:
         return self._need("nexus-edge", "aero_reference").call("aero_status")
 

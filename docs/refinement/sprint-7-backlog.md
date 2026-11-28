@@ -1,7 +1,7 @@
 # Backlog refinement — Sprint 7: from tested system to live operation
 
 **Status:** proposed for the Product Owner (Nov 27, 2026). Nothing here is committed; tasks are created only at Sprint 7 Planning.
-**Product Owner input (Nov 27):** *"Focus Sprint 7 on scaling telemetry ingestion … from a pure training simulator into a robust operational overlay … increasing concurrency … refining predictive models … update the architecture documentation to reflect this dual capability."* Answers to follow-up questions: **7,500 tracks maximum**, and **radar and ADS-B are the first live feeds**.
+**Product Owner input (Nov 27):** *"Focus Sprint 7 on scaling telemetry ingestion … from a pure training simulator into a robust operational overlay … increasing concurrency … refining predictive models … update the architecture documentation to reflect this dual capability."* Answers to follow-up questions: **7,500 tracks maximum**, and **radar and ADS-B are the first live feeds**. Later the same day: **750 tracks per edge**, and **the baseline is never below today's peak**, so it rises from 5,000 to **5,500**, the FAA's count of aircraft in the sky at peak operational times ("go with 281").
 
 ## Where we start
 
@@ -12,7 +12,7 @@ The blueprint has always described an operational system: edge nodes at sensor s
  ───────────────────────────────────   ──────────────────────────────────────────   ──────────────
  ASTERIX decoding from test blocks ──► live radar/ADS-B feeds over the network       LF-1, LF-2
  harness stand-ins prove each path ──► production edge and core wired to the bus     WIRE-1, WIRE-2
- 5,000-track baseline (N-9)        ──► 7,500 tracks maximum, more work in parallel   SC-1, SC-2
+ 5,000-track baseline (N-9)        ──► 5,500 baseline, 7,500 maximum, 750 per edge   SC-1, SC-2
  SIM flag on every simulated report──► operational vs training mode, never mixed     OP-1
  health messages (N-10)            ──► predictive models (FR-2.1, FR-2.2)            G-5, SP-3
 ```
@@ -35,7 +35,13 @@ The Product Owner pastes these into the Google Doc; the repo's `Architecture.MD`
 
 > Before: … designed to support a baseline threshold of 5000 US standard concurrent tracks.
 >
-> After: … designed to support a baseline threshold of 5,000 US standard concurrent tracks **and a maximum of 7,500 concurrent tracks system-wide, with edge processing still within 50 ms per update.**
+> After: … designed to support a baseline threshold of **5,500** US standard concurrent tracks **(the FAA's count of aircraft at peak operational times) and a maximum of 7,500 concurrent tracks system-wide, with up to 750 tracks per edge node and edge processing still within 50 ms per update.**
+
+```text
+ today's US peak (FAA)     5,500  =  new baseline
+ maximum                   7,500  (~36% headroom)
+ per edge                    750  →  10 edges carry 7,500; 8 carry today's peak
+```
 
 ## Proposed stories (about 50 points)
 
@@ -46,7 +52,7 @@ The Product Owner pastes these into the Google Doc; the repo's `Architecture.MD`
 | **LF-2** | **Sensor feed health:** per-sensor rate, gaps and delay (report time vs edge clock); Caution when a feed is late or thin; shown on the console | FR-1.1, FR-4.2 | 2 + 1 = **3** | LF-1, C-3 |
 | **WIRE-1** | **Production edge and core on the bus:** the shipped binaries (not harness stand-ins) send sealed tracks to the core over mTLS NATS and the core opens them (closes the open item from Sprints 5 and 6) | FR-1.3 | 5 + 3 = **8** | N-4, N-6 |
 | **WIRE-2** | **Aerodrome bundles resent until each edge confirms** (open item from R-3: a push sent before an edge subscribes is otherwise missed) | FR-1.4 | 2 + 1 = **3** | R-3 |
-| **SC-1** | **7,500 tracks at the edge in parallel:** tracking split across cores so one edge holds its share of 7,500 within 50 ms per update; capacity per edge measured and recorded | §3.4 | 5 + 3 = **8** | N-9 |
+| **SC-1** | **750 tracks per edge in parallel, 7,500 system-wide:** tracking split across cores so one edge holds 750 (with headroom measured beyond it) within 50 ms per update; capacity per edge measured and recorded | §3.4 | 5 + 3 = **8** | N-9 |
 | **SC-2** | **Core intake at 7,500 tracks:** the core verifies and opens every edge's messages in parallel without falling behind; backlog and latency measured | §3.4, FR-1.3 | 3 + 2 = **5** | WIRE-1 |
 | **G-5** | **Model card, explainability and lifecycle** for in-product ML (#56, carried slack). Must land before any FR-2.1 model is built | G-1 | 3 + 2 = **5** | — |
 | **SP-3** | **Spike: predictive model approach** for FR-2.1 (trajectory, 30–300 s) and FR-2.2 (health forecasting): candidate methods, training data plan with synthetic data only, how it runs air-gapped, how G-5 applies | FR-2.1, FR-2.2 | 2 + 1 = **3** | G-5 |
@@ -54,22 +60,14 @@ The Product Owner pastes these into the Google Doc; the repo's `Architecture.MD`
 
 **Not proposed for Sprint 7:** building the predictive models themselves. The refinement rule from #198 stands: G-5 first, then a spike, then model stories at Sprint 8 refinement.
 
-## N-5 buffer size (Sprint 6) — the reading taken
+## N-5 buffer size (Sprint 6) — decided
 
-The Product Owner gave **7,500 as the maximum**. This refinement reads that as **system-wide**, not per edge. The share per edge was never set, so N-5 is built with the size as a setting and this default:
-
-```text
- default: 1,500 tracks per edge (7,500 shared by 5 or more edges)
-          × 1 record per track every 5 s × 72 h × ~1.2 KB  ≈  93 GB
- other settings:  1,500 × 1 per second ≈ 465 GB   ·   7,500 × 1 every 5 s ≈ 467 GB
-```
-
-When full, the buffer keeps the newest (Product Owner decision, Nov 25). Change the default by telling Claude the per-edge share and rate.
+**Product Owner, 2026-11-27: 750 tracks per edge.** At one record per track every 5 s for 72 h that is about **46 GB per edge**. It is a setting, so a busy site can be given more. When full, the buffer keeps the newest (Product Owner, 2026-11-25).
 
 ## Open questions for the Product Owner
 
-1. **Is 7,500 the system-wide maximum** (as read here), or per edge?
-2. **The test plan** (catalog TC-4.2-04, TC-S-02, TC-S-03, TC-S-05, TC-S-06, TC-S-08) says "5,000 tracks". Should its master be updated to 7,500 for the scale cases, keeping 5,000 as the baseline?
+1. ~~Is 7,500 system-wide or per edge?~~ **Answered:** 7,500 system-wide, 750 per edge, 5,500 baseline.
+2. **The test plan** (catalog TC-4.2-04, TC-S-02, TC-S-03, TC-S-05, TC-S-06, TC-S-08) says "5,000 tracks". With the new baseline, its master would say 5,500 for the baseline cases and 7,500 for the maximum. Shall I draft that change for the test plan's master?
 3. **OP-1 schema:** marking a track TRAINING needs either a new field in the track message (a `telemetry.track.v3` and a blueprint 3.1 change) or a rule that training nodes never connect to an operational core at all. Which do you prefer?
 4. **"Without the latency of legacy hardware integration":** is there a specific legacy interface or latency figure to meet? Without one, LF-1 keeps the existing 50 ms edge budget.
 

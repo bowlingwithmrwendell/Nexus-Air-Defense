@@ -40,7 +40,7 @@
 
 mod snapshot;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nexus_asterix::geo;
 use nexus_ingest::{Measurement, SensorId, SensorKind};
@@ -334,12 +334,18 @@ fn imm_predict(t: &Track, now_ms: u64) -> ([Model; 2], [f64; 2], Model) {
     (predicted, c, combined)
 }
 
-/// The edge's tracker.
+/// The edge's tracker. `Clone` so a thread can take a copy and let go of the edge's lock at
+/// once (N-9: the islanding buffer).
+#[derive(Clone)]
 pub struct Tracker {
     pub site_lat: f64,
     pub site_lon: f64,
     pub edge_node_id: String,
     tracks: BTreeMap<u32, Track>,
+    /// N-9: which track holds each 24-bit address. An index only: rebuilt from `tracks` on
+    /// restore, never written to a snapshot. At 5,000 tracks, finding the address by scanning
+    /// every track took 90 % of the tracker's time.
+    by_address: HashMap<u32, u32>,
     next_id: u32,
     flags: Vec<Flag>,
     withheld: u64,
@@ -352,6 +358,7 @@ impl Tracker {
             site_lon,
             edge_node_id: edge_node_id.to_string(),
             tracks: BTreeMap::new(),
+            by_address: HashMap::new(),
             next_id: 1,
             flags: Vec::new(),
             withheld: 0,
@@ -360,6 +367,15 @@ impl Tracker {
 
     pub fn tracks(&self) -> impl Iterator<Item = &Track> {
         self.tracks.values()
+    }
+
+    /// N-9: how many tracks are held.
+    pub fn len(&self) -> usize {
+        self.tracks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
     }
 
     pub fn track(&self, id: u32) -> Option<&Track> {
@@ -420,8 +436,8 @@ impl Tracker {
     fn associate(&self, m: &Measurement, e: f64, n: f64, r: &[[f64; 2]; 2]) -> Option<u32> {
         // 1. The 24-bit address identifies the aircraft: radar (Mode S) and ADS-B join here.
         if let Some(a) = m.address {
-            if let Some(t) = self.tracks.values().find(|t| t.address == Some(a)) {
-                return Some(t.id);
+            if let Some(&id) = self.by_address.get(&a) {
+                return Some(id);
             }
         }
         // 2. Otherwise the nearest track inside the gate, never one that belongs to another address.
@@ -584,6 +600,9 @@ impl Tracker {
                 if m.kind == SensorKind::Radar {
                     t.radar_fix = Some((e, n, m.received_ms, r));
                 }
+                if let Some(a) = t.address {
+                    self.by_address.entry(a).or_insert(id);
+                }
                 Outcome::Updated(id)
             }
             None => {
@@ -633,6 +652,9 @@ impl Tracker {
                     withheld: 0,
                 };
                 absorb(&mut t, m);
+                if let Some(a) = t.address {
+                    self.by_address.entry(a).or_insert(id);
+                }
                 self.tracks.insert(id, t);
                 Outcome::Created(id)
             }
@@ -662,7 +684,11 @@ impl Tracker {
             }
         }
         for id in dropped {
-            self.tracks.remove(&id);
+            if let Some(a) = self.tracks.remove(&id).and_then(|t| t.address) {
+                if self.by_address.get(&a) == Some(&id) {
+                    self.by_address.remove(&a);
+                }
+            }
         }
         events
     }

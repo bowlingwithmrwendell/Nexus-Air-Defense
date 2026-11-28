@@ -1,0 +1,175 @@
+"""N-9 (#211): the 5,000-track baseline at the real edge (TC-S-01, TC-S-04, TC-S-05).
+
+Services target, **release build** of the edge with the harness channel: capacity is measured
+on optimised code, as it ships (a debug build is about 20 times slower and proves nothing about
+capacity). The sensor feed runs inside the edge (`load_start`): every 100 ms, one radar scan and
+one ADS-B update of every aircraft, simulator traffic only (G-2 R-3). What is timed is the
+edge's own work, from a block's arrival to its tracks updated, including any wait for the
+edge's lock while the display picture or the islanding buffer runs.
+
+Time-compressed: TC-S-01 says 8 hours and TC-S-05 holds each step 10 minutes; here the holds
+are 30 s and 15 s. The rates are steady after the first second, so longer holds measure the
+same thing. Every result is kept as CI evidence (`test-harness/evidence/`).
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+from nexus_harness.services import REPO_ROOT, ServicesTarget
+from nexus_harness.target import Unsupported
+
+BASELINE = 5_000                       # blueprint 3.4 (N-9 as written)
+RATED = 5_000                          # services/edge link::RATED_TRACKS
+BUDGET_MS = 50.0                       # FR-1.2: edge processing per update
+MIN_HZ = 10.0                          # per track
+RELEASE = Path(os.environ.get("NEXUS_RELEASE_BIN_DIR", REPO_ROOT / "target" / "release"))
+
+
+def edge(**kw) -> ServicesTarget:
+    if not (RELEASE / "nexus-edge").exists():
+        msg = f"N-9 needs a release build of the edge with the harness at {RELEASE} " \
+              "(cargo build --release --features nexus-edge/harness,nexus-core/harness)"
+        if os.environ.get("NEXUS_REQUIRE_RELEASE") == "1":
+            pytest.fail(msg)
+        pytest.skip(msg)
+    try:
+        t = ServicesTarget(bin_dir=RELEASE, **kw)
+    except Unsupported as exc:
+        pytest.skip(f"N-9 needs the services: {exc}")
+    if "capacity_feed" not in t.capabilities("nexus-edge"):
+        t.close()
+        pytest.skip("edge built without the capacity feed")
+    return t
+
+
+def hold(t: ServicesTarget, count: int, seconds: float, t0_s: float = 0.0) -> dict:
+    t.load_start(count=count, t0_s=t0_s)
+    time.sleep(seconds)
+    return t.load_stop()
+
+
+def within_limits(r: dict) -> list[str]:
+    """Every way a run can break the baseline's limits; empty when it holds."""
+    bad = []
+    if r["block_ms"]["max"] > BUDGET_MS:
+        bad.append(f"slowest block {r['block_ms']['max']} ms > {BUDGET_MS} ms")
+    if r["late_scans"]:
+        bad.append(f"{r['late_scans']} scans late (worst lag {r['worst_lag_ms']} ms)")
+    if r["min_track_update_hz"] < MIN_HZ:
+        bad.append(f"slowest track {r['min_track_update_hz']} Hz < {MIN_HZ} Hz")
+    if r["tracks_short_of_reports"] or r["measurements"] != r["expected_measurements"]:
+        bad.append(f"drops: {r['tracks_short_of_reports']} tracks short, "
+                   f"{r['measurements']} of {r['expected_measurements']} reports")
+    if r["refused_blocks"]:
+        bad.append(f"{r['refused_blocks']} blocks refused")
+    if r["aircraft_without_track"] or r["tracks_for_feed"] != r["count"]:
+        bad.append(f"duplicates or losses: {r['tracks_for_feed']} tracks for {r['count']} aircraft")
+    return bad
+
+
+def summary(r: dict) -> dict:
+    return {k: r[k] for k in ("count", "seconds", "scans", "late_scans", "worst_lag_ms",
+                              "block_ms", "scan_ms", "min_track_update_hz", "measurements",
+                              "expected_measurements", "tracks", "tracks_for_feed",
+                              "tracks_short_of_reports", "track_update_max_ms", "link")}
+
+
+@pytest.mark.case("TC-S-01")
+def test_baseline_5000_tracks_within_50_ms_at_10_hz_with_no_drops_or_duplicates(ev):
+    t = edge()
+    try:
+        t0 = t.now
+        r = hold(t, BASELINE, 30)
+        t1 = t.now
+        display_hz = t.display_rate_hz(t0 + 2_000, t1 - 1_000)
+        t.wait(10)
+        overloads = t.log.select("edge_overload", after=t0)
+    finally:
+        t.close()
+    ev.record(edge_build="release", **summary(r), display_frames_hz=round(display_hz, 1),
+              overload_events=len(overloads))
+    ev.notes.append("Time-compressed: 30 s at full rate stands in for TC-S-01's 8 h.")
+    assert r["link"] == "HEALTHY"
+    assert within_limits(r) == []
+    assert r["tracks"] == BASELINE, "one track per aircraft, none extra"
+    assert display_hz >= MIN_HZ, "the console keeps getting pictures at full load"
+    assert overloads == [], "the baseline is within the rated capacity"
+
+
+@pytest.fixture
+def buffer_dir():
+    d = Path(tempfile.mkdtemp(prefix="nad-n9-svc-")) / "buffer"
+    yield d
+    shutil.rmtree(d.parent, ignore_errors=True)
+
+
+@pytest.mark.case("TC-S-04")
+def test_islanded_capacity_is_measured_and_holds_the_baseline(ev, buffer_dir):
+    # Islanded, the edge also seals every live track into the encrypted buffer (N-5).
+    t = edge(keystore=True, edge_env={"NAD_BUFFER_DIR": str(buffer_dir)})
+    steps, capacity, t0_s = [], 0, 0.0
+    try:
+        t.link_keys(key_id=f"n9{time.time_ns() % 10**12}", generate=True)
+        t.buffer_start(generate=True)
+        t.cut_backhaul()
+        t.wait(500)
+        for count in range(BASELINE, 12_001, 500):
+            r = hold(t, count, 10, t0_s)
+            t0_s = r["t_end_s"]
+            bad = within_limits(r)
+            steps.append({**summary(r), "within_limits": not bad, "why_not": bad})
+            if bad:
+                break
+            capacity = count
+        buf = t.buffer_status()
+    finally:
+        t.close()
+    ev.record(edge_build="release", islanded_capacity_tracks=capacity, steps=steps,
+              buffer_records=buf["records"], buffer_dropped=buf["dropped_records"],
+              buffer_error=buf["last_error"])
+    ev.notes.append("Capacity: the most tracks, in steps of 500, at which every limit of the "
+                    "baseline held while islanded with the encrypted buffer running.")
+    assert all(s["link"] == "ISOLATED" for s in steps)
+    assert steps[0]["within_limits"], steps[0]["why_not"]
+    assert capacity >= BASELINE
+    assert buf["last_error"] is None and buf["records"] > 0, "the buffer kept up"
+
+
+@pytest.mark.case("TC-S-05")
+def test_overload_is_reported_and_handled_by_the_stated_rule(ev):
+    t = edge()
+    try:
+        t0 = t.now
+        r6 = hold(t, 6_000, 15)
+        r10 = hold(t, 10_000, 15, r6["t_end_s"])
+        t.wait(10)
+        warn = [e.data for e in t.log.select("alert", after=t0)
+                if e.data["message"].startswith("Edge over capacity")]
+        over = [e.data for e in t.log.select("edge_overload", after=t0)]
+        refused = t.log.select("ingest_refused", after=t0)
+        # Stop the feed: the tracks age out (20 s) and, 10 s after the last breach, it clears.
+        t.wait(35_000, step=500)
+        cleared = [e.data for e in t.log.select("edge_overload_cleared", after=t0)]
+    finally:
+        t.close()
+    ev.record(edge_build="release", at_6000=summary(r6), at_10000=summary(r10),
+              overload_events=over, warnings=len(warn), cleared=cleared)
+    ev.notes.append("Time-compressed: 15 s holds stand in for TC-S-05's 10 min.")
+    # Reported, once, never silent.
+    assert len(over) == 1 and over[0]["tracks"] > RATED and over[0]["rated_tracks"] == RATED
+    assert len(warn) == 1, "one WARNING to the operator, not a flood"
+    # Handled by the rule: every report processed in order, no track dropped for load.
+    for r in (r6, r10):
+        assert r["refused_blocks"] == 0 and r["aircraft_without_track"] == 0
+        assert r["measurements"] == r["expected_measurements"], "no report shed"
+    assert refused == []
+    assert r6["tracks"] == 6_000 and r10["tracks"] == 10_000, "no aircraft hidden"
+    assert within_limits(r6) == [], "6,000 still within the time limits (headroom)"
+    # Cleared once the load is gone.
+    assert len(cleared) == 1 and cleared[0]["worst_tracks"] == 10_000

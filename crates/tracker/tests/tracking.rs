@@ -457,3 +457,38 @@ fn a_turn_with_an_address_never_splits() {
         assert_eq!(tr.tracks().count(), 1, "seed {seed}");
     }
 }
+
+/// N-9: the address index finds the same track a scan would, after a drop and after a restore.
+#[test]
+fn the_address_index_follows_drops_and_restores() {
+    let mut tr = Tracker::new(SITE.0, SITE.1, EDGE);
+    let a = tr
+        .update(&radar_at(10.0, 10.0, 1_000, Some(0xF0_0001)))
+        .track_id();
+    let b = tr
+        .update(&radar_at(-20.0, 5.0, 1_000, Some(0xF0_0002)))
+        .track_id();
+    // The same address joins its track.
+    assert_eq!(
+        tr.update(&radar_at(10.01, 10.0, 2_000, Some(0xF0_0001)))
+            .track_id(),
+        a
+    );
+
+    // A restored tracker joins by address exactly as the original did.
+    let mut copy = Tracker::restore(&tr.snapshot()).unwrap();
+    assert_eq!(
+        copy.update(&radar_at(-20.0, 5.01, 3_000, Some(0xF0_0002)))
+            .track_id(),
+        b
+    );
+    assert_eq!(copy.len(), 2);
+
+    // Dropped tracks leave the index: the address starts a new track, it is not lost.
+    tr.tick(2_000 + nexus_tracker::DROP_MS + 1);
+    assert!(tr.is_empty());
+    let c = tr
+        .update(&radar_at(10.0, 10.0, 30_000, Some(0xF0_0001)))
+        .track_id();
+    assert!(c != a && tr.len() == 1);
+}

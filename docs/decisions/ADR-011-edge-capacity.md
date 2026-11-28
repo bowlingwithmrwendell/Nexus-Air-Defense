@@ -1,0 +1,79 @@
+# ADR-011 — Edge capacity: the 5,000-track baseline, islanded capacity and the overload rule
+
+**Story:** N-9 (#211) · **Status:** Proposed. The overload rule and the rated capacity wait for the Product Owner's review. · **Date:** 2026-11-28
+**Blueprint:** 3.4 (System Scalability), FR-1.2 (edge processing ≤ 50 ms) · **Tests:** TC-S-01, TC-S-04, TC-S-05 (`test-harness/tests/test_n9_capacity_services.py`, on the real edge, release build)
+
+## Context
+
+Blueprint 3.4 sets a baseline of 5,000 concurrent tracks. N-9 asks for proof that the edge holds them:
+- edge processing within 50 ms
+- at least 10 Hz per track
+- no drops and no duplicates
+
+It also asks for the islanded capacity to be recorded (TC-S-04), and for overload to be "reported and handled by a stated rule, never silent" (TC-S-05).
+
+Sprint 7 refinement raises the numbers (a 5,500 baseline, a 7,500 maximum, 750 per edge: SC-1). N-9 proves the Sprint 6 figure as written, and the same tests measure the new ones once SC-1 is built.
+
+## Decision
+
+### 1. How capacity is measured
+
+```text
+  feed thread inside the edge (the sensor network's stand-in; simulator traffic, G-2 R-3)
+    every 100 ms: one radar scan + one ADS-B update of every aircraft, encoded first
+      │ each block "arrives" ─► edge lock ─► ingest ─► tracker ─► overload rule ─► unlock
+      ▼                                     ▲ the display picture (20 Hz) and the islanding
+  timed: arrival → tracks updated           │ buffer take the same lock, so their cost counts
+```
+
+- **Release build.** Capacity is measured on optimised code, as it ships. A debug build is about 20 times slower and says nothing about capacity. CI builds the edge in release with the harness channel for this one test file.
+- **Every scan is delivered.** A scan that starts late, because the edge fell behind, is counted and never skipped.
+- **Drops:** every aircraft must receive both its reports from every scan. **Duplicates:** exactly one track per aircraft, and no extra tracks.
+- **Time-compressed.** The holds are 30 s for TC-S-01 (8 h in the plan) and 15 s per step for TC-S-05 (10 min). The rates are steady after the first second.
+
+### 2. What made 5,000 fit: an address index in the tracker
+
+Before N-9, the tracker found a report's track by scanning every track for its 24-bit address. At 5,000 tracks, one 10 Hz cycle of 10,000 reports took **52 ms** of the 100 ms between scans, in release. **90 %** of that was the scan.
+
+The tracker now keeps an index from address to track, so the cycle takes **10.5 ms**:
+- The index is only a lookup. It is rebuilt from the tracks on restore and never written to a snapshot, so the N-7 replication format is unchanged.
+- It gives the same answers as the scan: the same track for every address, tested after a drop and after a restore.
+
+### 3. What made islanding fit: the buffer copies the tracker
+
+While the edge is islanded, the encrypted buffer (N-5) seals every live track every 5 s. It used to build all those track messages while holding the edge's lock. At 5,000 tracks, that held sensor input up for **63–67 ms**, over the 50 ms budget, and the measurement caught it.
+
+It now copies the tracker under the lock, which takes about 1 ms, and builds the messages from the copy. What is stored is unchanged: the same tracks, the same messages, and the N-5 tests are unchanged.
+
+### 4. The overload rule (TC-S-05)
+
+The edge is **over capacity** while it holds more than **5,000 tracks** (`RATED_TRACKS`), or while any sensor block takes more than **50 ms** from arrival to tracks updated (`BLOCK_BUDGET_MS`). While over capacity:
+
+| | The edge | Why |
+|---|---|---|
+| Reports | processes **every report, in arrival order**. Nothing is shed and no track is dropped for load | Seeing never stops (Design Principle 3). A shed report could hide an aircraft |
+| Operator | gets **one WARNING**, "Edge over capacity: N tracks (rated 5,000), slowest sensor block X ms. Every report is still processed in order; no track is dropped" | Never silent, and never a flood |
+| Log | `edge_overload` is logged with the track count and the slowest block | For the record |
+| Clearing | after **10 s** with no breach, it logs `edge_overload_cleared` with the worst figures | No flapping at the boundary |
+
+### 5. Results (release build, harness host)
+
+| Case | Result |
+|---|---|
+| **TC-S-01** 5,000 tracks, connected | slowest block **19.5 ms** (p99 0.15 ms) · slowest scan 41 ms · slowest track **10.03 Hz** · every report delivered (3,010,000) · 5,000 tracks for 5,000 aircraft · console pictures at 20 Hz · no overload |
+| **TC-S-04** islanded, with the encrypted buffer | **8,500 tracks** within every limit. At 9,000 the edge fell behind (12 late scans, up to 152 ms). Before the buffer fix: 6,000, and once 5,000 itself failed |
+| **TC-S-05** 6,000, then 10,000 | warned once (at 5,040 tracks, during the ramp). Every report processed and no aircraft lost. 6,000 is still within the time limits. At 10,000 the edge falls behind: 71 late scans, up to 0.4 s behind, slowest block 102 ms. Cleared once the load was gone |
+
+The figures are kept as CI evidence (`harness-evidence` artifact, `TC-S-0*.json`). They depend on the host. The harness host is a shared cloud VM, so a site's hardware should be measured with the same test before it goes live.
+
+## Consequences
+
+- At 5,000 tracks the edge spends about a quarter of each 100 ms cycle on tracking, leaving headroom for N-10 health, C-3 alerts and the standby link.
+- **The islanding buffer is sized for 750 tracks per edge** (N-5, Sprint 7's figure). At 5,000 tracks it fills about 6.7 times faster, so it holds about 11 hours instead of 72. SC-1 (750 per edge) matches the buffer; a single edge carrying 5,000 does not.
+- When C-3 (alerts) lands, TC-S-01 is re-run so the recorded figures include the alert service.
+
+## Product Owner review
+
+- [ ] **Rated capacity:** 5,000 tracks per edge (the N-9 figure). SC-1 will change it to 750.
+- [ ] **The overload rule** as in section 3: keep every report, warn once, clear after 10 s.
+- [ ] **Release build** for capacity tests in CI (adds one build step).

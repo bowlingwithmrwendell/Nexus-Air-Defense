@@ -28,6 +28,10 @@ mod airfields;
 #[cfg(feature = "harness")]
 mod cluster;
 
+/// N-9: a full-rate sensor feed for the capacity tests (simulator traffic only).
+#[cfg(feature = "harness")]
+mod load;
+
 /// N-7: the edge clock. Both hosts of a pair count from one origin (NAD_CLOCK_ORIGIN_UNIX_MS,
 /// set by whoever starts the second host) so their events and heartbeat times compare.
 #[cfg(feature = "harness")]
@@ -80,6 +84,7 @@ fn run_harness() -> ExitCode {
         buffer: std::sync::Arc::new(std::sync::Mutex::new(buffer::Status::default())),
         cluster: None,
         started,
+        load: None,
     };
     let stdin = std::io::stdin();
     let result =
@@ -115,6 +120,8 @@ struct Svc {
     cluster: Option<cluster::Cluster>,
     /// The edge clock's zero (shared by both hosts of a pair).
     started: std::time::Instant,
+    /// N-9: the full-rate sensor feed, while one runs.
+    load: Option<load::Feed>,
 }
 
 /// N-5 (#207): while the edge is ISOLATED, every live track is sealed as it would go to the
@@ -382,28 +389,23 @@ mod buffer {
             let mut last_fail_alert: Option<u64> = None;
             loop {
                 std::thread::sleep(tick);
-                // Copy what is needed and let go of the lock at once.
-                let (stop, now, tracks) = {
+                // Copy the tracker and let go of the lock at once. N-9: building 5,000 track
+                // messages under the lock held sensor input up for 60 ms; a copy takes ~1 ms.
+                let (stop, now, copy) = {
                     let s = shared.lock().unwrap();
                     let now = link::now_ms(&s);
                     let isolated = s.monitor.status().as_str() == "ISOLATED";
-                    let tracks: Vec<Value> = if isolated {
-                        let ids: Vec<u32> = s
-                            .tracker
-                            .tracks()
-                            .filter(|t| !t.stale)
-                            .map(|t| t.id)
-                            .collect();
-                        ids.into_iter()
-                            .filter_map(|id| {
-                                s.tracker
-                                    .telemetry(id, now, &link::uuid_v7(), &link::utc_now(), "")
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    (s.stop, now, tracks)
+                    (s.stop, now, isolated.then(|| s.tracker.clone()))
+                };
+                let tracks: Vec<Value> = match &copy {
+                    Some(tr) => tr
+                        .tracks()
+                        .filter(|t| !t.stale)
+                        .filter_map(|t| {
+                            tr.telemetry(t.id, now, &link::uuid_v7(), &link::utc_now(), "")
+                        })
+                        .collect(),
+                    None => Vec::new(),
                 };
                 if stop {
                     break;
@@ -570,6 +572,7 @@ impl nexus_harness_control::Service for Svc {
             "health_report",
             "track_buffer",
             "cluster_roles",
+            "capacity_feed",
         ]
     }
     fn handle(
@@ -690,6 +693,28 @@ impl nexus_harness_control::Service for Svc {
                     return Some(Ok(json!({"refused": "NOT_VIP_OWNER", "accepted": 0})));
                 }
             }
+        }
+        // N-9: a full-rate sensor feed (TC-S-01, -04, -05). Like any sensor input, it goes to
+        // the host holding the virtual IP only.
+        if op == "load_start" {
+            if self.load.is_some() {
+                return Some(Err("a feed is already running: load_stop first".into()));
+            }
+            if let Some(c) = &self.cluster {
+                if !c.state.lock().unwrap().may_ingest() {
+                    return Some(Err("NOT_VIP_OWNER: this host takes no sensor input".into()));
+                }
+            }
+            return Some(load::start(self.shared.clone(), req).map(|f| {
+                self.load = Some(f);
+                json!({"started": true})
+            }));
+        }
+        if op == "load_stop" {
+            return Some(match self.load.take() {
+                Some(f) => Ok(load::stop(f, &self.shared)),
+                None => Err("no feed running".into()),
+            });
         }
         // C-2: where the console is served, if it is (the page and /tracks need a card).
         if op == "console" {
@@ -1120,6 +1145,79 @@ mod link {
         pub replica: bool,
         /// N-7 primary: every input, queued for the standby.
         pub replicate: Option<std::sync::mpsc::SyncSender<nexus_standby::Op>>,
+        /// N-9: the overload rule's state (see [`overload_check`]).
+        pub overload: Overload,
+    }
+
+    /// N-9 (TC-S-05): the edge's stated overload rule.
+    ///
+    /// The edge is **over capacity** while it holds more than [`RATED_TRACKS`] tracks, or a
+    /// sensor block takes longer than [`BLOCK_BUDGET_MS`] from arrival to tracks updated.
+    /// It then:
+    ///  - keeps processing **every report, in arrival order**: nothing is shed, no track is
+    ///    dropped for load (seeing never stops);
+    ///  - raises one WARNING to the operator and logs `edge_overload`, with the track count
+    ///    and the slowest block;
+    ///  - clears only after [`OVERLOAD_CLEAR_MS`] with no breach, and logs that too.
+    ///
+    /// So an overload is never silent, and it never hides an aircraft.
+    #[derive(Debug, Default)]
+    pub struct Overload {
+        pub since_ms: Option<u64>,
+        pub last_breach_ms: u64,
+        /// Slowest block (µs) and most tracks while over capacity, for the record.
+        pub worst_block_us: u64,
+        pub worst_tracks: usize,
+        /// Slowest block since start (µs): the 50 ms budget, measured.
+        pub block_max_us: u64,
+    }
+
+    /// N-9: the tracks one edge is rated for (blueprint 3.4 baseline at the edge).
+    pub const RATED_TRACKS: usize = 5_000;
+    /// N-9: the edge-processing budget per sensor block (FR-1.2).
+    pub const BLOCK_BUDGET_MS: u64 = 50;
+    /// N-9: how long without a breach before the overload clears.
+    pub const OVERLOAD_CLEAR_MS: u64 = 10_000;
+
+    /// N-9: applies the overload rule after a block took `block_us` (see [`Overload`]).
+    pub fn overload_check(s: &mut Shared, now: u64, block_us: u64) {
+        let tracks = s.tracker.len();
+        s.overload.block_max_us = s.overload.block_max_us.max(block_us);
+        if tracks <= RATED_TRACKS && block_us <= BLOCK_BUDGET_MS * 1_000 {
+            return;
+        }
+        s.overload.last_breach_ms = now;
+        s.overload.worst_block_us = s.overload.worst_block_us.max(block_us);
+        s.overload.worst_tracks = s.overload.worst_tracks.max(tracks);
+        if s.overload.since_ms.is_none() {
+            s.overload.since_ms = Some(now);
+            let block_ms = block_us as f64 / 1000.0;
+            s.events.push(
+                json!({"kind": "edge_overload", "t_ms": now, "tracks": tracks,
+                "rated_tracks": RATED_TRACKS, "block_ms": block_ms,
+                "budget_ms": BLOCK_BUDGET_MS}),
+            );
+            s.events
+                .push(json!({"kind": "alert", "t_ms": now, "level": "WARNING",
+                "message": format!("Edge over capacity: {tracks} tracks (rated {RATED_TRACKS}), \
+                    slowest sensor block {block_ms:.1} ms (budget {BLOCK_BUDGET_MS} ms). Every \
+                    report is still processed in order; no track is dropped")}));
+        }
+    }
+
+    /// N-9: clears the overload after [`OVERLOAD_CLEAR_MS`] without a breach (monitor tick).
+    pub fn overload_tick(s: &mut Shared, now: u64) {
+        if let Some(since) = s.overload.since_ms {
+            if now.saturating_sub(s.overload.last_breach_ms) >= OVERLOAD_CLEAR_MS {
+                s.events
+                    .push(json!({"kind": "edge_overload_cleared", "t_ms": now,
+                    "since_ms": since, "worst_tracks": s.overload.worst_tracks,
+                    "worst_block_ms": s.overload.worst_block_us as f64 / 1000.0}));
+                s.overload.since_ms = None;
+                s.overload.worst_block_us = 0;
+                s.overload.worst_tracks = 0;
+            }
+        }
     }
 
     /// The core's side of the revocation lists, as the edge would receive them. Harness only:
@@ -1213,6 +1311,7 @@ mod link {
                 airfields: Default::default(),
                 replica: false,
                 replicate: None,
+                overload: Overload::default(),
             };
             // The edge starts holding the core's current list, as it would in the field.
             push_revocations(&mut s, 0, false);
@@ -1250,6 +1349,14 @@ mod link {
     /// N-1: take one ASTERIX block. A refusal is counted (inside `Ingest`) and logged as an event.
     /// N-2: every accepted measurement goes straight to the tracker.
     pub fn ingest_block(s: &mut Shared, block: &[u8], now: u64) -> Value {
+        let arrived = Instant::now();
+        let v = ingest_block_inner(s, block, now);
+        // N-9: the overload rule sees every block's time from arrival to tracks updated.
+        overload_check(s, now, arrived.elapsed().as_micros() as u64);
+        v
+    }
+
+    fn ingest_block_inner(s: &mut Shared, block: &[u8], now: u64) -> Value {
         // N-7: the standby gets the same input, in the same order, before it is applied.
         crate::cluster::replicate(
             s,
@@ -1920,6 +2027,7 @@ mod link {
                 track_tick(&mut s, now_ms);
             }
             health_tick(&mut s, now_ms);
+            overload_tick(&mut s, now_ms);
             let sample = (!s.probe_paused).then_some(s.link);
             let changed = s.monitor.tick(now_ms, sample);
             // C-2: a new air picture for the display, at most every 50 ms. Lock order is always
@@ -2143,6 +2251,64 @@ mod link {
     }
 
     /// Bug #216: islanding must never be stamped earlier than the cut that caused it.
+    #[cfg(test)]
+    mod overload_rule {
+        use super::*;
+
+        fn kinds(s: &Shared, kind: &str) -> Vec<Value> {
+            s.events
+                .iter()
+                .filter(|e| e["kind"] == kind)
+                .cloned()
+                .collect()
+        }
+
+        #[test]
+        fn a_slow_block_raises_one_warning_and_clears_after_ten_quiet_seconds() {
+            let mut s = Shared::new(Instant::now()).expect("edge state");
+            overload_check(&mut s, 1_000, BLOCK_BUDGET_MS * 1_000); // at the budget: fine
+            assert!(s.overload.since_ms.is_none());
+            overload_check(&mut s, 2_000, BLOCK_BUDGET_MS * 1_000 + 1);
+            overload_check(&mut s, 2_100, 80_000);
+            assert_eq!(s.overload.since_ms, Some(2_000));
+            assert_eq!(kinds(&s, "edge_overload").len(), 1, "once, not per block");
+            let warn = kinds(&s, "alert");
+            assert_eq!(warn.len(), 1);
+            assert_eq!(warn[0]["level"], "WARNING");
+            assert!(warn[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no track is dropped"));
+            overload_tick(&mut s, 2_100 + OVERLOAD_CLEAR_MS - 1);
+            assert!(
+                s.overload.since_ms.is_some(),
+                "not before ten quiet seconds"
+            );
+            overload_tick(&mut s, 2_100 + OVERLOAD_CLEAR_MS);
+            assert!(s.overload.since_ms.is_none());
+            let cleared = kinds(&s, "edge_overload_cleared");
+            assert_eq!(cleared.len(), 1);
+            assert_eq!(cleared[0]["worst_block_ms"], 80.0);
+        }
+
+        #[test]
+        fn more_tracks_than_rated_is_an_overload_and_none_are_dropped() {
+            let mut s = Shared::new(Instant::now()).expect("edge state");
+            let sc = nexus_asterix::scenario::Scenario::new(3, RATED_TRACKS + 1, SITE.0, SITE.1);
+            for b in sc.adsb_blocks(0.0, 0.0).unwrap() {
+                ingest_block(&mut s, &b, 500);
+            }
+            assert_eq!(
+                s.tracker.len(),
+                RATED_TRACKS + 1,
+                "every aircraft is tracked"
+            );
+            let over = kinds(&s, "edge_overload");
+            assert_eq!(over.len(), 1);
+            assert_eq!(over[0]["tracks"].as_u64(), Some(RATED_TRACKS as u64 + 1));
+        }
+    }
+
     #[cfg(test)]
     mod tick_time {
         use super::*;

@@ -1,6 +1,6 @@
 # ADR-010 — Edge N+1 standby: heartbeats, takeover and state replication
 
-**Story:** N-7 (#209). N-8 (#210) comes after it. · **Status:** Proposed. Awaiting human review of the attestation path (G-2 R-2). · **Date:** 2026-11-28
+**Stories:** N-7 (#209), N-8 (#210) · **Status:** Proposed. Awaiting human review of the attestation path (G-2 R-2). · **Date:** 2026-11-28
 **Blueprint:** 4.2 (Regional Edge Cluster N+1 Failover) · **Tests:** TC-4.2-01 to TC-4.2-04 (`test_4_2_n_plus_1.py`, run on the real services) and `test_n7_standby_services.py`
 
 ## Context
@@ -48,7 +48,7 @@ The Sprint 6 Definition of Ready says the virtual IP, heartbeats, power loss and
 6. **Virtual IP (simulated).** The virtual IP is a file both hosts reach, replaced atomically. The last claim wins, as with a gratuitous ARP.
    - Only the host that is primary *and* holds the address takes sensor input; others refuse with `NOT_VIP_OWNER`.
    - A primary that sees the address taken stands down ("deposed").
-   - Fencing it out of band is N-8.
+   - N-8 adds fencing out of band (item 9).
 
 7. **Attestation.**
    - A primary whose attestation fails stands down at once: no input and no replication. It audits `HSM_ATTESTATION_FAILED` (QUARANTINE) and sends a FAIL heartbeat immediately rather than at the next tick; takeover follows in about 1 ms.
@@ -66,13 +66,47 @@ The Sprint 6 Definition of Ready says the virtual IP, heartbeats, power loss and
 | Takeover after detection: power loss | 25–27 ms | ≤ 150 ms |
 | Takeover after the attestation fault | 1 ms | ≤ 150 ms |
 
+## N-8 (#210): fencing and controlled return
+
+```text
+  standby decides the primary failed ─► BMC: power off the primary ─► "off, fenced" ─► claim VIP
+                                         no answer in 60 ms, or "could not" ─► no takeover, P1
+  fenced host started again ─► finds itself on the fence list ─► vip_claim_rejected; does nothing
+  re-admission, a person's step:
+     host boots as a candidate (still fenced) ─► its attestation passes? ─► person clears the fence
+       ─► the primary takes it: snapshot of the whole state, then the live inputs ─► standby only
+  standby itself unhealthy when the primary fails ─► takeover_refused, P1, health DEGRADED to the core
+```
+
+9. **Fence first, always.**
+   - The standby asks the site's BMC to power the failed primary off, and waits up to 60 ms for the answer.
+   - The VIP is claimed only after the BMC has said "off, fenced". If the BMC says no or doesn't answer, there is no takeover and a P1 goes out: two primaries would be worse than a gap.
+   - Measured: the fence adds 1–3 ms to the takeover.
+10. **The fence list belongs to the BMC.**
+    - Only the BMC writes the list. In the harness, the person at the BMC console is the only one who clears it.
+    - A fenced host refuses to act on its own, and the virtual IP refuses its claim (like a switch port shut by the fence). That is two separate checks.
+11. **Controlled return** happens in three audited steps, each naming the person:
+    1. `readmit_check` on the returning host. It must pass attestation, and a hardware fault stays with the host across a power cycle.
+    2. The person clears the fence.
+    3. `accept_standby` on the primary, then `join_as_standby` on the host.
+
+    The host never comes back as primary.
+12. **Snapshot.** A standby that joins a running primary first gets the tracker's whole state, every number stored as its bits. The live inputs follow, in the same signed and numbered stream.
+    - A snapshot is accepted only as frame 1.
+    - The returned host's tracks match the primary's exactly (tested). If the primary then fails, the returned host takes over with the same track IDs (tested).
+    - Ingest statistics (the counts) restart on a returned host; sensor liveness carries over.
+13. **No healthy standby.** A standby that fails attestation or is DEGRADED does not take the site. It raises a P1 to the shift supervisors and site engineering, and sends the core a DEGRADED health report at once.
+
+Simulated here: the BMC (the harness kills the host's process) and its fence list. Real BMC/IPMI control, with its own credentials from the key store, comes with deployment.
+
 ## Not in this story
 
-- Fencing the old primary, controlled return and re-admission (TC-4.2-06 to 08) are N-8. The state a re-admitted standby needs (a snapshot, not a replay from input 1) comes with re-admission.
+- TC-4.2-07's last check, the track update rate, needs baseline traffic on the services target (N-9). Re-admission itself is tested here.
 - The 5,000-track TC-4.2-05 run is N-9. Continuity at 25 tracks with live input is tested here.
 - In CI the harness step has no key store PIN, so these tests skip there with the reason named. Adding the PIN to that step is an open Product Owner decision; the same applies to N-4 and N-5.
 
 ## Review
 
-- [ ] Attestation path reviewed by a human (G-2 R-2): `fault("fail_attestation")`, `take_over` in `services/edge/src/cluster.rs`
+- [ ] Attestation path reviewed by a human (G-2 R-2): `fault("fail_attestation")`, `take_over`, `readmit_check` in `services/edge/src/cluster.rs`
+- [ ] Fence before takeover, and no takeover without a fence (N-8)
 - [ ] Heartbeat key label and ceremony step accepted (ADR-008)

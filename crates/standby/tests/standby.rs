@@ -315,3 +315,78 @@ fn virtual_ip_last_claim_wins() {
     assert_eq!(vip.owner().unwrap().as_deref(), Some("edge-us-sw-04b"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_snapshot_opens_the_stream_and_only_opens_it() {
+    let mac = SoftMac::new(4);
+    let snap = Op::Snapshot {
+        now_ms: 5,
+        bytes: vec![7; 1 << 20],
+    }; // 1 MiB: about 1,500 tracks
+    let wire = [
+        frame(1, &snap, &mac).unwrap(),
+        frame(2, &Op::Tick { now_ms: 6 }, &mac).unwrap(),
+    ]
+    .concat();
+    let mut r = FrameReader::new();
+    let mut cur = std::io::Cursor::new(wire);
+    assert_eq!(r.next(&mut cur, &mac).unwrap(), Some(snap));
+    assert_eq!(
+        r.next(&mut cur, &mac).unwrap(),
+        Some(Op::Tick { now_ms: 6 })
+    );
+    // A snapshot later in the stream would replace the standby's state mid-way: refused.
+    let late = [
+        frame(1, &Op::Tick { now_ms: 1 }, &mac).unwrap(),
+        frame(
+            2,
+            &Op::Snapshot {
+                now_ms: 2,
+                bytes: vec![1],
+            },
+            &mac,
+        )
+        .unwrap(),
+    ]
+    .concat();
+    let mut r = FrameReader::new();
+    let mut cur = std::io::Cursor::new(late);
+    r.next(&mut cur, &mac).unwrap();
+    assert_eq!(r.next(&mut cur, &mac), Err(FrameError::Malformed));
+    // Blocks keep their own limit.
+    assert!(frame(
+        1,
+        &Op::Block {
+            now_ms: 0,
+            bytes: vec![0; MAX_BLOCK + 1]
+        },
+        &mac
+    )
+    .is_err());
+}
+
+#[test]
+fn a_fenced_host_cannot_claim_the_virtual_ip() {
+    let dir = std::env::temp_dir().join(format!("nad-fence-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let vip = Vip::new(dir.join("vip"));
+    vip.claim("edge-us-sw-04a").unwrap();
+    std::fs::create_dir_all(vip.fence_dir()).unwrap();
+    std::fs::write(
+        vip.fence_dir().join("edge-us-sw-04a"),
+        b"fenced by edge-us-sw-04b",
+    )
+    .unwrap();
+    assert!(vip.fenced("edge-us-sw-04a") && !vip.fenced("edge-us-sw-04b"));
+    vip.claim("edge-us-sw-04b").unwrap();
+    assert!(matches!(
+        vip.claim("edge-us-sw-04a"),
+        Err(ClaimError::Fenced)
+    ));
+    assert_eq!(
+        vip.owner().unwrap().as_deref(),
+        Some("edge-us-sw-04b"),
+        "the fenced claim changed nothing"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -122,12 +122,11 @@ def test_only_the_virtual_ip_owner_takes_sensor_input(pair):
     pair.wait(20)
     refused = pair.log.first("ingest_refused", where=lambda e: e.data["reason"] == "NOT_VIP_OWNER")
     assert refused is not None and refused.source == NODE_B
-    # After takeover the old primary, still running, has stood down and refuses too.
+    # After takeover the old primary is fenced (N-8: powered off by its BMC), so it takes
+    # nothing; the new primary does.
     feed(pair, range(2))
     old, _ = fail_over(pair)
-    assert pair.role(old) == "deposed"
-    assert pair.log.first("vip_lost", where=lambda e: e.source == old) is not None
-    assert pair.ingest_at(old, SEED, COUNT, 3.0)["refused"] == "NOT_VIP_OWNER"
+    assert pair.role(old) == "off" and pair.fenced(old)
     feed(pair, [3])
 
 
@@ -206,17 +205,22 @@ def test_two_misses_with_traffic_change_nothing(pair):
 
 
 def test_a_late_heartbeat_within_the_grace_is_not_a_miss(pair):
-    # Jitter on the heartbeat path (10 ms here, inside the 20 ms grace) is not a missed
-    # heartbeat: no warning, no takeover. 40 ms late is one miss: a warning only.
+    # Jitter on the heartbeat path (5 ms here, inside the 20 ms grace) is not a missed
+    # heartbeat: no warning, no takeover. 45 ms late is one miss: a warning only.
+    # (N-8 correction: 10 and 40 ms, timed from the schedule, failed about 1 run in 16 on a
+    # loaded machine; the delay is now timed from the previous heartbeat sent.)
     t0 = pair.now
     for _ in range(5):
-        pair.delay_heartbeat(NODE_A, 10)
+        pair.delay_heartbeat(NODE_A, 5)
         pair.wait(60)
     assert pair.log.select("heartbeat_missed", after=t0) == []
     t1 = pair.now
-    pair.delay_heartbeat(NODE_A, 40)
+    pair.delay_heartbeat(NODE_A, 45)
     pair.wait(200)
-    assert [e.data["misses"] for e in pair.log.select("heartbeat_missed", after=t1)] == [1]
+    # Counted from t0: a miss is stamped with when the heartbeat was due, which can be a few ms
+    # before t1 (bug found in the N-8 20-run check, 1 run in 20).
+    assert t1 >= t0
+    assert [e.data["misses"] for e in pair.log.select("heartbeat_missed", after=t0)] == [1]
     assert pair.log.first("takeover", after=t0) is None and pair.vip_owner == NODE_A
 
 
@@ -257,6 +261,6 @@ def test_attestation_failure_stands_the_primary_down_at_once(pair):
     pair.wait(300)
     take = pair.log.first("takeover", after=t0)
     assert take is not None and take.data["cause"] == "ATTESTATION_FAILURE"
-    assert pair.role(NODE_A) == "failed" and pair.vip_owner == NODE_B
-    assert pair.ingest_at(NODE_A, SEED, COUNT, 3.0)["refused"] == "NOT_VIP_OWNER"
+    # N-8: the failed primary is then fenced (powered off) before the standby takes the site.
+    assert pair.role(NODE_A) == "off" and pair.fenced(NODE_A) and pair.vip_owner == NODE_B
     assert state(pair, NODE_B) == before

@@ -9,6 +9,20 @@
 //!
 //! The pair, the virtual IP and the faults are simulated in the harness (Sprint 6 DoR); the
 //! decision logic is `nexus-standby`, and the tracker the standby keeps warm is the edge's own.
+//!
+//! N-8 (#210): fencing and controlled return.
+//!
+//! ```text
+//!  standby decides the primary failed ─► BMC: power off the primary ─► "off" ─► claim VIP
+//!                                         no answer in 60 ms ─► no takeover, P1 (split brain risk)
+//!  fenced host started again ─► sees itself fenced ─► vip_claim_rejected; does nothing
+//!  re-admission (a person): host boots as a candidate ─► attestation ok? ─► person unfences
+//!      ─► primary accepts it ─► snapshot + live inputs ─► standby (never primary)
+//!  standby unhealthy when the primary fails ─► takeover_refused + P1 + health report to the core
+//! ```
+//!
+//! The BMC is simulated by the harness (power off kills the host's process). The fence list it
+//! keeps is the only way a host is fenced or unfenced; no host can unfence itself.
 
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -32,6 +46,10 @@ pub const QUEUE: usize = 1 << 16;
 pub const CATCH_UP_MS: u64 = 20;
 /// A refused heartbeat raises at most one Warning a minute (every one is still logged).
 pub const REFUSED_ALERT_EVERY_MS: u64 = 60_000;
+/// N-8: how long a standby waits for the BMC to confirm the failed primary is off.
+pub const FENCE_WAIT_MS: u64 = 60;
+/// N-8: who P1 alerts about the site go to.
+pub const P1_AUDIENCE: [&str; 2] = ["ATC Shift Supervisors", "Site Engineering"];
 
 /// The heartbeat key's label in the key store (third key of the ADR-008 ceremony).
 pub fn key_label() -> String {
@@ -46,6 +64,10 @@ pub enum Role {
     Failed,
     /// Another host claimed the virtual IP: this one stood down.
     Deposed,
+    /// N-8: the BMC fenced this host. It does nothing until a person re-admits it.
+    Fenced,
+    /// N-8: booted for re-admission; still fenced, waiting for a person's step.
+    Candidate,
 }
 
 impl Role {
@@ -55,6 +77,8 @@ impl Role {
             Role::Standby => "standby",
             Role::Failed => "failed",
             Role::Deposed => "deposed",
+            Role::Fenced => "fenced",
+            Role::Candidate => "candidate",
         }
     }
 }
@@ -96,6 +120,13 @@ pub struct State {
     refused_alert_ms: Option<u64>,
     pub vip: Vip,
     pub detected: bool,
+    /// N-8: this host has marked itself DEGRADED (harness fault): it will not take the site.
+    pub degraded: bool,
+    /// N-8: where the heartbeats go (the other host).
+    peer_hb: SocketAddr,
+    /// N-8: the site's BMC (simulated by the harness).
+    bmc: SocketAddr,
+    cfg: DetectorConfig,
 }
 
 impl State {
@@ -118,6 +149,7 @@ pub struct Cluster {
     wake: SyncSender<()>,
     stop: Arc<AtomicBool>,
     shared: Arc<Mutex<link::Shared>>,
+    hb_sock: Arc<Mutex<Option<Arc<UdpSocket>>>>,
 }
 
 fn s_of(req: &Value, k: &str) -> Result<String, String> {
@@ -186,12 +218,25 @@ pub fn start(
     let role = match s_of(req, "role")?.as_str() {
         "primary" => Role::Primary,
         "standby" => Role::Standby,
-        r => return Err(format!("role must be primary or standby, not {r}")),
+        "candidate" => Role::Candidate,
+        r => {
+            return Err(format!(
+                "role must be primary, standby or candidate, not {r}"
+            ))
+        }
     };
     let hb_port = port_of(req, "hb_port")?;
     let peer_hb: SocketAddr = ([127, 0, 0, 1], port_of(req, "peer_hb_port")?).into();
     let rep_port = port_of(req, "rep_port")?;
     let vip = Vip::new(s_of(req, "vip_file")?);
+    let bmc: SocketAddr = ([127, 0, 0, 1], port_of(req, "bmc_port")?).into();
+    let requested = s_of(req, "role")?;
+    // N-8: a fenced host never acts on its own; only a re-admission candidate may boot.
+    let role = if vip.fenced(&node) && requested != "candidate" {
+        Role::Fenced
+    } else {
+        role
+    };
     let generate = req.get("generate").and_then(Value::as_bool) == Some(true);
     let num = |k: &str, d: u64| req.get(k).and_then(Value::as_u64).unwrap_or(d);
     let b = DetectorConfig::BLUEPRINT;
@@ -230,6 +275,7 @@ pub fn start(
     if role == Role::Primary {
         vip.claim(&node).map_err(|e| format!("virtual IP: {e}"))?;
     }
+    let attestation_ok = req.get("attestation_fault").and_then(Value::as_bool) != Some(true);
     let (wake, woken) = std::sync::mpsc::sync_channel(4);
     let c = Cluster {
         state: Arc::new(Mutex::new(State {
@@ -239,7 +285,7 @@ pub fn start(
             suppressed: false,
             drop_next: 0,
             delay_next_ms: 0,
-            attestation_ok: true,
+            attestation_ok,
             hb_seq: 0,
             heartbeats_sent: 0,
             last_wire: vec![],
@@ -248,6 +294,10 @@ pub fn start(
             refused_alert_ms: None,
             vip,
             detected: false,
+            degraded: false,
+            peer_hb,
+            bmc,
+            cfg,
         })),
         mac,
         started,
@@ -257,30 +307,9 @@ pub fn start(
         wake,
         stop: Arc::new(AtomicBool::new(false)),
         shared: shared.clone(),
+        hb_sock: Arc::new(Mutex::new(None)),
     };
     let sock = Arc::new(sock);
-    match role {
-        Role::Primary => {
-            let listener = TcpListener::bind(("127.0.0.1", rep_port))
-                .map_err(|e| format!("replication port {rep_port}: {e}"))?;
-            let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
-            shared.lock().unwrap().replicate = Some(tx);
-            let cc = c.clone();
-            std::thread::spawn(move || cc.serve_replication(listener, rx));
-        }
-        _ => {
-            // Until it takes over, this host's tracker moves only with the primary's inputs.
-            shared.lock().unwrap().replica = true;
-            let cc = c.clone();
-            let addr: SocketAddr = ([127, 0, 0, 1], rep_port).into();
-            std::thread::spawn(move || cc.follow_replication(addr));
-            let cc = c.clone();
-            let s2 = sock.clone();
-            std::thread::spawn(move || cc.receive(s2));
-        }
-    }
-    let cc = c.clone();
-    std::thread::spawn(move || cc.send_heartbeats(sock, peer_hb, cfg.interval_ms, woken));
     let t = ms(started);
     push(
         &shared,
@@ -289,6 +318,36 @@ pub fn start(
                     "role": role.as_str()}),
         ],
     );
+    match role {
+        Role::Primary => c.serve_standby(rep_port)?,
+        Role::Standby => c.follow(sock.clone(), rep_port),
+        Role::Fenced => {
+            // Its services came back on their own: it must not take the address back.
+            let mut s = shared.lock().unwrap();
+            let t = link::now_ms(&s);
+            s.events.push(
+                json!({"kind": "vip_claim_rejected", "t_ms": t, "node": node,
+                                  "reason": "FENCED"}),
+            );
+            ha_audit(
+                &mut s,
+                t,
+                &node,
+                "EDGE_VIP_CLAIM",
+                Decision::Deny,
+                &["HOST_FENCED"],
+                "fenced host started again; it stays fenced until a person re-admits it",
+            );
+        }
+        Role::Candidate => {
+            // Waits, fenced, for a person's re-admission step (readmit_check, then join).
+            shared.lock().unwrap().replica = true;
+        }
+        Role::Failed | Role::Deposed => {}
+    }
+    *c.hb_sock.lock().unwrap() = Some(sock.clone());
+    let cc = c.clone();
+    std::thread::spawn(move || cc.send_heartbeats(sock, cfg.interval_ms, woken));
     Ok(c)
 }
 
@@ -307,6 +366,8 @@ impl Cluster {
             "heartbeats_sent": c.heartbeats_sent,
             "refused": c.refused,
             "attestation_ok": c.attestation_ok,
+            "degraded": c.degraded,
+            "fenced": c.vip.fenced(&c.node),
             "rep_written": self.rep_written.load(Ordering::SeqCst),
             "rep_applied": self.rep_applied.load(Ordering::SeqCst),
             "rep_connected": self.rep_connected.load(Ordering::SeqCst),
@@ -331,8 +392,18 @@ impl Cluster {
                 return Ok(json!({"hex": nexus_edge_access::hex(&c.last_wire)}));
             }
             "restore_attestation" => {
-                // The fault is cleared; the role does not change (re-admission is N-8).
+                // The fault is cleared; the role does not change (re-admission is a person's step).
                 c.attestation_ok = true;
+            }
+            "degrade" => {
+                c.degraded = true;
+                let node = c.node.clone();
+                drop(c);
+                let mut s = self.shared.lock().unwrap();
+                let t = link::now_ms(&s);
+                s.events
+                    .push(json!({"kind": "degraded", "t_ms": t, "node": node}));
+                return Ok(json!({}));
             }
             "fail_attestation" => {
                 c.attestation_ok = false;
@@ -381,15 +452,10 @@ impl Cluster {
 
     /// Primary (and a primary that failed attestation, which says so): one heartbeat every
     /// interval on an absolute schedule, or at once when woken.
-    fn send_heartbeats(
-        self,
-        sock: Arc<UdpSocket>,
-        peer: SocketAddr,
-        interval_ms: u64,
-        woken: Receiver<()>,
-    ) {
+    fn send_heartbeats(self, sock: Arc<UdpSocket>, interval_ms: u64, woken: Receiver<()>) {
         let interval = Duration::from_millis(interval_ms);
         let mut next = Instant::now();
+        let mut last_sent: Option<Instant> = None;
         loop {
             let wait = next.saturating_duration_since(Instant::now());
             let timer = match woken.recv_timeout(wait) {
@@ -401,9 +467,14 @@ impl Cluster {
                 return;
             }
             if timer {
+                // Fault: this heartbeat goes `late` ms after one interval from the last one
+                // sent (measured from that send, so scheduling jitter does not add to it).
                 let late = std::mem::take(&mut self.state.lock().unwrap().delay_next_ms);
                 if late > 0 {
-                    std::thread::sleep(Duration::from_millis(late));
+                    let at = last_sent.unwrap_or_else(Instant::now)
+                        + interval
+                        + Duration::from_millis(late);
+                    std::thread::sleep(at.saturating_duration_since(Instant::now()));
                 }
             }
             let mut events = vec![];
@@ -436,8 +507,9 @@ impl Cluster {
                     };
                     match hb.encode(&*self.mac) {
                         Ok(wire) => {
-                            if sock.send_to(&wire, peer).is_ok() {
+                            if sock.send_to(&wire, c.peer_hb).is_ok() {
                                 c.heartbeats_sent += 1;
+                                last_sent = Some(Instant::now());
                             }
                             c.last_wire = wire;
                         }
@@ -560,38 +632,69 @@ impl Cluster {
         }
     }
 
-    /// Standby becomes primary: holds every frame its primary had sent, claims the virtual
-    /// IP, takes sensor input. Logged, alerted and audited.
+    /// Standby becomes primary: holds every frame its primary had sent, has the BMC power the
+    /// failed primary off (N-8), claims the virtual IP, takes sensor input. Logged, alerted
+    /// and audited. If it cannot do all of that safely, it does not take over, and says so.
     fn take_over(&self, cause: Cause, rep_seq: u64) {
         let until = ms(self.started) + CATCH_UP_MS;
         while self.rep_applied.load(Ordering::SeqCst) < rep_seq && ms(self.started) < until {
             std::thread::sleep(Duration::from_millis(1));
         }
         let applied = self.rep_applied.load(Ordering::SeqCst);
-        let (node, peer, healthy) = {
+        let (node, peer, attested, degraded, bmc) = {
             let c = self.state.lock().unwrap();
-            (c.node.clone(), c.peer.clone(), c.attestation_ok)
+            (
+                c.node.clone(),
+                c.peer.clone(),
+                c.attestation_ok,
+                c.degraded,
+                c.bmc,
+            )
         };
-        if !healthy {
-            // A standby that fails its own attestation must not take the site (fail closed).
+        if !attested || degraded {
+            // A standby that is not healthy itself must not take the site (fail closed). The
+            // site is not hidden: P1 to the operators, and the core hears it in a health report.
+            let indicator = if attested {
+                "STANDBY_DEGRADED"
+            } else {
+                "HSM_ATTESTATION_FAILED"
+            };
+            self.refuse(
+                &node,
+                &peer,
+                "STANDBY_UNHEALTHY",
+                indicator,
+                &format!("primary {peer} failed and standby {node} is unhealthy"),
+            );
+            return;
+        }
+        // N-8: fence first. Two hosts must never both act as primary.
+        if let Err(why) = self.fence(&peer, &node, bmc) {
+            self.refuse(
+                &node,
+                &peer,
+                "FENCE_FAILED",
+                "FENCE_FAILED",
+                &format!("primary {peer} failed and could not be fenced ({why})"),
+            );
+            return;
+        }
+        {
             let mut s = self.shared.lock().unwrap();
             let t = link::now_ms(&s);
-            s.events
-                .push(json!({"kind": "takeover_refused", "t_ms": t, "node": node,
-                                  "reason": "STANDBY_UNHEALTHY"}));
+            s.events.push(
+                json!({"kind": "fenced", "t_ms": t, "node": peer, "by": node,
+                                  "via": "BMC"}),
+            );
             ha_audit(
                 &mut s,
                 t,
                 &node,
-                "EDGE_FAILOVER",
-                Decision::Deny,
-                &["HSM_ATTESTATION_FAILED"],
-                "no healthy standby; site not taken over",
+                "EDGE_FENCE",
+                Decision::Quarantine,
+                &[cause.code()],
+                &format!("{peer} powered off through its BMC before takeover"),
             );
-            s.events.push(json!({"kind": "alert", "t_ms": t, "level": "WARNING",
-                "message": format!("{}: primary {peer} failed and standby {node} is unhealthy; no failover",
-                                   link::EDGE_NODE_ID)}));
-            return;
         }
         // Stop applying the old primary's frames before anything else.
         self.shared.lock().unwrap().replica = false;
@@ -603,9 +706,11 @@ impl Cluster {
             s.events
                 .push(json!({"kind": "takeover_failed", "t_ms": t, "node": node,
                                   "reason": format!("virtual IP: {e}")}));
-            s.events
-                .push(json!({"kind": "alert", "t_ms": t, "level": "WARNING",
-                "message": format!("{node}: could not claim the virtual IP: {e}")}));
+            s.events.push(
+                json!({"kind": "alert", "t_ms": t, "level": "WARNING", "priority": "P1",
+                "audience": P1_AUDIENCE,
+                "message": format!("{node}: could not claim the virtual IP: {e}")}),
+            );
             return;
         }
         if applied < rep_seq {
@@ -631,12 +736,229 @@ impl Cluster {
             "EDGE_FAILOVER",
             decision,
             indicators,
-            &format!("N+1 failover to {node}; {peer} stood down"),
+            &format!("N+1 failover to {node}; {peer} fenced"),
         );
         s.events
             .push(json!({"kind": "alert", "t_ms": t, "level": "WARNING",
             "message": format!("{}: failover, {node} took over from {peer} ({})",
                                link::EDGE_NODE_ID, cause.code())}));
+        // The core hears that the site now runs on one host.
+        link::report_health(&mut s, t, "FAILOVER_ACTIVE");
+    }
+
+    /// No takeover: logged, audited, a P1 to the operators and a health report to the core.
+    fn refuse(&self, node: &str, peer: &str, reason: &str, indicator: &str, what: &str) {
+        let mut s = self.shared.lock().unwrap();
+        let t = link::now_ms(&s);
+        s.events.push(
+            json!({"kind": "takeover_refused", "t_ms": t, "node": node, "peer": peer,
+                              "reason": reason}),
+        );
+        ha_audit(
+            &mut s,
+            t,
+            node,
+            "EDGE_FAILOVER",
+            Decision::Deny,
+            &[indicator],
+            &format!("{what}; site not taken over"),
+        );
+        s.events.push(
+            json!({"kind": "alert", "t_ms": t, "level": "WARNING", "priority": "P1",
+            "audience": P1_AUDIENCE,
+            "message": format!("P1: {}: {what}; no failover, the site has no healthy host",
+                               link::EDGE_NODE_ID)}),
+        );
+        link::report_health(&mut s, t, "DEGRADED");
+    }
+
+    /// N-8: asks the site's BMC to power `peer` off, and waits for it to say so.
+    fn fence(&self, peer: &str, node: &str, bmc: SocketAddr) -> Result<(), String> {
+        let sock = UdpSocket::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let nonce = link::uuid_v7();
+        let req = json!({"op": "power_off", "node": peer, "by": node, "nonce": nonce}).to_string();
+        sock.send_to(req.as_bytes(), bmc)
+            .map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + Duration::from_millis(FENCE_WAIT_MS);
+        let mut buf = [0u8; 512];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(format!("no answer from the BMC in {FENCE_WAIT_MS} ms"));
+            }
+            let _ = sock.set_read_timeout(Some(left));
+            let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                continue;
+            };
+            if from != bmc {
+                continue;
+            }
+            let Ok(r) = serde_json::from_slice::<Value>(&buf[..n]) else {
+                continue;
+            };
+            if r["nonce"] != nonce.as_str() || r["node"] != peer {
+                continue;
+            }
+            return if r["power"] == "off" && r["fenced"] == true {
+                Ok(())
+            } else {
+                Err(format!("BMC says {r}"))
+            };
+        }
+    }
+
+    /// Primary: takes a standby on `rep_port`. Its stream opens with a snapshot of this host's
+    /// whole state, taken in the same step as the queue starts, so nothing falls between.
+    fn serve_standby(&self, rep_port: u16) -> Result<(), String> {
+        let listener = TcpListener::bind(("127.0.0.1", rep_port))
+            .map_err(|e| format!("replication port {rep_port}: {e}"))?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
+        {
+            let mut s = self.shared.lock().unwrap();
+            let now = link::now_ms(&s);
+            tx.try_send(Op::Snapshot {
+                now_ms: now,
+                bytes: snapshot(&s),
+            })
+            .map_err(|_| "replication queue")?;
+            s.replicate = Some(tx);
+        }
+        self.rep_written.store(0, Ordering::SeqCst);
+        let cc = self.clone();
+        std::thread::spawn(move || cc.serve_replication(listener, rx));
+        Ok(())
+    }
+
+    /// Standby: follows the primary's stream and listens for its heartbeats.
+    fn follow(&self, sock: Arc<UdpSocket>, rep_port: u16) {
+        // Until it takes over, this host's tracker moves only with the primary's inputs.
+        self.shared.lock().unwrap().replica = true;
+        let cc = self.clone();
+        let addr: SocketAddr = ([127, 0, 0, 1], rep_port).into();
+        std::thread::spawn(move || cc.follow_replication(addr));
+        let cc = self.clone();
+        std::thread::spawn(move || cc.receive(sock));
+    }
+
+    /// N-8 re-admission, step 1 (on the returning host): it checks its own attestation. A
+    /// host that fails it is refused, and stays fenced.
+    pub fn readmit_check(&self, by: &str) -> Value {
+        let (node, ok, role) = {
+            let c = self.state.lock().unwrap();
+            (c.node.clone(), c.attestation_ok && !c.degraded, c.role)
+        };
+        let mut s = self.shared.lock().unwrap();
+        let t = link::now_ms(&s);
+        if role != Role::Candidate || !ok {
+            let reason = if role != Role::Candidate {
+                "NOT_A_CANDIDATE"
+            } else {
+                "ATTESTATION_INVALID"
+            };
+            s.events
+                .push(json!({"kind": "readmit_refused", "t_ms": t, "node": node,
+                                  "reason": reason, "by": by}));
+            ha_audit(
+                &mut s,
+                t,
+                &node,
+                "EDGE_READMIT",
+                Decision::Deny,
+                &[reason],
+                &format!("re-admission asked by {by}; host stays fenced"),
+            );
+            return json!({"ok": false, "reason": reason});
+        }
+        s.events
+            .push(json!({"kind": "readmit_checked", "t_ms": t, "node": node, "by": by}));
+        ha_audit(
+            &mut s,
+            t,
+            &node,
+            "EDGE_READMIT_CHECK",
+            Decision::Allow,
+            &[],
+            &format!("attestation passed; awaiting {by} to clear the fence"),
+        );
+        json!({"ok": true})
+    }
+
+    /// N-8 re-admission, step 3 (on the returning host, after the person cleared the fence):
+    /// joins as standby, never as primary.
+    pub fn join_as_standby(&self, req: &Value) -> Result<Value, String> {
+        let rep_port = port_of(req, "rep_port")?;
+        let peer = s_of(req, "peer")?;
+        let by = s_of(req, "by")?;
+        {
+            let mut c = self.state.lock().unwrap();
+            if c.role != Role::Candidate {
+                return Err(format!("this host is {}, not a candidate", c.role.as_str()));
+            }
+            if c.vip.fenced(&c.node) {
+                return Err("still fenced: a person must clear the fence first".into());
+            }
+            if !c.attestation_ok {
+                return Err("attestation failed".into());
+            }
+            c.peer = peer.clone();
+            c.detector = Detector::new(c.cfg, &peer);
+            c.role = Role::Standby;
+        }
+        let sock = self
+            .hb_sock
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("no heartbeat socket")?;
+        self.follow(sock, rep_port);
+        let node = self.state.lock().unwrap().node.clone();
+        let mut s = self.shared.lock().unwrap();
+        let t = link::now_ms(&s);
+        s.events.push(
+            json!({"kind": "readmitted", "t_ms": t, "node": node, "role": "standby",
+                              "by": by}),
+        );
+        ha_audit(
+            &mut s,
+            t,
+            &node,
+            "EDGE_READMIT",
+            Decision::Allow,
+            &[],
+            &format!("re-admitted by {by} as standby to {peer}"),
+        );
+        Ok(json!({"role": "standby"}))
+    }
+
+    /// N-8 re-admission, step 2 (on the primary): takes the returning host as its standby.
+    pub fn accept_standby(&self, req: &Value) -> Result<Value, String> {
+        let rep_port = port_of(req, "rep_port")?;
+        let peer = s_of(req, "peer")?;
+        let by = s_of(req, "by")?;
+        let node = {
+            let mut c = self.state.lock().unwrap();
+            if c.role != Role::Primary {
+                return Err(format!("this host is {}, not the primary", c.role.as_str()));
+            }
+            if c.vip.fenced(&peer) {
+                return Err(format!("{peer} is still fenced"));
+            }
+            c.peer = peer.clone();
+            c.node.clone()
+        };
+        self.serve_standby(rep_port)?;
+        let mut s = self.shared.lock().unwrap();
+        let t = link::now_ms(&s);
+        ha_audit(
+            &mut s,
+            t,
+            &node,
+            "EDGE_READMIT",
+            Decision::Allow,
+            &[],
+            &format!("{peer} accepted as standby; re-admission by {by}"),
+        );
+        Ok(json!({"accepted": peer}))
     }
 
     /// Primary: one standby connection; every queued input, in order, signed.
@@ -761,8 +1083,65 @@ pub fn apply(s: &mut link::Shared, op: Op) {
             link::ingest_tick(s, now_ms);
             link::track_tick(s, now_ms);
         }
+        Op::Snapshot { bytes, .. } => {
+            if let Err(e) = restore(s, &bytes) {
+                s.events.truncate(n);
+                let t = link::now_ms(s);
+                s.events
+                    .push(json!({"kind": "replication_refused", "t_ms": t,
+                                      "reason": "SNAPSHOT_INVALID", "detail": e}));
+                return;
+            }
+        }
     }
     s.events.truncate(n);
+}
+
+/// N-8: the state a joining standby needs: the tracker, exactly, and each sensor's liveness.
+pub fn snapshot(s: &link::Shared) -> Vec<u8> {
+    let tracker = s.tracker.snapshot();
+    let (started, live) = s.ingest.liveness();
+    let mut b = Vec::with_capacity(tracker.len() + 64);
+    b.extend_from_slice(&(tracker.len() as u32).to_be_bytes());
+    b.extend_from_slice(&tracker);
+    b.extend_from_slice(&started.to_be_bytes());
+    b.push(live.len() as u8);
+    for (id, last, silent) in live {
+        b.extend_from_slice(&[id.sac, id.sic, u8::from(silent), u8::from(last.is_some())]);
+        b.extend_from_slice(&last.unwrap_or(0).to_be_bytes());
+    }
+    b
+}
+
+/// N-8: puts a [`snapshot`] in place. All or nothing: a bad snapshot changes nothing.
+pub fn restore(s: &mut link::Shared, b: &[u8]) -> Result<(), String> {
+    let cut = || "snapshot cut short".to_string();
+    let n = u32::from_be_bytes(b.get(..4).ok_or_else(cut)?.try_into().unwrap()) as usize;
+    let tracker = nexus_tracker::Tracker::restore(b.get(4..4 + n).ok_or_else(cut)?)?;
+    let mut r = b.get(4 + n..).ok_or_else(cut)?;
+    let started = u64::from_be_bytes(r.get(..8).ok_or_else(cut)?.try_into().unwrap());
+    let k = *r.get(8).ok_or_else(cut)? as usize;
+    r = &r[9..];
+    if r.len() != k * 12 {
+        return Err("snapshot: sensor list malformed".into());
+    }
+    let live: Vec<_> = r
+        .chunks(12)
+        .map(|c| {
+            let last = u64::from_be_bytes(c[4..12].try_into().unwrap());
+            (
+                nexus_ingest::SensorId {
+                    sac: c[0],
+                    sic: c[1],
+                },
+                (c[3] == 1).then_some(last),
+                c[2] == 1,
+            )
+        })
+        .collect();
+    s.ingest.set_liveness(started, &live)?;
+    s.tracker = tracker;
+    Ok(())
 }
 
 /// Primary: queue one input for the standby. A full queue means the standby is out of step;

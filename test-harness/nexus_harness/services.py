@@ -24,6 +24,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import weakref
 from pathlib import Path
@@ -44,6 +45,81 @@ KEYSTORE_ENV = ("NAD_PKCS11_MODULE", "NAD_TOKEN_LABEL", "SOFTHSM2_CONF", "SOFTHS
 # N-7: the site's two edge hosts. Each is the normal edge binary in its own process.
 NODE_A, NODE_B = "edge-us-sw-04a", "edge-us-sw-04b"
 CHANNEL = {NODE_A: "nexus-edge", NODE_B: "nexus-edge-b"}
+
+
+class _Bmc:
+    """N-8: the site's BMC, simulated. `power_off` puts the host on the fence list and kills its
+    process outright; only the harness (a person at the BMC console) takes a host off the list.
+
+    Real BMC/IPMI, with its own credentials from the key store, comes with deployment.
+    """
+
+    def __init__(self, target: "ServicesTarget") -> None:
+        self.t = target
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.settimeout(0.1)
+        self.port = self.sock.getsockname()[1]
+        self.requests: list[dict] = []
+        # Faults: "silent" = no answer (unplugged, its network down); "refuses" = answers that
+        # it could not power the host off.
+        self.fault: str | None = None
+        self._stop = False
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def fence_dir(self) -> str:
+        d = os.path.join(self.t._vip_dir or "", "fenced")
+        os.makedirs(d, exist_ok=True)
+        return d
+
+    def fenced(self, node: str) -> bool:
+        return os.path.exists(os.path.join(self.fence_dir(), node))
+
+    def power_off(self, node: str, by: str) -> None:
+        path = os.path.join(self.fence_dir(), node)
+        with open(path + ".tmp", "w") as fh:
+            fh.write(f"fenced by {by}\n")
+        os.replace(path + ".tmp", path)
+        self.t._dead.add(node)
+        ch = self.t.services.get(CHANNEL[node])
+        if ch and ch.proc.poll() is None:
+            ch.proc.kill()
+            ch.proc.wait()
+
+    def unfence(self, node: str) -> None:
+        try:
+            os.remove(os.path.join(self.fence_dir(), node))
+        except FileNotFoundError:
+            pass
+
+    def _serve(self) -> None:
+        while not self._stop:
+            try:
+                data, addr = self.sock.recvfrom(2048)
+            except (socket.timeout, OSError):
+                continue
+            try:
+                req = json.loads(data)
+            except ValueError:
+                continue
+            self.requests.append(req)
+            if self.fault == "silent":
+                continue
+            node = req.get("node")
+            if req.get("op") != "power_off" or node not in CHANNEL:
+                continue
+            if self.fault == "refuses":
+                reply = {"node": node, "nonce": req.get("nonce"), "power": "on", "fenced": False}
+            else:
+                self.power_off(node, str(req.get("by")))
+                reply = {"node": node, "nonce": req.get("nonce"), "power": "off", "fenced": True}
+            self.sock.sendto(json.dumps(reply).encode(), addr)
+
+    def close(self) -> None:
+        self._stop = True
+        self._thread.join(timeout=1)
+        self.sock.close()
 
 
 def _free_port(kind: int) -> int:
@@ -138,6 +214,8 @@ class ServicesTarget(Target):
         self._paired = False
         self._dead: set[str] = set()
         self._vip_dir: str | None = None
+        self._bmc: _Bmc | None = None
+        self._attest_fault: dict[str, bool] = {}
         if keystore or cluster:
             missing = [k for k in KEYSTORE_ENV if not os.environ.get(k)]
             if missing:
@@ -207,8 +285,11 @@ class ServicesTarget(Target):
         self._vip_dir = tempfile.mkdtemp(prefix="nad-vip-")
         hb = {NODE_A: _free_port(socket.SOCK_DGRAM), NODE_B: _free_port(socket.SOCK_DGRAM)}
         self._hb_ports = hb
+        self._bmc = _Bmc(self)
         common = {"vip_file": os.path.join(self._vip_dir, "vip"), "rep_port": _free_port(socket.SOCK_STREAM),
-                  "interval_ms": n2["heartbeat_interval_ms"], "misses": n2["missed_heartbeats"]}
+                  "interval_ms": n2["heartbeat_interval_ms"], "misses": n2["missed_heartbeats"],
+                  "bmc_port": self._bmc.port}
+        self._common = common
         for node, peer, role in ((NODE_A, NODE_B, "primary"), (NODE_B, NODE_A, "standby")):
             self.services[CHANNEL[node]].call(
                 "cluster_start", node=node, peer=peer, role=role, hb_port=hb[node],
@@ -254,6 +335,8 @@ class ServicesTarget(Target):
         return self.services[CHANNEL[node]]
 
     def close(self) -> None:
+        if self._bmc:
+            self._bmc.close()
         for ch in self.services.values():
             ch.close()
         if self._vip_dir:
@@ -289,7 +372,13 @@ class ServicesTarget(Target):
             # N-7: both hosts, merged in time order; each event names the host that raised it.
             batch = []
             for node in self._alive():
-                for ev in self.services[CHANNEL[node]].call("events")["events"]:
+                try:
+                    evs = self.services[CHANNEL[node]].call("events")["events"]
+                except ServiceError:
+                    if node in self._dead:
+                        continue  # powered off by the BMC while we asked: its events went with it
+                    raise
+                for ev in evs:
                     batch.append((int(ev["t_ms"]), node, ev))
             batch.sort(key=lambda b: b[0])
             for t_ms, node, ev in batch:
@@ -345,6 +434,8 @@ class ServicesTarget(Target):
         self._node(node).call("suppress_heartbeats", on=True)
 
     def resume_heartbeats(self, node: str) -> None:
+        if node in self._dead:
+            return  # the fault is gone, but the host is off: nothing to resume
         self._node(node).call("suppress_heartbeats", on=False)
 
     def drop_heartbeats(self, node: str, n: int) -> None:
@@ -355,10 +446,87 @@ class ServicesTarget(Target):
         self._node(node).call("delay_heartbeat", ms=int(ms))
 
     def fail_attestation(self, node: str) -> None:
+        # A hardware fault: it stays with the host across a power cycle until cleared.
+        self._attest_fault[node] = True
         self._node(node).call("fail_attestation")
 
     def restore_attestation(self, node: str) -> None:
-        self._node(node).call("restore_attestation")
+        self._attest_fault[node] = False
+        if node not in self._dead:
+            self._node(node).call("restore_attestation")
+
+    def degrade(self, node: str) -> None:
+        self._node(node).call("degrade")
+
+    # ---- N-8: fencing and controlled return --------------------------------------------
+    def fenced(self, node: str) -> bool:
+        self._node_any(node)
+        return bool(self._bmc and self._bmc.fenced(node))
+
+    def bmc_fault(self, fault: str | None) -> None:
+        """Fault: the BMC is "silent" or "refuses" (a failed primary that cannot be fenced)."""
+        self._node_any(NODE_A)
+        assert self._bmc is not None and fault in (None, "silent", "refuses")
+        self._bmc.fault = fault
+
+    def bmc_requests(self) -> list[dict]:
+        return list(self._bmc.requests) if self._bmc else []
+
+    def _node_any(self, node: str) -> None:
+        if not self._paired:
+            raise Unsupported("cluster_roles on nexus-edge (start the target with cluster=True)")
+        if node not in CHANNEL:
+            raise ServiceError(f"no edge host {node!r}")
+
+    def _boot(self, node: str, role: str) -> _Channel:
+        """Starts the host's process again (power on, or its services restarting)."""
+        self._node_any(node)
+        if node not in self._dead:
+            raise ServiceError(f"{node} is still running")
+        self.services[CHANNEL[node]].close()
+        self._start(CHANNEL[node], binary="nexus-edge")
+        self._dead.discard(node)
+        peer = NODE_B if node == NODE_A else NODE_A
+        ch = self.services[CHANNEL[node]]
+        ch.call("cluster_start", node=node, peer=peer, role=role, hb_port=self._hb_ports[node],
+                peer_hb_port=self._hb_ports[peer], attestation_fault=self._attest_fault.get(node, False),
+                **self._common)
+        return ch
+
+    def restart_services(self, node: str) -> bool:
+        """The failed host's services come back on their own, as the primary they last were.
+        Returns whether it got the virtual IP back (it must not)."""
+        self._boot(node, "primary")
+        self.wait(50)
+        return self.vip_owner == node
+
+    def readmit(self, node: str, by: str = "site.engineer") -> bool:
+        """A person re-admits a fenced host: it boots as a candidate, must pass attestation,
+        then the person clears the fence and the primary takes it as standby. Never primary."""
+        self._node_any(node)
+        if node in self._dead:
+            ch = self._boot(node, "candidate")
+        else:
+            ch = self._node(node)
+        if not ch.call("readmit_check", by=by)["ok"]:
+            self._pull_events()
+            return False
+        assert self._bmc is not None
+        self._bmc.unfence(node)                      # the person, at the BMC console
+        primary = self.vip_owner
+        rep_port = _free_port(socket.SOCK_STREAM)
+        self._node(primary).call("accept_standby", peer=node, rep_port=rep_port, by=by)
+        ch.call("join_as_standby", peer=primary, rep_port=rep_port, by=by)
+        deadline = time.monotonic() + 3.0
+        while True:
+            st = ch.call("cluster_status")
+            if st["last_heartbeat_ms"] is not None and st["rep_connected"] and st["rep_applied"] > 0:
+                break
+            if time.monotonic() > deadline:
+                raise ServiceError(f"{node} did not join as standby: {st}")
+            time.sleep(0.01)
+        self._pull_events()
+        return True
 
     def last_heartbeat_wire(self, node: str) -> bytes:
         """The last heartbeat datagram `node` sent, as it went on the wire (for replay tests)."""

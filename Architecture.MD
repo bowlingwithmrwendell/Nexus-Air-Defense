@@ -5,6 +5,7 @@
 - **Classification & Environment**: Air-gapped, geo-distributed private cloud network completely segregated from the public internet.
 - **Regional Edge Nodes**: Hardened edge compute clusters deployed at radar/sensor sites and regional control centers. Each edge node processes raw sensor telemetry locally to achieve sub-50ms fault isolation and intrusion neutralization before forwarding encrypted summaries to central aggregation nodes.
 - **Central Aggregation & Command Core**: Multi-region active-active private cloud core providing global airspace visibility, cross-sensor correlation, and persistent operator command interfaces.
+- **Operating Modes**: Every edge and core runs in exactly one mode, set by signed configuration and audited when changed. **Operational** mode processes live sensor feeds; any report marked simulated (ASTERIX SIM flag) is refused, counted and raised as a Caution, and never reaches a track. **Training** mode processes simulated feeds only; every track and console is marked TRAINING, and nothing from a training node enters the operational picture. A node never mixes the two.
 - **Source Control & CI/CD**: All source code, infrastructure-as-code (IaC), and configuration manifests are hosted in a **private GitHub repository** with strict branch protection, signed commits, and offline artifact mirroring for air-gapped deployment.
 
 ### Design Principle: Strict Access by Default
@@ -22,7 +23,7 @@ Nexus Air Defense ships with the strictest access rules. Logins are never cached
 
 ### 2.1 Telemetry Ingestion & Edge Processing
 
-- **FR-1.1 Multi-Sensor Ingestion**: Ingest radar tracks, ADS-B/IFF transponders, RF spectrum monitors, and environmental telemetry via deterministic low-latency message buses.
+- **FR-1.1 Multi-Sensor Ingestion**: Ingest radar tracks, ADS-B/IFF transponders, RF spectrum monitors, and environmental telemetry via deterministic low-latency message buses. First live feeds: radar (ASTERIX CAT048) and ADS-B (ASTERIX CAT021) from sensors on the site network; each sensor is bound to its network source, and reports from any other source are refused and counted. IFF, RF and environmental feeds follow.
 - **FR-1.2 Local Edge Filtering & Correlation**: Deduplicate tracks, apply Kalman filtering for trajectory smoothing, and detect anomalies locally at the edge node within ≤ 50 ms.
 - **FR-1.3 Encrypted Backhaul**: Transmit compressed, AES-256-GCM encrypted telemetry payloads over dedicated private fiber/microwave links using mutual TLS (mTLS) with hardware-backed certificates (HSM/TPM).
 - **FR-1.4 Aeronautical Reference Data**: Maintain an air-gapped register of every US aerodrome in the FAA NASR publication, keyed by FAA location identifier, with ICAO code as a second key and IATA code kept as a display label only. Load it through a signed, two-person import each 28-day cycle; the core and every edge refuse any unsigned, altered or older bundle. Each edge keeps its last good copy while isolated. When the current cycle expires without a new import, the last data stays in use and consoles raise a Caution "Aeronautical data out of date". Used by FR-2.1 (protected zones) and FR-4.1 (map layer and labels).
@@ -122,7 +123,7 @@ A null value means it was not measured or not predicted; the node never fills it
 
 ### 3.4 System Scalability
 
-Concurrent track capacity is not fixed and scales dynamically based on available edge and core hardware resources, designed to support a baseline threshold of 5000 US standard concurrent tracks.
+Concurrent track capacity is not fixed and scales dynamically based on available edge and core hardware resources, designed to support a baseline threshold of 5,500 US standard concurrent tracks (the FAA's count of aircraft at peak operational times) and a maximum of 7,500 concurrent tracks system-wide, with up to 750 tracks per edge node and edge processing still within 50 ms per update.
 
 ## 4. Failover, High Availability & Resilience Protocols
 

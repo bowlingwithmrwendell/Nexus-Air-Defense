@@ -21,6 +21,13 @@
 //   R-3: "Aeronautical data out of date — cycle … expired" in caution colour while the node's
 //   aerodrome cycle has expired (the data stays in use).
 //
+// R-6 (#133): airfields on the scope, and "near KDFW" on track labels.
+//
+//   ⊕ KDFW DFW     operational public or military airport within 60 NM: a ringed cross,
+//                  ICAO code (or FAA LID), and the IATA code as a display label only
+//   ◆── 1200 FL035 near KDFW   the nearest of those within 10 NM, worked out by the node
+//                              from the track's position; the track message is unchanged
+//
 // Rules this file keeps:
 // - Nothing is stored in the browser: no cookies, localStorage, sessionStorage, IndexedDB,
 //   Cache API or service worker (test/storage.test.mjs checks the built file). The server also
@@ -85,6 +92,20 @@ export interface Track {
   squawk: string | null;
   callsign: string | null;
   stale: boolean;
+  /** R-6: the nearest airfield within 10 NM (its ICAO code or LID), or null. */
+  near: string | null;
+}
+
+/** R-6: one airfield on the map layer, east/north of the node in NM. */
+export interface Airfield {
+  id: string;
+  lid: string;
+  /** IATA code: a display label only, never used to find anything. */
+  iata: string | null;
+  name: string;
+  military: boolean;
+  e: number;
+  n: number;
 }
 
 /** R-3: the node's aerodrome data status. Old data stays in use; `caution` says when it is old. */
@@ -103,6 +124,8 @@ export interface Frame {
   tracks: Track[];
   /** null when the node has no aerodrome data set up at all. */
   aero: Aero | null;
+  /** R-6: the airfields on the map layer (none before the node holds aerodrome data). */
+  airfields: Airfield[];
 }
 
 const LINKS = ["HEALTHY", "DEGRADED", "ISOLATED", "UNKNOWN"];
@@ -130,10 +153,24 @@ export function parseFrame(text: string): Frame | null {
       return null;
     if (!num(r.age_ms) || !(r.alt_ft === null || num(r.alt_ft))) return null;
     if (!strOrNull(r.squawk) || !strOrNull(r.callsign) || typeof r.stale !== "boolean") return null;
+    const near = r.near === undefined ? null : r.near;
+    if (!strOrNull(near)) return null;
     tracks.push({
       id: r.id, e: r.e, n: r.n, ve_kt: r.ve_kt, vn_kt: r.vn_kt, age_ms: r.age_ms,
-      alt_ft: r.alt_ft, squawk: r.squawk, callsign: r.callsign, stale: r.stale,
+      alt_ft: r.alt_ft, squawk: r.squawk, callsign: r.callsign, stale: r.stale, near,
     });
+  }
+  const airfields: Airfield[] = [];
+  if (f.airfields !== undefined) {
+    if (!Array.isArray(f.airfields)) return null;
+    for (const a of f.airfields as unknown[]) {
+      if (typeof a !== "object" || a === null) return null;
+      const r = a as Record<string, unknown>;
+      if (typeof r.id !== "string" || typeof r.lid !== "string" || !strOrNull(r.iata)) return null;
+      if (typeof r.name !== "string" || typeof r.military !== "boolean" || !num(r.e) || !num(r.n))
+        return null;
+      airfields.push({ id: r.id, lid: r.lid, iata: r.iata, name: r.name, military: r.military, e: r.e, n: r.n });
+    }
   }
   let aero: Aero | null = null;
   if (f.aero !== undefined && f.aero !== null) {
@@ -148,6 +185,7 @@ export function parseFrame(text: string): Frame | null {
   }
   return {
     frame_ms: f.frame_ms, picture_ms: f.picture_ms, link: f.link as Frame["link"], tracks, aero,
+    airfields,
   };
 }
 
@@ -176,10 +214,54 @@ export function flightLevel(altFt: number | null): string {
   return `FL${String(fl).padStart(3, "0")}`;
 }
 
-/** The track label: squawk (or callsign), flight level, and STALE when it is. */
+/** The track label: squawk (or callsign), flight level, "near KDFW" (R-6), STALE when it is. */
 export function label(t: Track, stale: boolean): string {
   const who = t.squawk ?? t.callsign ?? "----";
-  return `${who} ${flightLevel(t.alt_ft)}${stale ? " STALE" : ""}`;
+  const near = t.near ? ` near ${t.near}` : "";
+  return `${who} ${flightLevel(t.alt_ft)}${near}${stale ? " STALE" : ""}`;
+}
+
+/** R-6: an airfield's label: its code, then the IATA code when it adds something. */
+export function airfieldLabel(a: Airfield): string {
+  return a.iata && a.iata !== a.id ? `${a.id} ${a.iata}` : a.id;
+}
+
+/** R-6: draws each airfield as a ringed cross with its label; returns how many it drew. */
+export function drawAirfields(
+  g: Pen,
+  airfields: Airfield[],
+  cx: number,
+  cy: number,
+  ppn: number,
+  color: string,
+): number {
+  g.font = "11px system-ui, sans-serif";
+  g.textAlign = "left";
+  g.textBaseline = "middle";
+  g.lineWidth = 1;
+  g.strokeStyle = color;
+  g.fillStyle = color;
+  g.setLineDash([]);
+  for (const a of airfields) {
+    const x = cx + a.e * ppn;
+    const y = cy - a.n * ppn;
+    g.beginPath();
+    // A ring drawn as an octagon (the Pen has no arc), with a cross through it.
+    for (let k = 0; k <= 8; k++) {
+      const ang = (k * Math.PI) / 4;
+      const px = x + 5 * Math.cos(ang);
+      const py = y + 5 * Math.sin(ang);
+      if (k === 0) g.moveTo(px, py);
+      else g.lineTo(px, py);
+    }
+    g.moveTo(x - 7, y);
+    g.lineTo(x + 7, y);
+    g.moveTo(x, y - 7);
+    g.lineTo(x, y + 7);
+    g.stroke();
+    g.fillText(airfieldLabel(a), x + 9, y + 9);
+  }
+  return airfields.length;
 }
 
 /** The banner. The console never offers control, so it always says VIEW ONLY; the link state
@@ -405,7 +487,10 @@ function boot(): void {
     if (g && frame) {
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
-      drawTracks(g, frame.tracks, w / 2, h / 2, pixelsPerNm(w, h, RANGE_NM), feedAge, feedAge, colors);
+      const ppn = pixelsPerNm(w, h, RANGE_NM);
+      // R-6: airfields under the tracks, in the dim text colour so tracks stay on top.
+      drawAirfields(g, frame.airfields, w / 2, h / 2, ppn, colors.stale);
+      drawTracks(g, frame.tracks, w / 2, h / 2, ppn, feedAge, feedAge, colors);
     }
     redraws.tick(now);
     clock.textContent = utcClock(new Date());

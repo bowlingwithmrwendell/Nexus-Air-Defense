@@ -118,3 +118,16 @@ Measured against the 2026-10-01 cycle:
 - 2,158 of 19,427 fields labelled
 - 0 conflicts
 - 20 US codes matched no field (closed or unlisted strips and seaplane bases)
+
+## R-6 as built (2026-11-28, #133)
+
+The console map layer and the "near" label (`services/edge/src/airfields.rs`, `console/src/app.ts`):
+
+| | Rule | Why |
+|---|---|---|
+| On the layer | Operational **airports**, **public or military**, within **60 NM** of the site (the scope's range) | Private strips and heliports would bury the scope: the register holds 426 fields of every kind within 60 NM of the harness site near DFW; 34 pass this rule |
+| Symbol and label | A ringed cross. It is labelled with the ICAO code (or the FAA LID if there is none), plus the IATA code when it differs. Example: `KDFW DFW`, `0F2` | ICAO and LID are the keys (§2); the IATA code is shown, never used to find a field |
+| "near" label | `near KDFW`: the nearest layer field within **10 NM** of the track, worked out by the edge from the track's position at every picture | Display only: `telemetry.track.v2` is unchanged (tested) |
+| A new cycle | The layer is worked out again from the new held bundle | A closed field leaves the scope (tested) |
+
+The 60 NM and 10 NM limits and the public-or-military rule are open to the Product Owner's review, and are constants in `airfields.rs`.

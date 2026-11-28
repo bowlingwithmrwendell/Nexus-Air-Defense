@@ -38,6 +38,8 @@ pub struct Picture {
     pub tracks_json: String,
     /// R-3: the aerodrome data status as JSON (`null` when the edge has no import key yet).
     pub aero_json: String,
+    /// R-6: the airfields on the map layer, as a JSON array.
+    pub airfields_json: String,
 }
 
 #[derive(Debug, Default)]
@@ -70,11 +72,11 @@ impl Feed {
 pub fn frame_json(frame_ms: u64, picture: Option<&Picture>) -> String {
     match picture {
         Some(p) => format!(
-            "{{\"frame_ms\":{frame_ms},\"picture_ms\":{},\"link\":\"{}\",\"tracks\":{},\"aero\":{}}}",
-            p.at_ms, p.link, p.tracks_json, p.aero_json
+            "{{\"frame_ms\":{frame_ms},\"picture_ms\":{},\"link\":\"{}\",\"tracks\":{},\"aero\":{},\"airfields\":{}}}",
+            p.at_ms, p.link, p.tracks_json, p.aero_json, p.airfields_json
         ),
         None => format!(
-            "{{\"frame_ms\":{frame_ms},\"picture_ms\":null,\"link\":\"UNKNOWN\",\"tracks\":[],\"aero\":null}}"
+            "{{\"frame_ms\":{frame_ms},\"picture_ms\":null,\"link\":\"UNKNOWN\",\"tracks\":[],\"aero\":null,\"airfields\":[]}}"
         ),
     }
 }
@@ -127,19 +129,21 @@ mod tests {
     fn frames_carry_the_newest_picture() {
         assert_eq!(
             frame_json(7, None),
-            r#"{"frame_ms":7,"picture_ms":null,"link":"UNKNOWN","tracks":[],"aero":null}"#
+            r#"{"frame_ms":7,"picture_ms":null,"link":"UNKNOWN","tracks":[],"aero":null,"airfields":[]}"#
         );
         let p = Picture {
             at_ms: 5,
             link: "ISOLATED",
             tracks_json: r#"[{"id":"T1"}]"#.into(),
             aero_json: r#"{"caution":"Aeronautical data out of date"}"#.into(),
+            airfields_json: r#"[{"id":"KDFW"}]"#.into(),
         };
         let v: serde_json::Value = serde_json::from_str(&frame_json(9, Some(&p))).unwrap();
         assert_eq!(v["link"], "ISOLATED");
         assert_eq!(v["picture_ms"], 5);
         assert_eq!(v["tracks"][0]["id"], "T1");
         assert_eq!(v["aero"]["caution"], "Aeronautical data out of date");
+        assert_eq!(v["airfields"][0]["id"], "KDFW");
 
         let feed = Arc::new(Mutex::new(Feed::default()));
         let h = spawn(feed.clone(), Instant::now());

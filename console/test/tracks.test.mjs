@@ -8,9 +8,9 @@ import {
 
 const track = (over = {}) => ({
   id: "EDGE-US-SW-04-T00001", e: 10, n: -5, ve_kt: 360, vn_kt: 0, age_ms: 0,
-  alt_ft: 3500, squawk: "1200", callsign: null, stale: false, ...over,
+  alt_ft: 3500, squawk: "1200", callsign: null, stale: false, near: null, ...over,
 });
-const frame = (over = {}) => ({ frame_ms: 100, picture_ms: 90, link: "HEALTHY", tracks: [track()], aero: null, ...over });
+const frame = (over = {}) => ({ frame_ms: 100, picture_ms: 90, link: "HEALTHY", tracks: [track()], aero: null, airfields: [], ...over });
 const aero = (over = {}) => ({ cycle_effective: "2026-10-01", cycle_expires: "2026-10-29", expired: false, caution: null, ...over });
 
 test("a good picture is read; anything malformed is refused whole", () => {

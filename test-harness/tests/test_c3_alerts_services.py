@@ -244,8 +244,15 @@ def test_one_click_on_the_console_acknowledges_as_the_card_holder(console):
     assert post_ack(t, pki, line["id"], header=False)[0] == 403, "console header required"
     status, body = post_ack(t, pki, line["id"])
     assert status == 200 and json.loads(body)["by"] == OPERATOR
-    shown = [x for x in frame(t, pki)["alerts"]["lines"] if x["id"] == line["id"]][0]
-    assert shown["acknowledged"] and shown["acked_by"] == OPERATOR
+    # Frames are built every 50 ms: the acknowledgment is on screen within a few frames.
+    t0 = time.monotonic()
+    while True:
+        shown = [x for x in frame(t, pki)["alerts"]["lines"] if x["id"] == line["id"]][0]
+        if shown["acknowledged"]:
+            break
+        assert time.monotonic() - t0 < 0.2, "the acknowledgment did not reach the console in 200 ms"
+        time.sleep(0.02)
+    assert shown["acked_by"] == OPERATOR
     t.wait(50)
     assert [a["decision"] for a in audits(t)] == ["DENY", "ALLOW"]
     assert all(a["actor"]["principal_id"] == OPERATOR for a in audits(t)), "the card's name"

@@ -410,6 +410,50 @@ impl nexus_harness_control::Service for Svc {
                     _ => Err("scenario could not be encoded".into()),
                 }
             }
+            // N-3: one aircraft's ADS-B, shifted by (d_east, d_north) NM from where the
+            // scenario puts it: a spoofer, for tests. Synthetic data only (G-2 R-3).
+            "ingest_spoof" => {
+                let seed = req
+                    .get("seed")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1);
+                let count = req
+                    .get("count")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(20) as usize;
+                let index = req
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let t_s = num("t_s").unwrap_or(0.0);
+                let mut sc = nexus_asterix::scenario::Scenario::new(
+                    seed,
+                    count.min(5000),
+                    link::SITE.0,
+                    link::SITE.1,
+                );
+                match sc.aircraft.get(index).cloned() {
+                    None => Err("no such aircraft in the scenario".into()),
+                    Some(mut a) => {
+                        a.east_nm += num("d_east").unwrap_or(0.0);
+                        a.north_nm += num("d_north").unwrap_or(0.0);
+                        sc.aircraft = vec![a];
+                        match sc.adsb_blocks(0.0, t_s) {
+                            Ok(blocks) => {
+                                let t = link::now_ms(&s);
+                                let mut accepted = 0u64;
+                                for b in &blocks {
+                                    accepted += link::ingest_block(&mut s, b, t)["accepted"]
+                                        .as_u64()
+                                        .unwrap_or(0);
+                                }
+                                Ok(json!({"accepted": accepted}))
+                            }
+                            Err(_) => Err("spoofed report could not be encoded".into()),
+                        }
+                    }
+                }
+            }
             "ingest_counts" => {
                 let id = nexus_ingest::SensorId {
                     sac: num("sac").unwrap_or(0.0) as u8,
@@ -428,6 +472,7 @@ impl nexus_harness_control::Service for Svc {
             // with no signature, for inspection only; what goes to the core is `seal_track`
             // (N-4: signed and encrypted in the key store).
             "tracks" => {
+                let now_ms = link::now_ms(&s);
                 let ids: Vec<u32> = s.tracker.tracks().map(|t| t.id).collect();
                 Ok(json!({
                     "count": ids.len(),
@@ -436,6 +481,12 @@ impl nexus_harness_control::Service for Svc {
                     // Total updates across live tracks: rises only while tracking runs.
                     "updates": s.tracker.tracks().map(|t| u64::from(t.hits)).sum::<u64>(),
                     "update_max_us": s.track_update_max_us,
+                    // N-3: tracks with a flagged report in the last 30 s, and ADS-B reports
+                    // held back for disagreeing with radar by less than 0.5 NM.
+                    "flagged": s.tracker.tracks()
+                        .filter(|t| nexus_tracker::flagged(t, now_ms))
+                        .count(),
+                    "withheld": s.tracker.withheld(),
                 }))
             }
             // R-3: aerodrome data from the core. `aero_key` sets the import public key (in the
@@ -552,6 +603,8 @@ mod link {
         pub tracker: nexus_tracker::Tracker,
         /// N-2: slowest single track update so far (microseconds), for the 50 ms budget.
         pub track_update_max_us: u64,
+        /// N-3: when each track last raised a flag alert (one Caution per track per 30 s).
+        pub flag_alert_ms: std::collections::BTreeMap<u32, u64>,
         /// C-2: when the last air picture went to the display feed.
         pub picture_ms: Option<u64>,
         /// N-10: health messages (system.health.v2), recorded locally; sent while connected.
@@ -644,6 +697,7 @@ mod link {
                 measurements: 0,
                 tracker: nexus_tracker::Tracker::new(SITE.0, SITE.1, EDGE_NODE_ID),
                 track_update_max_us: 0,
+                flag_alert_ms: std::collections::BTreeMap::new(),
                 picture_ms: None,
                 health: Health::new(),
                 aero: None,
@@ -693,12 +747,46 @@ mod link {
                     s.track_update_max_us =
                         s.track_update_max_us.max(t0.elapsed().as_micros() as u64);
                 }
+                track_flags(s, now);
                 json!({"accepted": m.len()})
             }
             Err(e) => {
                 s.events.push(json!({"kind": "ingest_refused", "t_ms": now,
                     "reason": e.code(), "detail": e.to_string()}));
                 json!({"refused": e.code()})
+            }
+        }
+    }
+
+    /// N-3: every flagged report is logged with its sensor and reason. The operator gets a
+    /// Caution, at most one per track per 30 s so a spoofer cannot flood the console (every
+    /// flag is still logged). Nothing else happens automatically.
+    pub fn track_flags(s: &mut Shared, now: u64) {
+        for f in s.tracker.drain_flags() {
+            let track_id = format!("{EDGE_NODE_ID}-T{:05}", f.track);
+            let kind = match f.kind {
+                nexus_ingest::SensorKind::Radar => "RADAR",
+                nexus_ingest::SensorKind::Adsb => "ADS_B",
+            };
+            s.events.push(
+                json!({"kind": "track_flagged", "t_ms": f.at_ms, "track": f.track,
+                "track_id": track_id, "sensor": format!("{}/{}", f.sensor.sac, f.sensor.sic),
+                "sensor_kind": kind, "reason": f.reason.code(),
+                "distance_nm": (f.distance_nm * 100.0).round() / 100.0}),
+            );
+            let due = s
+                .flag_alert_ms
+                .get(&f.track)
+                .is_none_or(|&last| now.saturating_sub(last) > nexus_tracker::FLAG_HOLD_MS);
+            if due {
+                s.flag_alert_ms.insert(f.track, now);
+                let what = match f.reason {
+                    nexus_tracker::FlagReason::DisagreesWithRadar => "disagrees with radar",
+                    nexus_tracker::FlagReason::OutsidePrediction => "is far outside the track",
+                };
+                let sensor = if kind == "RADAR" { "Radar" } else { "ADS-B" };
+                s.events.push(json!({"kind": "alert", "t_ms": now, "level": "CAUTION",
+                    "message": format!("{track_id}: {sensor} report {what} by {:.1} NM (sensor {}/{}); not used,                         no automatic action", f.distance_nm, f.sensor.sac, f.sensor.sic)}));
             }
         }
     }

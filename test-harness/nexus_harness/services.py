@@ -224,6 +224,14 @@ class ServicesTarget(Target):
         self._fed = True
         return self._need("nexus-edge", "sensor_ingest").call("ingest_scenario", seed=seed, count=count, t_s=t_s)
 
+    def ingest_spoof(self, *, seed: int, count: int, index: int, t_s: float,
+                     d_east: float = 0.0, d_north: float = 0.0) -> dict:
+        """N-3: aircraft `index`'s ADS-B shifted by (d_east, d_north) NM: a spoofer (synthetic)."""
+        self._fed = True
+        return self._need("nexus-edge", "sensor_ingest").call(
+            "ingest_spoof", seed=seed, count=count, index=index, t_s=t_s,
+            d_east=d_east, d_north=d_north)
+
     def ingest_hex(self, hex_block: str) -> dict:
         self._fed = True
         return self._need("nexus-edge", "sensor_ingest").call("ingest_hex", hex=hex_block)

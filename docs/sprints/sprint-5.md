@@ -1,6 +1,6 @@
 # Sprint 5 — Planning, Review and Retrospective
 
-**Sprint:** 5 (Edge Sensing begins: live tracks on screen) · **Dates:** Nov 26 – Dec 9, 2026 (Sprint 4 closed early, Nov 25) · **Status:** CLOSED (Nov 27) when the Product Owner merges this review · 49 of 49
+**Sprint:** 5 (Edge Sensing begins: live tracks on screen) · **Dates:** Nov 26 – Dec 9, 2026 (Sprint 4 closed early, Nov 25) · **Status:** CLOSED (Nov 27) · 49 of 49 · Product Owner merged the review and retrospective as written (#257)
 **Product Owner / Scrum Master:** Wendell Killette · **Board:** Nexus Air Defense — Delivery · **Planned:** Nov 25, 2026
 
 ## Sprint goal

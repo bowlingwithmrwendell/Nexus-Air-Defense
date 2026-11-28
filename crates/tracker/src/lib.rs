@@ -40,7 +40,7 @@
 
 mod snapshot;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nexus_asterix::geo;
 use nexus_ingest::{Measurement, SensorId, SensorKind};
@@ -340,6 +340,11 @@ pub struct Tracker {
     pub site_lon: f64,
     pub edge_node_id: String,
     tracks: BTreeMap<u32, Track>,
+    /// N-9: which track holds each 24-bit address, so a report finds its aircraft in one
+    /// lookup instead of a pass over every track (at 5,000 tracks that pass made a 10 Hz scan
+    /// take 97 ms of its 100 ms). Kept in step wherever a track gains an address, is dropped,
+    /// or is restored; [`Tracker::index_ok`] checks it against the tracks themselves.
+    by_address: HashMap<u32, u32>,
     next_id: u32,
     flags: Vec<Flag>,
     withheld: u64,
@@ -352,6 +357,7 @@ impl Tracker {
             site_lon,
             edge_node_id: edge_node_id.to_string(),
             tracks: BTreeMap::new(),
+            by_address: HashMap::new(),
             next_id: 1,
             flags: Vec::new(),
             withheld: 0,
@@ -364,6 +370,34 @@ impl Tracker {
 
     pub fn track(&self, id: u32) -> Option<&Track> {
         self.tracks.get(&id)
+    }
+
+    /// N-9: the address index built from the tracks themselves, as the lookup must see it:
+    /// each address to the lowest-numbered track holding it.
+    fn index_of(tracks: &BTreeMap<u32, Track>) -> HashMap<u32, u32> {
+        let mut by = HashMap::new();
+        for t in tracks.values() {
+            if let Some(a) = t.address {
+                by.entry(a).or_insert(t.id);
+            }
+        }
+        by
+    }
+
+    /// N-9: does the address index match the tracks? Tests call this after every step.
+    pub fn index_ok(&self) -> bool {
+        self.by_address == Self::index_of(&self.tracks)
+    }
+
+    /// N-9: a track has (maybe) just gained an address: record it unless a lower-numbered track
+    /// already holds that address, so the lookup keeps the old pass's answer.
+    fn note_address(by: &mut HashMap<u32, u32>, t: &Track) {
+        if let Some(a) = t.address {
+            let e = by.entry(a).or_insert(t.id);
+            if t.id < *e {
+                *e = t.id;
+            }
+        }
     }
 
     /// East/north (NM) of a point relative to the site.
@@ -420,8 +454,8 @@ impl Tracker {
     fn associate(&self, m: &Measurement, e: f64, n: f64, r: &[[f64; 2]; 2]) -> Option<u32> {
         // 1. The 24-bit address identifies the aircraft: radar (Mode S) and ADS-B join here.
         if let Some(a) = m.address {
-            if let Some(t) = self.tracks.values().find(|t| t.address == Some(a)) {
-                return Some(t.id);
+            if let Some(&id) = self.by_address.get(&a) {
+                return Some(id);
             }
         }
         // 2. Otherwise the nearest track inside the gate, never one that belongs to another address.
@@ -581,6 +615,7 @@ impl Tracker {
                 t.hits += 1;
                 t.stale = false;
                 absorb(t, m);
+                Self::note_address(&mut self.by_address, t);
                 if m.kind == SensorKind::Radar {
                     t.radar_fix = Some((e, n, m.received_ms, r));
                 }
@@ -633,6 +668,7 @@ impl Tracker {
                     withheld: 0,
                 };
                 absorb(&mut t, m);
+                Self::note_address(&mut self.by_address, &t);
                 self.tracks.insert(id, t);
                 Outcome::Created(id)
             }
@@ -661,8 +697,13 @@ impl Tracker {
                 });
             }
         }
+        let any = !dropped.is_empty();
         for id in dropped {
             self.tracks.remove(&id);
+        }
+        if any {
+            // Another track may hold the same address: rebuild rather than guess.
+            self.by_address = Self::index_of(&self.tracks);
         }
         events
     }

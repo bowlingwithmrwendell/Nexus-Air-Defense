@@ -326,6 +326,7 @@ impl Tracker {
             site_lat,
             site_lon,
             edge_node_id,
+            by_address: Tracker::index_of(&tracks),
             tracks,
             next_id,
             flags: pending,

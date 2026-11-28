@@ -31,8 +31,8 @@ Added for G-4 (#55). This section is what "no secrets or real data in a prompt" 
 | Source code, tests, docs, ADRs, stories and backlog text in this repo | **Keys** of any kind: key store keys, link keys, signing keys, TLS private keys, SSH keys, API tokens |
 | CI logs and test results, after a check that they hold no secret | The CI **PIN** secret `SOFTHSM_USER_PIN`, any card PIN or SO PIN, and any password |
 | Synthetic test data: simulator tracks, made-up aerodromes, fixtures written for tests | Real **certificates** or card certificates from FreeIPA or any real CA, and their requests |
-| **Throwaway** test material generated at test time on the developer's machine (the local SoftHSM token and its PIN file, test-PKI keys and certificates). The AI may run the commands that create and use it; its value isn't pasted into a prompt | **Real operational data**: real tracks, real aerodrome or aeronautical data from a provider, site names and locations, logs from a deployed system |
-| Public material: published standards, open-source code and documentation, vendor manuals | **Real sensor data** in any form, raw or processed |
+| **Throwaway** test material generated at test time on the developer's machine (the local SoftHSM token and its PIN file, test-PKI keys and certificates). The AI may run the commands that create and use it; its value isn't pasted into a prompt | **Real operational data**: real tracks, live or operational data feeds (including aeronautical data from a provider's live feed), site names and locations, logs from a deployed system |
+| Public material: published standards, open-source code and documentation, vendor manuals, and **openly published datasets** anyone can download, such as the FAA NASR files and OurAirports (Product Owner, 2026-11-27; R-1, R-4, R-5) | **Real sensor data** in any form, raw or processed |
 | Names of secrets and where they're kept ("the PIN is in the `SOFTHSM_USER_PIN` secret") | Personal data about real people: operators, card holders, accounts |
 
 **How the boundary is kept:**

@@ -78,6 +78,8 @@ pub enum KeyStoreError {
     PinLocked,
     /// No key with that label in the store.
     KeyNotFound(String),
+    /// More than one key carries that label: which one is meant is unknown, so none is used.
+    AmbiguousKey(String),
     /// A required setting is missing (module path, token label or PIN variable).
     NotConfigured(&'static str),
     /// Any other PKCS#11 failure.
@@ -92,6 +94,9 @@ impl fmt::Display for KeyStoreError {
             Self::WrongPin => write!(f, "key store PIN refused"),
             Self::PinLocked => write!(f, "key store PIN locked"),
             Self::KeyNotFound(label) => write!(f, "no key labelled {label:?} in the key store"),
+            Self::AmbiguousKey(label) => {
+                write!(f, "more than one key labelled {label:?} in the key store")
+            }
             Self::NotConfigured(what) => write!(f, "key store not configured: {what} is not set"),
             Self::Pkcs11(why) => write!(f, "key store error: {why}"),
         }
@@ -403,6 +408,11 @@ impl KeyStore {
             Attribute::KeyType(key_type),
             Attribute::Label(label.as_bytes().to_vec()),
         ])?;
+        if found.len() > 1 {
+            // N-5: picking "the first" could pick a different key after a restart, and data
+            // sealed with the other would then read as nothing. Fail closed instead.
+            return Err(KeyStoreError::AmbiguousKey(label.to_string()));
+        }
         match found.first() {
             Some(&handle) => Ok(SecretKey {
                 label: label.to_string(),

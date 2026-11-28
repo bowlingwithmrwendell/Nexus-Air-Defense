@@ -40,6 +40,8 @@ nexus-containment = { path = "../../crates/containment", optional = true }
 # wiring comes with the core's bus loop; until then nothing is sent to a core outside tests.
 nexus-keystore = { path = "../../crates/keystore", optional = true }
 nexus-track-link = { path = "../../crates/track-link", optional = true }
+# N-5 harness builds: encrypted 72-hour ring buffer of track messages while isolated.
+nexus-ring-buffer = { path = "../../crates/ring-buffer", optional = true }
 # C-2 harness builds: serve the console from this node over mTLS, with the air picture.
 nexus-console-server = { path = "../../crates/console-server", optional = true }
 # R-3 harness builds: the edge's copy of the aerodrome register (checked like the core does).
@@ -50,4 +52,4 @@ nexus-node-health = { path = "../../crates/node-health", optional = true }
 [features]
 # Test-only control channel for the Python harness (F-5). OFF by default: a normal build
 # refuses `--harness` and exits, so the channel can never be switched on in the field.
-harness = ["dep:nexus-harness-control", "nexus-security/test-ca", "dep:p256", "dep:getrandom", "dep:nexus-signin", "dep:nexus-revocation", "dep:nexus-bus", "dep:tokio", "dep:nexus-containment", "dep:nexus-keystore", "dep:nexus-track-link", "dep:nexus-console-server", "dep:nexus-aero-import", "dep:nexus-node-health"]
+harness = ["dep:nexus-harness-control", "nexus-security/test-ca", "dep:p256", "dep:getrandom", "dep:nexus-signin", "dep:nexus-revocation", "dep:nexus-bus", "dep:tokio", "dep:nexus-containment", "dep:nexus-keystore", "dep:nexus-track-link", "dep:nexus-console-server", "dep:nexus-aero-import", "dep:nexus-node-health", "dep:nexus-ring-buffer"]

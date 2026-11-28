@@ -443,3 +443,29 @@ fn secret_keys_cannot_be_exported() {
         store.destroy_secret(key).unwrap();
     }
 }
+
+// ---- N-5 (#207): a label that names two keys names none ----
+
+#[test]
+fn two_secret_keys_with_one_label_are_refused_not_guessed() {
+    let Some((_lock, cfg, pin)) = token() else {
+        return;
+    };
+    let store = open(&cfg, &pin);
+    let label = unique("n5-twice");
+    let a = store.generate_secret_key(&label, SecretKind::Aes).unwrap();
+    assert_eq!(
+        store.secret_key(&label, SecretKind::Aes).unwrap().label,
+        label
+    );
+    let b = store.generate_secret_key(&label, SecretKind::Aes).unwrap();
+    assert!(
+        matches!(
+            store.secret_key(&label, SecretKind::Aes),
+            Err(KeyStoreError::AmbiguousKey(l)) if l == label
+        ),
+        "a second key with the same label makes the label unusable"
+    );
+    store.destroy_secret(a).unwrap();
+    store.destroy_secret(b).unwrap();
+}

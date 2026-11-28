@@ -1,0 +1,15 @@
+[package]
+name = "nexus-ring-buffer"
+description = "N-5: encrypted ring buffer on disk for track messages while an edge is isolated"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Records are encrypted with an AES-256-GCM key held in the key store (E-2); nothing else.
+nexus-keystore = { path = "../keystore" }
+
+[dev-dependencies]
+# Fast AES-256-GCM for the large time-compressed runs (already in the tree through rustls).
+ring = "0.17"

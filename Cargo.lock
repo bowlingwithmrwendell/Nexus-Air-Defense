@@ -940,6 +940,7 @@ dependencies = [
  "nexus-link-monitor",
  "nexus-node-health",
  "nexus-revocation",
+ "nexus-ring-buffer",
  "nexus-schemas",
  "nexus-security",
  "nexus-signin",
@@ -1045,6 +1046,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "nexus-ring-buffer"
+version = "0.1.0"
+dependencies = [
+ "nexus-keystore",
+ "ring",
 ]
 
 [[package]]

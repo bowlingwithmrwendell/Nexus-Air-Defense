@@ -24,6 +24,7 @@ members = [
     "crates/aero-import",
     "crates/node-health",
     "crates/test-net",
+    "crates/ring-buffer",
     "services/edge",
     "services/core",
     "services/signin-gateway",

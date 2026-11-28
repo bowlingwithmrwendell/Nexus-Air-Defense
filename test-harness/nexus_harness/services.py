@@ -271,6 +271,14 @@ class ServicesTarget(Target):
         self._need("nexus-core", "track_link").call("trust_edge", **edge)
         return edge
 
+    # ---- N-5: encrypted ring buffer while isolated --------------------------------------
+    def buffer_start(self, generate: bool = False) -> dict:
+        """Starts the edge's buffer (needs `link_keys` and NAD_BUFFER_DIR in edge_env)."""
+        return self._need("nexus-edge", "track_buffer").call("buffer_start", generate=generate)
+
+    def buffer_status(self) -> dict:
+        return self._need("nexus-edge", "track_buffer").call("buffer_status")
+
     def seal_track(self, track_id: int) -> dict:
         """The edge's message for one track: {"subject", "envelope"} as it would go on the bus."""
         return self._need("nexus-edge", "track_link").call("seal_track", id=track_id)

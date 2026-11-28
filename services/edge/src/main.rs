@@ -49,6 +49,7 @@ fn run_harness() -> ExitCode {
         feed: feed.clone(),
         track_link: None,
         console_port,
+        buffer: std::sync::Arc::new(std::sync::Mutex::new(buffer::Status::default())),
     };
     let stdin = std::io::stdin();
     let result =
@@ -71,9 +72,247 @@ struct Svc {
     shared: std::sync::Arc<std::sync::Mutex<link::Shared>>,
     feed: std::sync::Arc<std::sync::Mutex<display::Feed>>,
     /// N-4: the key store and this edge's track-message keys, once `link_keys` has run.
-    track_link: Option<(nexus_keystore::KeyStore, nexus_track_link::LinkKeys)>,
+    /// Shared with the N-5 buffer thread, which seals what it stores the same way.
+    track_link: Option<buffer::LinkStore>,
     /// C-2: the port the console is served on, if the harness asked for it.
     console_port: Option<u16>,
+    /// N-5: the encrypted ring buffer's state, once `buffer_start` has run.
+    buffer: std::sync::Arc<std::sync::Mutex<buffer::Status>>,
+}
+
+/// N-5 (#207): while the edge is ISOLATED, every live track is sealed as it would go to the
+/// core (N-4) and kept in an encrypted ring buffer on disk (nexus-ring-buffer), so N-6 can
+/// replay it on rejoin. Its own thread: tracking and the display never wait on it.
+#[cfg(feature = "harness")]
+mod buffer {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use nexus_keystore::{SecretKey, SecretKind};
+    use nexus_ring_buffer::{Ring, Sealer, Sizing, Stats};
+    use serde_json::{json, Value};
+
+    use crate::link;
+
+    pub type LinkStore = Arc<Mutex<(nexus_keystore::KeyStore, nexus_track_link::LinkKeys)>>;
+
+    /// A write failure raises at most one Warning a minute (every failure is still logged).
+    pub const FAIL_ALERT_EVERY_MS: u64 = 60_000;
+
+    #[derive(Debug, Default)]
+    pub struct Status {
+        pub running: bool,
+        pub sizing: Option<Sizing>,
+        pub capacity: u64,
+        pub stats: Option<Stats>,
+        pub stored: u64,
+        pub last_error: Option<String>,
+    }
+
+    /// The buffer key never leaves the key store; the store is shared with N-4 sealing.
+    struct StoreSealer {
+        store: LinkStore,
+        key: SecretKey,
+    }
+
+    impl Sealer for StoreSealer {
+        fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+            let g = self
+                .store
+                .lock()
+                .map_err(|_| "key store lock poisoned".to_string())?;
+            g.0.aes_gcm_seal(&self.key, aad, plaintext)
+                .map_err(|e| e.to_string())
+        }
+        fn open(&self, aad: &[u8], sealed: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            let g = self
+                .store
+                .lock()
+                .map_err(|_| "key store lock poisoned".to_string())?;
+            g.0.aes_gcm_open(&self.key, aad, sealed)
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    fn env_u64(name: &str) -> Option<u64> {
+        std::env::var(name).ok()?.parse().ok()
+    }
+
+    /// The default ([`Sizing::DEFAULT`]: 750 tracks, every 5 s, 72 h), with any setting
+    /// overridden by NAD_BUFFER_TRACKS, NAD_BUFFER_INTERVAL_S and NAD_BUFFER_HOURS.
+    pub fn sizing() -> Sizing {
+        let d = Sizing::DEFAULT;
+        Sizing {
+            tracks: env_u64("NAD_BUFFER_TRACKS").unwrap_or(d.tracks),
+            interval_s: env_u64("NAD_BUFFER_INTERVAL_S")
+                .unwrap_or(d.interval_s)
+                .max(1),
+            hours: env_u64("NAD_BUFFER_HOURS").unwrap_or(d.hours),
+            payload_bytes: d.payload_bytes,
+        }
+    }
+
+    fn sizing_json(z: &Sizing, capacity: u64) -> Value {
+        json!({"tracks": z.tracks, "interval_s": z.interval_s, "hours": z.hours,
+               "record_bytes": z.record_bytes(), "capacity_bytes": capacity})
+    }
+
+    pub fn status_json(st: &Status) -> Value {
+        let s = st.stats;
+        json!({
+            "running": st.running,
+            "sizing": st.sizing.map(|z| sizing_json(&z, st.capacity)),
+            "records": s.map(|s| s.records), "bytes": s.map(|s| s.bytes),
+            "oldest_ms": s.and_then(|s| s.oldest_ms), "newest_ms": s.and_then(|s| s.newest_ms),
+            "dropped_records": s.map(|s| s.dropped_records),
+            "stored": st.stored,
+            "last_error": st.last_error,
+        })
+    }
+
+    fn push(shared: &Arc<Mutex<link::Shared>>, events: Vec<Value>) {
+        if !events.is_empty() {
+            shared.lock().unwrap().events.extend(events);
+        }
+    }
+
+    /// Opens the buffer (NAD_BUFFER_DIR, required) with its key from the key store (made when
+    /// `generate`, in CI) and starts the thread. Settings come from the environment only.
+    pub fn start(
+        shared: Arc<Mutex<link::Shared>>,
+        store: LinkStore,
+        generate: bool,
+        status: Arc<Mutex<Status>>,
+    ) -> Result<Value, String> {
+        if status.lock().unwrap().running {
+            return Err("buffer already running".into());
+        }
+        let dir = std::env::var("NAD_BUFFER_DIR").map_err(|_| "NAD_BUFFER_DIR is not set")?;
+        let size = sizing();
+        let capacity = env_u64("NAD_BUFFER_BYTES").unwrap_or_else(|| size.bytes());
+        let tick =
+            Duration::from_millis(env_u64("NAD_BUFFER_TICK_MS").unwrap_or(size.interval_s * 1_000));
+        let label = nexus_ring_buffer::key_label(link::EDGE_NODE_ID);
+        let key = {
+            let g = store.lock().unwrap();
+            // `generate` (CI) makes the key only if it is not there yet: a second key with the
+            // same label would make the label unusable (AmbiguousKey), and so the buffer.
+            match g.0.secret_key(&label, SecretKind::Aes) {
+                Err(nexus_keystore::KeyStoreError::KeyNotFound(_)) if generate => {
+                    g.0.generate_secret_key(&label, SecretKind::Aes)
+                }
+                other => other,
+            }
+            .map_err(|e| e.to_string())?
+        };
+        let sealer = StoreSealer {
+            store: store.clone(),
+            key,
+        };
+        let (mut ring, report) =
+            Ring::open(std::path::Path::new(&dir), capacity, sealer).map_err(|e| e.to_string())?;
+        {
+            let mut st = status.lock().unwrap();
+            st.running = true;
+            st.sizing = Some(size);
+            st.capacity = capacity;
+            st.stats = Some(ring.stats());
+        }
+        {
+            let mut s = shared.lock().unwrap();
+            let t = link::now_ms(&s);
+            s.events.push(json!({"kind": "buffer_started", "t_ms": t,
+                "sizing": sizing_json(&size, capacity), "found_records": report.records,
+                "bad_records": report.bad_records, "damaged_segments": report.damaged_segments}));
+        }
+        let out = json!({"sizing": sizing_json(&size, capacity), "found_records": report.records,
+                         "bad_records": report.bad_records});
+        std::thread::spawn(move || {
+            let mut last_fail_alert: Option<u64> = None;
+            loop {
+                std::thread::sleep(tick);
+                // Copy what is needed and let go of the lock at once.
+                let (stop, now, tracks) = {
+                    let s = shared.lock().unwrap();
+                    let now = link::now_ms(&s);
+                    let isolated = s.monitor.status().as_str() == "ISOLATED";
+                    let tracks: Vec<Value> = if isolated {
+                        let ids: Vec<u32> = s
+                            .tracker
+                            .tracks()
+                            .filter(|t| !t.stale)
+                            .map(|t| t.id)
+                            .collect();
+                        ids.into_iter()
+                            .filter_map(|id| {
+                                s.tracker
+                                    .telemetry(id, now, &link::uuid_v7(), &link::utc_now(), "")
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (s.stop, now, tracks)
+                };
+                if stop {
+                    break;
+                }
+                let mut events = Vec::new();
+                let (mut stored, mut failed, mut error) = (0u64, 0u64, None);
+                for tel in tracks {
+                    let sealed = {
+                        let g = store.lock().unwrap();
+                        nexus_track_link::seal(&g.0, &g.1, tel)
+                    };
+                    let result = match sealed {
+                        Ok(env) => ring
+                            .append(now, &serde_json::to_vec(&env).unwrap_or_default())
+                            .map_err(|e| e.to_string()),
+                        Err(e) => Err(format!("track message could not be sealed: {e}")),
+                    };
+                    match result {
+                        Ok(dropped) => {
+                            stored += 1;
+                            for d in dropped {
+                                events.push(json!({"kind": "buffer_dropped", "t_ms": now,
+                                    "records": d.records, "from_ms": d.from_ms, "to_ms": d.to_ms}));
+                                events.push(json!({"kind": "alert", "t_ms": now, "level": "WARNING",
+                                    "message": format!("{} track buffer full: {} oldest records dropped \
+                                        (edge time {} to {} ms); keeping the newest",
+                                        link::EDGE_NODE_ID, d.records, d.from_ms, d.to_ms)}));
+                            }
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            error = Some(e);
+                        }
+                    }
+                }
+                if let Some(e) = &error {
+                    events.push(json!({"kind": "buffer_write_failed", "t_ms": now,
+                        "records": failed, "error": e}));
+                    if last_fail_alert.is_none_or(|t| now.saturating_sub(t) >= FAIL_ALERT_EVERY_MS)
+                    {
+                        last_fail_alert = Some(now);
+                        events.push(json!({"kind": "alert", "t_ms": now, "level": "WARNING",
+                            "message": format!("{} track buffer write failed ({failed} records): {e}; \
+                                tracking and display continue", link::EDGE_NODE_ID)}));
+                    }
+                }
+                {
+                    let mut st = status.lock().unwrap();
+                    st.stats = Some(ring.stats());
+                    st.stored += stored;
+                    if error.is_some() {
+                        st.last_error = error;
+                    }
+                }
+                push(&shared, events);
+            }
+            status.lock().unwrap().running = false;
+        });
+        Ok(out)
+    }
 }
 
 /// C-2: the operator console, served from this node over mutual TLS (nexus-console-server).
@@ -145,7 +384,7 @@ impl Svc {
         }
         .map_err(|e| e.to_string())?;
         let out = serde_json::json!({"edge_id": keys.edge_id, "key_id": keys.key_id});
-        self.track_link = Some((store, keys));
+        self.track_link = Some(std::sync::Arc::new(std::sync::Mutex::new((store, keys))));
         Ok(out)
     }
 }
@@ -176,6 +415,7 @@ impl nexus_harness_control::Service for Svc {
             "console",
             "aero_reference",
             "health_report",
+            "track_buffer",
         ]
     }
     fn handle(
@@ -196,15 +436,34 @@ impl nexus_harness_control::Service for Svc {
             let generate = req.get("generate").and_then(serde_json::Value::as_bool) == Some(true);
             return Some(self.open_link(key_id, generate));
         }
+        // N-5: start the encrypted ring buffer (needs `link_keys` first: what is stored is the
+        // sealed track message N-4 would send). `generate` makes the buffer key (CI only).
+        if op == "buffer_start" {
+            let Some(link_store) = &self.track_link else {
+                return Some(Err("no track-message keys: run link_keys first".into()));
+            };
+            let generate = req.get("generate").and_then(serde_json::Value::as_bool) == Some(true);
+            return Some(buffer::start(
+                self.shared.clone(),
+                link_store.clone(),
+                generate,
+                self.buffer.clone(),
+            ));
+        }
+        if op == "buffer_status" {
+            return Some(Ok(buffer::status_json(&self.buffer.lock().unwrap())));
+        }
         // C-2: where the console is served, if it is (the page and /tracks need a card).
         if op == "console" {
             return Some(Ok(json!({"port": self.console_port})));
         }
         if op == "seal_track" {
             let id = num("id").unwrap_or(0.0) as u32;
-            let Some((store, keys)) = &self.track_link else {
+            let Some(link_store) = &self.track_link else {
                 return Some(Err("no track-message keys: run link_keys first".into()));
             };
+            let guard = link_store.lock().unwrap();
+            let (store, keys) = (&guard.0, &guard.1);
             let telemetry = {
                 let s = self.shared.lock().unwrap();
                 let t = link::now_ms(&s);

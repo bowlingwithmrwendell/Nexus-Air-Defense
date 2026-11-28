@@ -122,6 +122,15 @@ def test_a_real_edge_alert_reaches_the_panel(edge):
     assert len(lines) == 1 and lines[0]["tier"] == "CAUTION", lines
 
 
+def test_no_alert_is_lost_when_events_are_collected_at_once(edge):
+    # Found by a planted bug: the edge hands its events over on request, so every alert must
+    # reach the alert service before that, not only at the monitor's next tick.
+    for i in range(50):
+        edge_call(edge, "alert_raise", level="CAUTION", message="collect: report {n} rejected")
+        edge_call(edge, "events")                     # straight away, before any tick
+    assert sum(line["count"] for line in mine(panel(edge), "collect:")) == 50
+
+
 # ---- acknowledgment: one action, named, audited; VIEW ONLY allowed (option A) -----------------
 
 def test_one_action_acknowledges_with_the_name_and_is_audited(edge):
@@ -210,9 +219,10 @@ def frame(t, pki) -> dict:
         time.sleep(0.05)
 
 
-def post_ack(t, pki, alert_id, header=True, card="operator"):
+def post_ack(t, pki, alert_id, header=True, card="operator", extra=None):
     c = connect(t, pki, card)
-    c.request("POST", f"/alerts/{alert_id}/ack", headers={"X-Nexus-Ack": "1"} if header else {})
+    headers = {"X-Nexus-Ack": "1"} if header else {}
+    c.request("POST", f"/alerts/{alert_id}/ack", headers={**headers, **(extra or {})})
     r = c.getresponse()
     out = r.status, r.read()
     c.close()
@@ -242,8 +252,8 @@ def test_one_click_on_the_console_acknowledges_as_the_card_holder(console):
     assert status == 403 and json.loads(body)["reason"] == "NO_EDGE_SESSION"
     edge_call(t, "edge_login", principal=OPERATOR)
     assert post_ack(t, pki, line["id"], header=False)[0] == 403, "console header required"
-    status, body = post_ack(t, pki, line["id"])
-    assert status == 200 and json.loads(body)["by"] == OPERATOR
+    status, body = post_ack(t, pki, line["id"], extra={"X-Operator": "someone.else"})
+    assert status == 200 and json.loads(body)["by"] == OPERATOR, "the card's name, not a header"
     # Frames are built every 50 ms: the acknowledgment is on screen within a few frames.
     t0 = time.monotonic()
     while True:

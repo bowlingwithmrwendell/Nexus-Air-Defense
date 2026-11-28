@@ -667,6 +667,14 @@ mod tests {
         assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
         assert!(ok.ends_with(r#"{"decision":"ALLOW"}"#));
         assert!(ok.contains("Cache-Control: no-store\r\n"));
+        // A name in the request counts for nothing (found by a planted bug).
+        let spoof = go(
+            "/alerts/7/ack",
+            "X-Nexus-Ack: 1\r\nX-Operator: Test Operator 01\r\nX-Principal: Test Operator 01\r\n",
+            Some("Someone Else"),
+        );
+        assert!(spoof.starts_with("HTTP/1.1 403"), "{spoof}");
+        desk.0.lock().unwrap().pop();
         let no = go("/alerts/7/ack", "x-nexus-ack: 1\r\n", Some("Someone Else"));
         assert!(no.starts_with("HTTP/1.1 403"), "the node refused: {no}");
         assert_eq!(

@@ -78,6 +78,7 @@ def _independent(apt_bytes: bytes) -> dict[str, dict]:
             "longitude_deg": float(r["LONG_DECIMAL"]),
             "datum": "NAD83",
             "elevation_ft": float(r["ELEV"]),
+            "iata_label": None,  # R-5: only with --iata
         }
     return out
 

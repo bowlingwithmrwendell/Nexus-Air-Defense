@@ -1,0 +1,7 @@
+id,ident,type,name,latitude_deg,longitude_deg,elevation_ft,continent,iso_country,iso_region,municipality,scheduled_service,icao_code,iata_code,gps_code,local_code,home_link,wikipedia_link,keywords
+7545,0TE7,small_airport,LBJ Ranch Airport,30.251801,-98.622498,1515,NA,US,US-TX,Stonewall,no,,JCY,0TE7,0TE7,,,
+3366,KAFW,medium_airport,Perot Field/Fort Worth Alliance Airport,32.99044,-97.31947,722,NA,US,US-TX,Fort Worth,no,KAFW,AFW,KAFW,AFW,http://www.allianceairport.com/,https://en.wikipedia.org/wiki/Fort_Worth_Alliance_Airport,
+3479,KDAL,large_airport,Dallas Love Field,32.844776,-96.847653,487,NA,US,US-TX,Dallas,yes,KDAL,DAL,KDAL,DAL,http://www.dallas-lovefield.com/,https://en.wikipedia.org/wiki/Dallas_Love_Field,QDF
+3488,KDFW,large_airport,Dallas Fort Worth International Airport,32.896801,-97.038002,607,NA,US,US-TX,Dallas-Fort Worth,yes,KDFW,DFW,KDFW,DFW,https://www.dfwairport.com/,https://en.wikipedia.org/wiki/Dallas/Fort_Worth_International_Airport,QDF
+3545,KFTW,medium_airport,Fort Worth Meacham International Airport,32.819919,-97.360818,710,NA,US,US-TX,Fort Worth,yes,KFTW,FTW,KFTW,FTW,http://meacham.com/,https://en.wikipedia.org/wiki/Fort_Worth_Meacham_International_Airport,
+19955,KGKY,small_airport,Arlington Municipal Airport,32.66389846801758,-97.09429931640625,628,NA,US,US-TX,Arlington,no,,,KGKY,GKY,,https://en.wikipedia.org/wiki/Arlington_Municipal_Airport_(Texas),

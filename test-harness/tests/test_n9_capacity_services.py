@@ -51,7 +51,10 @@ def edge(**kw) -> ServicesTarget:
 def hold(t: ServicesTarget, count: int, seconds: float, t0_s: float = 0.0) -> dict:
     t.load_start(count=count, t0_s=t0_s)
     time.sleep(seconds)
-    return t.load_stop()
+    r = t.load_stop()
+    # The feed itself: every scan the schedule reached was delivered, late or not.
+    assert r["scans"] == r["slots"], f"feed skipped {r['slots'] - r['scans']} scans"
+    return r
 
 
 def within_limits(r: dict) -> list[str]:

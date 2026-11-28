@@ -40,6 +40,8 @@ pub struct Feed {
 
 #[derive(Default)]
 struct Stats {
+    /// Scans the schedule has reached; every one must be delivered (`scans`).
+    slots: u64,
     scans: u64,
     late_scans: u64,
     worst_lag_ms: f64,
@@ -150,6 +152,7 @@ fn run(
         st.scans += 1;
         k += 1;
     }
+    st.slots = k;
     st
 }
 
@@ -198,6 +201,7 @@ pub fn stop(feed: Feed, shared: &Arc<Mutex<Shared>>) -> Value {
         // Scenario time the next feed should start from, so the same aircraft fly on.
         "t_end_s": feed.t0_s + st.scans as f64 / feed.hz,
         "scans": st.scans,
+        "slots": st.slots,
         "late_scans": st.late_scans,
         "worst_lag_ms": (st.worst_lag_ms * 10.0).round() / 10.0,
         "blocks": st.blocks,

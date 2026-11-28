@@ -19,7 +19,7 @@ const contrast = (a, b) => {
 };
 
 test("every colour is declared once, as a 6-digit hex", () => {
-  for (const k of ["bg", "panel", "text", "text-dim", "grid", "accent", "caution", "warning"]) {
+  for (const k of ["bg", "panel", "text", "text-dim", "grid", "accent", "caution", "warning", "advisory"]) {
     assert.ok(vars[k], `--${k} missing`);
   }
   assert.doesNotMatch(css.replace(/:root\s*{[^}]*}/, ""), /#[0-9a-f]{3,8}\b/i,
@@ -42,7 +42,7 @@ test("low glare: nothing pure white, nothing brighter than the text", () => {
 });
 
 test("high contrast: text 7:1 (AAA), alerts 7:1, scope lines 3:1", () => {
-  for (const k of ["text", "text-dim", "caution", "warning", "accent"]) {
+  for (const k of ["text", "text-dim", "caution", "warning", "accent", "advisory"]) {
     for (const bg of ["bg", "panel"]) {
       const r = contrast(vars[k], vars[bg]);
       assert.ok(r >= 7, `--${k} on --${bg}: ${r.toFixed(2)}:1`);

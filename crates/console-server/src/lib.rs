@@ -13,8 +13,11 @@
 //!        login, token or cache from one session is there for the next
 //! ```
 //!
-//! C-2: `/tracks` is read-only, like everything here. There is no way to send the node a
-//! command through this server: it answers GET and HEAD only.
+//! C-2: `/tracks` is read-only. C-3 (#215): the one request that is not a read is
+//! `POST /alerts/<id>/ack` ("I've seen it"), approved by the Product Owner on 2026-11-28
+//! (option A). It changes no track, setting or control. The operator's name comes from their
+//! card (the client certificate's common name), never from the request, and the node decides
+//! and audits every acknowledgment. Every other POST, and every other method, is refused.
 //!
 //! Plain Rust over `std` sockets: one thread per connection, a tiny GET-only responder for three
 //! fixed files. There is no general web server here to misconfigure.
@@ -193,11 +196,22 @@ pub trait TrackFeed: Send + Sync {
     fn latest(&self) -> Option<Arc<str>>;
 }
 
+/// C-3: where an acknowledgment goes: the node, which checks the operator's edge session,
+/// records it on the alert and audits it. Returns (allowed, reply as JSON).
+pub trait AlertAck: Send + Sync {
+    fn ack(&self, id: u64, principal: &str) -> (bool, String);
+}
+
+/// The header the console sends with an acknowledgment. A browser form cannot set it, so a
+/// page elsewhere cannot make the kiosk acknowledge anything (with `form-action 'none'`).
+pub const ACK_HEADER: &str = "x-nexus-ack";
+
 /// The console's three files, read once at start, and the node's track feed if it has one.
 /// Nothing else on disk can be served.
 pub struct Site {
     files: HashMap<&'static str, (Vec<u8>, &'static str)>,
     feed: Option<Arc<dyn TrackFeed>>,
+    acks: Option<Arc<dyn AlertAck>>,
 }
 
 impl Site {
@@ -209,7 +223,17 @@ impl Site {
                 .map_err(|e| SetupError::Missing(format!("{}: {e}", dir.join(name).display())))?;
             files.insert(name, (body, kind));
         }
-        Ok(Self { files, feed: None })
+        Ok(Self {
+            files,
+            feed: None,
+            acks: None,
+        })
+    }
+
+    /// C-3: acknowledgments go to `acks` (the node).
+    pub fn with_acks(mut self, acks: Arc<dyn AlertAck>) -> Self {
+        self.acks = Some(acks);
+        self
     }
 
     /// Serves the node's air picture at `/tracks` (C-2).
@@ -226,9 +250,36 @@ pub struct Reply {
     pub keep_alive: bool,
 }
 
-/// The reply to one request head (everything up to the blank line). Pure, so it is tested
-/// without a network.
+/// The reply to one request head (everything up to the blank line), with no card holder.
 pub fn respond(site: &Site, head: &[u8]) -> Reply {
+    respond_as(site, head, None)
+}
+
+/// The card holder's name: the common name of the client certificate's subject.
+pub fn card_holder(cert_der: &[u8]) -> Option<String> {
+    let (_, cert) = x509_parser::parse_x509_certificate(cert_der).ok()?;
+    let cn = cert
+        .subject()
+        .iter_common_name()
+        .next()?
+        .as_str()
+        .ok()?
+        .trim();
+    (!cn.is_empty()).then(|| cn.to_string())
+}
+
+/// C-3: `/alerts/<id>/ack` with a decimal id, else None.
+fn ack_target(path: &str) -> Option<u64> {
+    let id = path.strip_prefix("/alerts/")?.strip_suffix("/ack")?;
+    if id.is_empty() || id.len() > 12 || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok()
+}
+
+/// The reply to one request head, from card holder `principal` (from the mTLS handshake).
+/// Pure, so it is tested without a network.
+pub fn respond_as(site: &Site, head: &[u8], principal: Option<&str>) -> Reply {
     let text = String::from_utf8_lossy(head);
     let mut lines = text.lines();
     let mut parts = lines.next().unwrap_or_default().split(' ');
@@ -246,6 +297,9 @@ pub fn respond(site: &Site, head: &[u8]) -> Reply {
     };
     if !matches!(version, Some("HTTP/1.1" | "HTTP/1.0")) || parts.next().is_some() {
         return close(400, "Bad Request", b"bad request");
+    }
+    if method == Some("POST") {
+        return post(site, &text, target.unwrap_or_default(), principal);
     }
     if !matches!(method, Some("GET" | "HEAD")) {
         return close(405, "Method Not Allowed", b"GET only");
@@ -307,6 +361,62 @@ pub fn respond(site: &Site, head: &[u8]) -> Reply {
     Reply {
         bytes: out,
         keep_alive,
+    }
+}
+
+/// C-3: the only POST: one acknowledgment, no body, the console's header, a named card holder.
+fn post(site: &Site, head: &str, target: &str, principal: Option<&str>) -> Reply {
+    let close = |code, reason, body: &[u8]| Reply {
+        bytes: reply(
+            code,
+            reason,
+            "text/plain; charset=utf-8",
+            body,
+            false,
+            false,
+        ),
+        keep_alive: false,
+    };
+    let Some(id) = ack_target(target) else {
+        return close(405, "Method Not Allowed", b"GET only");
+    };
+    let headers: Vec<String> = head.lines().skip(1).map(str::to_ascii_lowercase).collect();
+    let header = |name: &str| {
+        headers.iter().find_map(|l| {
+            l.strip_prefix(&format!("{name}:"))
+                .map(|v| v.trim().to_string())
+        })
+    };
+    if header(ACK_HEADER).as_deref() != Some("1") {
+        return close(
+            403,
+            "Forbidden",
+            b"acknowledgments come from the console only",
+        );
+    }
+    // No body is read: anything announcing one is refused rather than left in the stream.
+    if header("content-length").is_some_and(|v| v != "0") || header("transfer-encoding").is_some() {
+        return close(400, "Bad Request", b"no body");
+    }
+    let (Some(acks), Some(who)) = (site.acks.as_ref(), principal) else {
+        return close(403, "Forbidden", b"no card holder");
+    };
+    let (allowed, body) = acks.ack(id, who);
+    let (code, reason) = if allowed {
+        (200, "OK")
+    } else {
+        (403, "Forbidden")
+    };
+    Reply {
+        bytes: reply(
+            code,
+            reason,
+            "application/json",
+            body.as_bytes(),
+            false,
+            false,
+        ),
+        keep_alive: false,
     }
 }
 
@@ -400,7 +510,13 @@ fn handle(tcp: TcpStream, config: Arc<ServerConfig>, site: &Site) -> std::io::Re
             pending.extend_from_slice(&buf[..n]);
         };
         let head: Vec<u8> = pending.drain(..end).collect();
-        let r = respond(site, &head);
+        // C-3: the card holder, from the certificate the handshake already verified.
+        let principal = tls
+            .conn
+            .peer_certificates()
+            .and_then(|c| c.first())
+            .and_then(|c| card_holder(c.as_ref()));
+        let r = respond_as(site, &head, principal.as_deref());
         tls.write_all(&r.bytes)?;
         tls.flush()?;
         if !r.keep_alive {
@@ -420,7 +536,11 @@ mod tests {
         for (name, kind) in FILES {
             files.insert(name, (format!("<{name}>").into_bytes(), kind));
         }
-        Site { files, feed: None }
+        Site {
+            files,
+            feed: None,
+            acks: None,
+        }
     }
 
     fn text(site: &Site, req: &str) -> String {
@@ -513,6 +633,134 @@ mod tests {
             get("/tracks").starts_with("HTTP/1.1 503"),
             "no feed, no tracks"
         );
+    }
+
+    /// C-3: records each acknowledgment; allows only "Test Operator 01".
+    struct Desk(std::sync::Mutex<Vec<(u64, String)>>);
+    impl AlertAck for Desk {
+        fn ack(&self, id: u64, principal: &str) -> (bool, String) {
+            self.0.lock().unwrap().push((id, principal.to_string()));
+            let ok = principal == "Test Operator 01";
+            (
+                ok,
+                format!(r#"{{"decision":"{}"}}"#, if ok { "ALLOW" } else { "DENY" }),
+            )
+        }
+    }
+
+    fn ack_req(path: &str, extra: &str) -> String {
+        format!("POST {path} HTTP/1.1\r\nHost: x\r\n{extra}\r\n")
+    }
+
+    #[test]
+    fn the_one_post_is_an_acknowledgment_named_from_the_card() {
+        let desk = Arc::new(Desk(std::sync::Mutex::new(Vec::new())));
+        let s = site().with_acks(desk.clone());
+        let go = |path: &str, extra: &str, who: Option<&str>| {
+            String::from_utf8(respond_as(&s, ack_req(path, extra).as_bytes(), who).bytes).unwrap()
+        };
+        let ok = go(
+            "/alerts/7/ack",
+            "X-Nexus-Ack: 1\r\n",
+            Some("Test Operator 01"),
+        );
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+        assert!(ok.ends_with(r#"{"decision":"ALLOW"}"#));
+        assert!(ok.contains("Cache-Control: no-store\r\n"));
+        let no = go("/alerts/7/ack", "x-nexus-ack: 1\r\n", Some("Someone Else"));
+        assert!(no.starts_with("HTTP/1.1 403"), "the node refused: {no}");
+        assert_eq!(
+            *desk.0.lock().unwrap(),
+            vec![
+                (7, "Test Operator 01".to_string()),
+                (7, "Someone Else".to_string())
+            ],
+            "the name is the card's, passed to the node"
+        );
+        // Refused before reaching the node:
+        let before = desk.0.lock().unwrap().len();
+        for (path, extra, who, code) in [
+            ("/alerts/7/ack", "", Some("Test Operator 01"), "403"), // no console header
+            (
+                "/alerts/7/ack",
+                "X-Nexus-Ack: yes\r\n",
+                Some("Test Operator 01"),
+                "403",
+            ),
+            ("/alerts/7/ack", "X-Nexus-Ack: 1\r\n", None, "403"), // no card holder
+            (
+                "/alerts/7/ack",
+                "X-Nexus-Ack: 1\r\nContent-Length: 5\r\n",
+                Some("a"),
+                "400",
+            ),
+            (
+                "/alerts/7/ack",
+                "X-Nexus-Ack: 1\r\nTransfer-Encoding: chunked\r\n",
+                Some("a"),
+                "400",
+            ),
+            ("/alerts/x/ack", "X-Nexus-Ack: 1\r\n", Some("a"), "405"),
+            ("/alerts//ack", "X-Nexus-Ack: 1\r\n", Some("a"), "405"),
+            ("/alerts/7/ack/", "X-Nexus-Ack: 1\r\n", Some("a"), "405"),
+            ("/alerts/-7/ack", "X-Nexus-Ack: 1\r\n", Some("a"), "405"),
+            (
+                "/alerts/1234567890123/ack",
+                "X-Nexus-Ack: 1\r\n",
+                Some("a"),
+                "405",
+            ),
+            ("/alerts/7", "X-Nexus-Ack: 1\r\n", Some("a"), "405"),
+            ("/tracks", "X-Nexus-Ack: 1\r\n", Some("a"), "405"),
+            ("/", "X-Nexus-Ack: 1\r\n", Some("a"), "405"),
+        ] {
+            let r = go(path, extra, who);
+            assert!(
+                r.starts_with(&format!("HTTP/1.1 {code}")),
+                "{path} {extra:?}: {r}"
+            );
+            assert!(!respond_as(&s, ack_req(path, extra).as_bytes(), who).keep_alive);
+        }
+        assert_eq!(
+            desk.0.lock().unwrap().len(),
+            before,
+            "none of those reached the node"
+        );
+        // A server with no node to acknowledge to refuses too.
+        let r = String::from_utf8(
+            respond_as(
+                &site(),
+                ack_req("/alerts/7/ack", "X-Nexus-Ack: 1\r\n").as_bytes(),
+                Some("a"),
+            )
+            .bytes,
+        )
+        .unwrap();
+        assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+        // Still no other method on the acknowledgment path.
+        for m in ["PUT", "PATCH", "DELETE", "GET"] {
+            let r = text(
+                &s,
+                &format!("{m} /alerts/7/ack HTTP/1.1\r\nX-Nexus-Ack: 1\r\n\r\n"),
+            );
+            assert!(
+                r.starts_with("HTTP/1.1 405") || r.starts_with("HTTP/1.1 404"),
+                "{m}: {r}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_card_holder_is_the_certificates_common_name() {
+        let pki = nexus_test_pki::TestPki::generate().expect("test PKI");
+        let der =
+            rustls::pki_types::CertificateDer::from_pem_slice(pki.operator.cert_pem.as_bytes())
+                .unwrap();
+        assert_eq!(
+            card_holder(der.as_ref()).as_deref(),
+            Some("Test Operator 01")
+        );
+        assert_eq!(card_holder(b"not a certificate"), None);
     }
 
     #[test]

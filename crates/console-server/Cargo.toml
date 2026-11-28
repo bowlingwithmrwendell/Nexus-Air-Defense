@@ -11,6 +11,8 @@ publish.workspace = true
 # aws-lc. Certificate checks are rustls-webpki's; the test-CA rule is nexus-security's.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 nexus-security.workspace = true
+# C-3: reads the operator's name from their card certificate (already in the workspace, E-1).
+x509-parser.workspace = true
 
 [dev-dependencies]
 nexus-test-pki.workspace = true

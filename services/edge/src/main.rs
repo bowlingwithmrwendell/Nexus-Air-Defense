@@ -69,11 +69,15 @@ fn run_harness() -> ExitCode {
     };
     // A-4: the display feed has its own thread and its own lock, separate from access control.
     let feed = std::sync::Arc::new(std::sync::Mutex::new(display::Feed::default()));
+    // C-3: the alert service, its own thread; the display thread watches its beat.
+    let alert_svc = alerts::Service::spawn(started);
+    feed.lock().unwrap().alerts = Some(alert_svc.clone());
+    shared.lock().unwrap().alert_svc = Some(alert_svc.clone());
     let probe = link::spawn_monitor(shared.clone(), started, feed.clone());
     let screen = display::spawn(feed.clone(), started);
     // C-2: when the harness names console settings, serve the console from this node (mTLS
     // only). Asked for but not usable: the edge does not start (fail closed).
-    let console_port = match console::start(feed.clone()) {
+    let console_port = match console::start(feed.clone(), shared.clone()) {
         Ok(port) => port,
         Err(e) => {
             eprintln!("nexus-edge: {e}");
@@ -98,6 +102,9 @@ fn run_harness() -> ExitCode {
     }
     shared.lock().unwrap().stop = true;
     feed.lock().unwrap().stop = true;
+    alert_svc
+        .stop
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = probe.join();
     let _ = screen.join();
     match result {
@@ -489,13 +496,28 @@ mod console {
         }
     }
 
+    /// C-3: an acknowledgment from the console. The edge checks the session, records it on the
+    /// alert and audits it (crate::link::ack_alert). Not on the display path (A-4).
+    struct EdgeAcks(Arc<Mutex<crate::link::Shared>>);
+
+    impl nexus_console_server::AlertAck for EdgeAcks {
+        fn ack(&self, id: u64, principal: &str) -> (bool, String) {
+            let mut s = self.0.lock().unwrap();
+            let r = crate::link::ack_alert(&mut s, id, principal);
+            (r["decision"] == "ALLOW", r.to_string())
+        }
+    }
+
     fn read(name: &str) -> Result<Vec<u8>, String> {
         let path = std::env::var(name).map_err(|_| format!("{name} is not set"))?;
         std::fs::read(&path).map_err(|e| format!("{name} ({path}): {e}"))
     }
 
     /// Starts the console server if `NAD_CONSOLE_LISTEN` is set; returns its port.
-    pub fn start(feed: Arc<Mutex<crate::display::Feed>>) -> Result<Option<u16>, String> {
+    pub fn start(
+        feed: Arc<Mutex<crate::display::Feed>>,
+        shared: Arc<Mutex<crate::link::Shared>>,
+    ) -> Result<Option<u16>, String> {
         let Ok(addr) = std::env::var("NAD_CONSOLE_LISTEN") else {
             return Ok(None);
         };
@@ -509,7 +531,8 @@ mod console {
         let dir = std::env::var("NAD_CONSOLE_DIR").map_err(|_| "NAD_CONSOLE_DIR is not set")?;
         let site = nexus_console_server::Site::load(std::path::Path::new(&dir))
             .map_err(|e| e.to_string())?
-            .with_feed(Arc::new(DisplayFeed(feed)));
+            .with_feed(Arc::new(DisplayFeed(feed)))
+            .with_acks(Arc::new(EdgeAcks(shared)));
         let listener =
             std::net::TcpListener::bind(&addr).map_err(|e| format!("console on {addr}: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -577,6 +600,7 @@ impl nexus_harness_control::Service for Svc {
             "track_buffer",
             "cluster_roles",
             "capacity_feed",
+            "alerts",
         ]
     }
     fn handle(
@@ -1074,7 +1098,64 @@ impl nexus_harness_control::Service for Svc {
                 }
             }
             // Hands over every event raised since the last call, oldest first.
-            "events" => Ok(json!({"events": std::mem::take(&mut s.events)})),
+            "events" => {
+                // C-3: every alert reaches the alert service before the events are handed over.
+                link::forward_alerts(&mut s);
+                s.alert_cursor = 0;
+                Ok(json!({"events": std::mem::take(&mut s.events)}))
+            }
+            // C-3: one action acknowledges an alert line (TC-G-15 / FR-4.2). Product Owner
+            // 2026-11-28, option A: any card holder with an edge session, VIEW ONLY included.
+            "alert_ack" => {
+                let id = num("id").unwrap_or(0.0) as u64;
+                let principal = req
+                    .get("principal")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                Ok(link::ack_alert(&mut s, id, principal))
+            }
+            "alerts" => Ok(s.alert_svc.as_ref().map_or(json!(null), |a| {
+                let t = link::now_ms(&s);
+                json!({"alerting": a.status(t), "panel": a.board.lock().unwrap().to_json()})
+            })),
+            // C-3 (TC-G-15): `count` alerts raised the way every edge alert is, as events.
+            // `{n}` in the message becomes 0, 1, 2, … so a storm has distinct wording.
+            "alert_raise" => {
+                let count = num("count").unwrap_or(1.0).clamp(0.0, 10_000.0) as u64;
+                let level = req
+                    .get("level")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("WARNING");
+                let message = req
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("test alert");
+                let priority = req
+                    .get("priority")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let t = link::now_ms(&s);
+                for i in 0..count {
+                    let mut e = json!({"kind": "alert", "t_ms": t, "level": level,
+                        "message": message.replace("{n}", &i.to_string())});
+                    if !priority.is_null() {
+                        e["priority"] = priority.clone();
+                    }
+                    s.events.push(e);
+                }
+                Ok(json!({"raised": count}))
+            }
+            // C-3 harness fault (TC-G-14): the alert service stops taking alerts and beating.
+            "alert_service" => {
+                let up = req
+                    .get("running")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                if let Some(a) = &s.alert_svc {
+                    a.running.store(up, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(json!({"running": up}))
+            }
             _ => return None,
         })
     }
@@ -1139,6 +1220,9 @@ mod link {
         pub flag_alert_ms: std::collections::BTreeMap<u32, u64>,
         /// C-2: when the last air picture went to the display feed.
         pub picture_ms: Option<u64>,
+        /// C-3: the alert service, and how far through `events` its alerts have been sent.
+        pub alert_svc: Option<Arc<crate::alerts::Service>>,
+        pub alert_cursor: usize,
         /// N-10: health messages (system.health.v2), recorded locally; sent while connected.
         pub health: Health,
         /// R-3: the edge's copy of the aerodrome register, once the import key is set.
@@ -1310,6 +1394,8 @@ mod link {
                 track_update_max_us: 0,
                 flag_alert_ms: std::collections::BTreeMap::new(),
                 picture_ms: None,
+                alert_svc: None,
+                alert_cursor: 0,
                 health: Health::new(),
                 aero: None,
                 airfields: Default::default(),
@@ -1519,6 +1605,74 @@ mod link {
         s.events.push(json!({"kind": "audit", "t_ms": t_ms,
             "decision": event["decision"].clone(), "payload": event}));
         log_health(s, t_ms);
+    }
+
+    /// C-3: sends every alert event not yet sent to the alert service. Never drops one.
+    pub fn forward_alerts(s: &mut Shared) {
+        let Some(svc) = s.alert_svc.clone() else {
+            return;
+        };
+        if s.alert_cursor > s.events.len() {
+            s.alert_cursor = 0;
+        }
+        for e in &s.events[s.alert_cursor..] {
+            if let Some(r) = crate::alerts::Raised::from_event(e) {
+                svc.raise(r);
+            }
+        }
+        s.alert_cursor = s.events.len();
+    }
+
+    /// C-3: one acknowledgment by `principal`, allowed for any open edge session (VIEW ONLY
+    /// too: it means "seen", not control). Allowed or refused, it is audited with the name.
+    pub fn ack_alert(s: &mut Shared, id: u64, principal: &str) -> Value {
+        let t = now_ms(s);
+        let now = SystemTime::now();
+        let Some(svc) = s.alert_svc.clone() else {
+            return json!({"decision": "DENY", "reason": "NO_ALERT_SERVICE"});
+        };
+        let has_session = !principal.is_empty() && s.sessions.can_view(principal);
+        let outcome = if has_session {
+            svc.board
+                .lock()
+                .unwrap()
+                .ack(id, principal, t)
+                .map(|l| (l.count, l.message.clone()))
+                .map_err(|e| e.code())
+        } else {
+            Err("NO_EDGE_SESSION")
+        };
+        let (decision, indicators, note): (&str, Vec<&str>, String) = match &outcome {
+            Ok((count, message)) => (
+                "ALLOW",
+                vec![],
+                format!("alert {id} acknowledged by {principal} ({count} alerts): {message}"),
+            ),
+            Err(code) => (
+                "DENY",
+                vec![*code],
+                format!("acknowledgment of alert {id} by {principal:?} refused: {code}"),
+            ),
+        };
+        let event = json!({
+            "schema_version": "1.0.0",
+            "audit_id": uuid_v7(),
+            "timestamp_utc": nexus_security::access::rfc3339_utc(now),
+            "actor": {"principal_id": principal, "role": "operator",
+                      "device_fingerprint": DEVICE, "source_ip": "console"},
+            "action": "ALERT_ACK",
+            "resource": format!("{NODE_ID}/alerts/{id}"),
+            "decision": decision,
+            "threat_indicators": indicators,
+            "automated_response_taken": note,
+        });
+        audit(s, t, event);
+        match outcome {
+            Ok((count, _)) => {
+                json!({"decision": "ALLOW", "id": id, "by": principal, "count": count})
+            }
+            Err(code) => json!({"decision": "DENY", "reason": code}),
+        }
     }
 
     /// A-9b: while the security log cannot be written, no new control (fail closed).
@@ -2032,6 +2186,7 @@ mod link {
             }
             health_tick(&mut s, now_ms);
             overload_tick(&mut s, now_ms);
+            forward_alerts(&mut s);
             let sample = (!s.probe_paused).then_some(s.link);
             let changed = s.monitor.tick(now_ms, sample);
             // C-2: a new air picture for the display, at most every 50 ms. Lock order is always

@@ -220,11 +220,13 @@ impl Board {
         Ok(l)
     }
 
+    #[cfg(test)]
     pub fn line(&self, id: u64) -> Option<&Line> {
         id.checked_sub(1).and_then(|i| self.lines.get(i as usize))
     }
 
     /// Every alert ever raised, grouped or not.
+    #[cfg(test)]
     pub fn total(&self) -> u64 {
         self.total
     }
@@ -293,6 +295,15 @@ impl Service {
         } else {
             "OK"
         }
+    }
+}
+
+impl std::fmt::Debug for Service {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("alerts::Service")
+            .field("beat_ms", &self.beat_ms.load(Ordering::Relaxed))
+            .field("running", &self.running.load(Ordering::Relaxed))
+            .finish()
     }
 }
 

@@ -32,6 +32,10 @@ mod cluster;
 #[cfg(feature = "harness")]
 mod load;
 
+/// C-3: tiered alerts, grouped and counted, acknowledged with one action.
+#[cfg(feature = "harness")]
+mod alerts;
+
 /// N-7: the edge clock. Both hosts of a pair count from one origin (NAD_CLOCK_ORIGIN_UNIX_MS,
 /// set by whoever starts the second host) so their events and heartbeat times compare.
 #[cfg(feature = "harness")]

@@ -989,6 +989,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-health-sim"
+version = "0.1.0"
+dependencies = [
+ "nexus-node-health",
+ "serde_json",
+]
+
+[[package]]
 name = "nexus-ingest"
 version = "0.1.0"
 dependencies = [

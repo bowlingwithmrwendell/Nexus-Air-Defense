@@ -1,0 +1,13 @@
+[package]
+name = "nexus-health-sim"
+description = "PM-4: seeded synthetic node-degradation runs in system.health.v2 for FR-2.2 training and evaluation (synthetic only, G-4)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+nexus-node-health = { path = "../node-health" }

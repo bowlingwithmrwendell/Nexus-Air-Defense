@@ -37,6 +37,9 @@ use nexus_keystore::KeyStore;
 use nexus_track_link::{LinkKeys, Receiver, Refusal};
 use serde_json::Value;
 
+/// How long a send may wait for the server's confirmation before the link counts as down.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Subject the core listens on: every edge's `nad.track.<edge>`.
 pub const INTAKE_SUBJECT: &str = "nad.track.*";
 
@@ -176,8 +179,10 @@ impl Sender {
     }
 
     /// Publishes envelopes already sealed (the N-5 buffer on rejoin, N-6) in the order given,
-    /// on this one connection. Returns how many the server confirmed; on an error the count
-    /// confirmed before it is in the error's place, so nothing is deleted that did not arrive.
+    /// on this one connection, and waits for the server to confirm them (at most
+    /// [`SEND_TIMEOUT`]). `Ok(n)`: all `n` reached the server. `Err`: treat none as delivered and
+    /// drop this sender; any that did arrive are refused by the core as replays (counted, never
+    /// applied twice), so the edge keeps everything it could not confirm.
     pub fn replay<I>(&mut self, envelopes: I) -> Result<u64, UplinkError>
     where
         I: IntoIterator<Item = Vec<u8>>,
@@ -188,7 +193,7 @@ impl Sender {
             subject,
             sent,
         } = self;
-        rt.block_on(async {
+        let work = async {
             let mut n = 0u64;
             for env in envelopes {
                 client
@@ -201,9 +206,16 @@ impl Sender {
                 .flush()
                 .await
                 .map_err(|e| UplinkError::Publish(e.to_string()))?;
-            *sent += n;
             Ok(n)
-        })
+        };
+        // A lost server is noticed within SEND_TIMEOUT, never waited out: the client would
+        // otherwise hold the messages for a reconnect the caller does not know about. The caller
+        // drops this sender (and with it anything it still held) and keeps the messages itself.
+        let n = rt
+            .block_on(async { tokio::time::timeout(SEND_TIMEOUT, work).await })
+            .map_err(|_| UplinkError::Publish("BUS_TIMEOUT: not confirmed in time".into()))??;
+        *sent += n;
+        Ok(n)
     }
 }
 

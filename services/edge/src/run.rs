@@ -26,6 +26,7 @@
 //! | `NAD_BUFFER_DIR` (`NAD_BUFFER_BYTES`) | the encrypted buffer (key `nad-buffer-<edge>-aes`) |
 //! | `NAD_BUS_URL`, `NAD_BUS_CA`, `NAD_BUS_CERT`, `NAD_BUS_KEY` | the bus (mTLS only) |
 //! | `NAD_SEND_MS` | how often tracks go to the core (default 1000) |
+//! | `NAD_COUNTS_MS` | how often the counts are reported (default 10000) |
 //!
 //! It writes one JSON line per event to standard output; nothing secret is ever printed.
 
@@ -47,8 +48,15 @@ use serde_json::{json, Value};
 
 /// How many buffered records go to the bus in one batch on rejoin.
 const REPLAY_BATCH: usize = 1_000;
-/// How often the edge reports its counts.
-const COUNTS_EVERY: Duration = Duration::from_secs(10);
+/// How often the edge reports its counts (`NAD_COUNTS_MS`, default 10 s).
+fn counts_every() -> Duration {
+    Duration::from_millis(
+        std::env::var("NAD_COUNTS_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10_000),
+    )
+}
 
 fn line(v: Value) {
     let mut out = std::io::stdout().lock();
@@ -256,8 +264,10 @@ fn prepare() -> Result<Edge, String> {
         },
     )
     .map_err(|e| format!("BUFFER_UNAVAILABLE: {e}"))?;
-    line(json!({"event": "buffer_opened", "found_records": report.records,
-                "bad_records": report.bad_records}));
+    line(
+        json!({"event": "buffer_opened", "found_records": report.records,
+                "bad_records": report.bad_records}),
+    );
 
     let mut feeds_bound = Feeds::default();
     let mut sensors = Vec::new();
@@ -274,8 +284,8 @@ fn prepare() -> Result<Edge, String> {
         });
     }
     let listen_at = need("NAD_FEED_LISTEN")?;
-    let listen = UdpSocket::bind(&listen_at)
-        .map_err(|e| format!("FEED_LISTEN_FAILED: {listen_at}: {e}"))?;
+    let listen =
+        UdpSocket::bind(&listen_at).map_err(|e| format!("FEED_LISTEN_FAILED: {listen_at}: {e}"))?;
     listen
         .set_read_timeout(Some(Duration::from_millis(100)))
         .map_err(|e| e.to_string())?;
@@ -361,8 +371,10 @@ pub fn run() -> Result<(), String> {
             })
             .map_err(|e| e.to_string())?;
     }
-    line(json!({"event": "edge_started", "edge_node_id": edge_id, "mode": mode.as_str(),
-                "feed_port": port}));
+    line(
+        json!({"event": "edge_started", "edge_node_id": edge_id, "mode": mode.as_str(),
+                "feed_port": port}),
+    );
 
     let mut sender: Option<Sender> = None;
     let (mut sent, mut buffered, mut replayed) = (0u64, 0u64, 0u64);
@@ -399,7 +411,7 @@ pub fn run() -> Result<(), String> {
                     sender = Some(s);
                 }
                 Err(e) => {
-                    if sent + buffered == 0 || last_counts.elapsed() >= COUNTS_EVERY {
+                    if sent + buffered == 0 || last_counts.elapsed() >= counts_every() {
                         line(json!({"event": "link_down", "error": e.to_string()}));
                     }
                 }
@@ -463,15 +475,17 @@ fn continue_counts(
     buffered: u64,
     replayed: u64,
 ) {
-    if last.elapsed() < COUNTS_EVERY {
+    if last.elapsed() < counts_every() {
         return;
     }
     *last = Instant::now();
     let p = picture.lock().unwrap_or_else(|e| e.into_inner());
-    line(json!({"event": "edge_counts", "datagrams": p.datagrams, "refused": p.refused,
+    line(
+        json!({"event": "edge_counts", "datagrams": p.datagrams, "refused": p.refused,
                 "measurements": p.measurements, "simulated_refused": p.sim_refused,
                 "tracks": p.tracker.len(), "sent": sent, "buffered": buffered,
-                "replayed": replayed}));
+                "replayed": replayed}),
+    );
 }
 
 #[cfg(test)]
@@ -492,7 +506,10 @@ mod tests {
             "radar:0/1=localhost",
             "radar:256/1=127.0.0.1:1",
         ] {
-            assert!(feeds(bad).unwrap_err().starts_with("FEEDS_MALFORMED"), "{bad}");
+            assert!(
+                feeds(bad).unwrap_err().starts_with("FEEDS_MALFORMED"),
+                "{bad}"
+            );
         }
     }
 

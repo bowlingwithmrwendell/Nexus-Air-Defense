@@ -126,6 +126,10 @@ impl FeedHealth {
         }
     }
 
+    pub fn thresholds(&self) -> Thresholds {
+        self.t
+    }
+
     /// One admitted block: when it arrived (edge clock), how many reports, the newest report's
     /// time of day as the sensor stamped it, and the UTC time of day at arrival.
     pub fn record(

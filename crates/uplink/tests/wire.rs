@@ -247,7 +247,7 @@ fn sealed_tracks_sent_by_the_edge_are_opened_by_the_core() {
     let (e, k) = (edge(1), key_id());
     let shared = open_store("wire1");
     let st = shared.clone();
-    let keys = LinkKeys::generate(&*st.lock().unwrap(), &e, &k).unwrap();
+    let keys = LinkKeys::generate(&st.lock().unwrap(), &e, &k).unwrap();
     let (intake, tracks, audits) = core(&bus, &shared, &[(&e, &k)]);
 
     let mut sender = Sender::connect(&bus.cfg("edge"), &e).expect("edge connects over mTLS");
@@ -255,7 +255,7 @@ fn sealed_tracks_sent_by_the_edge_are_opened_by_the_core() {
     let sent: Vec<Value> = (1..=5).map(|n| track(&e, t, n)).collect();
     for m in &sent {
         sender
-            .send_track(&*st.lock().unwrap(), &keys, m.clone())
+            .send_track(&st.lock().unwrap(), &keys, m.clone())
             .unwrap();
     }
     assert_eq!(sender.sent(), 5);
@@ -272,7 +272,7 @@ fn sealed_tracks_sent_by_the_edge_are_opened_by_the_core() {
     assert_eq!((c.received, c.accepted, c.refused), (5, 5, 0));
     let receiver = intake.stop();
     assert_eq!(receiver.accepted(), 5);
-    keys.destroy(&*st.lock().unwrap()).unwrap();
+    keys.destroy(&st.lock().unwrap()).unwrap();
 }
 
 #[test]
@@ -284,14 +284,14 @@ fn bad_messages_on_the_bus_are_refused_and_audited() {
     let (foreign, fk) = (edge(4), key_id());
     let shared = open_store("wire1");
     let st = shared.clone();
-    let keys = LinkKeys::generate(&*st.lock().unwrap(), &e, &k).unwrap();
-    let other_keys = LinkKeys::generate(&*st.lock().unwrap(), &other, &ok).unwrap();
-    let foreign_keys = LinkKeys::generate(&*st.lock().unwrap(), &foreign, &fk).unwrap();
+    let keys = LinkKeys::generate(&st.lock().unwrap(), &e, &k).unwrap();
+    let other_keys = LinkKeys::generate(&st.lock().unwrap(), &other, &ok).unwrap();
+    let foreign_keys = LinkKeys::generate(&st.lock().unwrap(), &foreign, &fk).unwrap();
     // The core trusts e and other; foreign is not one of ours.
     let (intake, tracks, audits) = core(&bus, &shared, &[(&e, &k), (&other, &ok)]);
 
     let t = now_ms();
-    let env = |keys: &LinkKeys, m: Value| seal(&*st.lock().unwrap(), keys, m).unwrap().to_string();
+    let env = |keys: &LinkKeys, m: Value| seal(&st.lock().unwrap(), keys, m).unwrap().to_string();
     let good = env(&keys, track(&e, t, 1));
     let mut tampered: Value = serde_json::from_str(&env(&keys, track(&e, t, 2))).unwrap();
     let s = tampered["sealed"].as_str().unwrap().to_string();
@@ -346,7 +346,7 @@ fn bad_messages_on_the_bus_are_refused_and_audited() {
     assert_eq!((c.received, c.accepted, c.refused), (6, 1, 5));
     drop(intake);
     for k in [keys, other_keys, foreign_keys] {
-        k.destroy(&*st.lock().unwrap()).unwrap();
+        k.destroy(&st.lock().unwrap()).unwrap();
     }
 }
 
@@ -357,14 +357,14 @@ fn replay_on_rejoin_arrives_in_order_without_duplicates_or_gaps() {
     let (e, k) = (edge(5), key_id());
     let shared = open_store("wire1");
     let st = shared.clone();
-    let keys = LinkKeys::generate(&*st.lock().unwrap(), &e, &k).unwrap();
+    let keys = LinkKeys::generate(&st.lock().unwrap(), &e, &k).unwrap();
     let (intake, tracks, audits) = core(&bus, &shared, &[(&e, &k)]);
 
     // What the N-5 buffer holds after an isolation: 300 sealed messages, oldest first.
     let t = now_ms() - 3_600_000;
     let buffer: Vec<Vec<u8>> = (1..=300)
         .map(|n| {
-            seal(&*st.lock().unwrap(), &keys, track(&e, t + n, n))
+            seal(&st.lock().unwrap(), &keys, track(&e, t + n, n))
                 .unwrap()
                 .to_string()
                 .into_bytes()
@@ -385,7 +385,7 @@ fn replay_on_rejoin_arrives_in_order_without_duplicates_or_gaps() {
     let c = intake.counts();
     assert_eq!((c.received, c.accepted, c.refused), (350, 300, 50));
     drop(intake);
-    keys.destroy(&*st.lock().unwrap()).unwrap();
+    keys.destroy(&st.lock().unwrap()).unwrap();
 }
 
 #[test]

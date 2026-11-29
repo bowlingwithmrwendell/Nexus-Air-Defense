@@ -164,6 +164,45 @@ export interface Frame {
   /** C-3: OK or FAILED; null from a node without alerting. */
   alerting: "OK" | "FAILED" | null;
   alerts: Alerts | null;
+  /** LF-2: each sensor feed's health (empty from a node that does not report it). */
+  feeds: FeedHealth[];
+}
+
+/** LF-2: one sensor feed. `status` is OK, FEED_LATE or FEED_THIN. */
+export interface FeedHealth {
+  sensor: string;
+  status: "OK" | "FEED_LATE" | "FEED_THIN";
+  delay_ms: number | null;
+}
+
+const FEED_STATUS = ["OK", "FEED_LATE", "FEED_THIN"];
+
+/** LF-2: the feeds part of a frame; anything malformed refuses the whole frame. */
+function parseFeeds(v: unknown): FeedHealth[] | undefined {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v)) return undefined;
+  const out: FeedHealth[] = [];
+  for (const x of v) {
+    if (typeof x !== "object" || x === null) return undefined;
+    const f = x as Record<string, unknown>;
+    if (typeof f.sensor !== "string" || typeof f.status !== "string") return undefined;
+    if (!FEED_STATUS.includes(f.status)) return undefined;
+    if (f.delay_ms !== null && f.delay_ms !== undefined && typeof f.delay_ms !== "number") return undefined;
+    out.push({ sensor: f.sensor, status: f.status as FeedHealth["status"],
+               delay_ms: typeof f.delay_ms === "number" ? f.delay_ms : null });
+  }
+  return out;
+}
+
+/** LF-2: the header line when any feed is late or thin, else null. Text, never colour alone. */
+export function feedNotice(frame: Frame | null): string | null {
+  const bad = (frame?.feeds ?? []).filter((f) => f.status !== "OK");
+  if (bad.length === 0) return null;
+  const what = bad.map((f) =>
+    f.status === "FEED_LATE"
+      ? `${f.sensor} LATE${f.delay_ms !== null ? ` ${(f.delay_ms / 1000).toFixed(1)} s` : ""}`
+      : `${f.sensor} THIN`);
+  return `SENSOR FEED ${what.join(" · ")}`;
 }
 
 const TIERS = ["ADVISORY", "CAUTION", "WARNING"];
@@ -259,9 +298,11 @@ export function parseFrame(text: string): Frame | null {
   }
   const alerts = parseAlerts(f.alerts);
   if (alerts === undefined) return null;
+  const feeds = parseFeeds(f.feeds);
+  if (feeds === undefined) return null;
   return {
     frame_ms: f.frame_ms, picture_ms: f.picture_ms, link: f.link as Frame["link"], tracks, aero,
-    airfields, mode, alerting, alerts,
+    airfields, mode, alerting, alerts, feeds,
   };
 }
 
@@ -648,6 +689,7 @@ function boot(): void {
   const training = document.getElementById("training");
   const sound = document.getElementById("sound");
   const panel = document.getElementById("alerts");
+  const feedsEl = document.getElementById("feeds");
   if (!(canvas instanceof HTMLCanvasElement) || !clock || !mode || !rates || !aero) return;
   if (!alerting || !sound || !panel || !training) return;
   // C-3: sound needs one click or key first (the browser's rule); then it stays on.
@@ -714,6 +756,12 @@ function boot(): void {
     const notice = aeroNotice(frame);
     if (aero.textContent !== (notice ?? "")) aero.textContent = notice ?? "";
     aero.hidden = notice === null;
+    // LF-2: a late or thin sensor feed is named in the header.
+    if (feedsEl) {
+      const fn = feedNotice(frame);
+      if (feedsEl.textContent !== (fn ?? "")) feedsEl.textContent = fn ?? "";
+      feedsEl.hidden = fn === null;
+    }
     // OP-1: a training node says so in the header; its tracks say so too (drawTracks).
     const tn = modeNotice(frame);
     if (training.textContent !== (tn ?? "")) training.textContent = tn ?? "";

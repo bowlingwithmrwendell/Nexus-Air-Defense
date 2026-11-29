@@ -222,6 +222,9 @@ pub fn seal(store: &KeyStore, keys: &LinkKeys, track: Value) -> Result<Value, Se
 /// SC-2: seals every track of one edge update into one batch envelope. Each track keeps its
 /// own `event_id`; their `signature_hmac` is null, because the batch's HMAC covers them all.
 /// `batch_id` is a UUIDv7 made by the edge for this batch (replay and age are checked on it).
+///
+/// Sealed payload: `HMAC-SHA-384(body)` (48 bytes) followed by `body`, the batch as JSON. The HMAC covers the exact bytes the core parses, so the core never re-serialises a
+/// 750-track batch to check it (SC-2: that cost more than the cryptography).
 pub fn seal_batch(
     store: &KeyStore,
     keys: &LinkKeys,
@@ -238,20 +241,23 @@ pub fn seal_batch(
         t["signature_hmac"] = Value::Null;
         list.push(t);
     }
-    let mut batch = json!({
+    // The HMAC covers these exact bytes, so they need no canonical form: the core verifies the
+    // bytes it received and parses them once.
+    let body = serde_json::to_vec(&json!({
         "batch_schema": BATCH_ENVELOPE,
         "batch_id": batch_id,
         "edge_node_id": keys.edge_id,
         "tracks": list,
-        "signature_hmac": null,
-    });
-    let tag = store.hmac_sha384(&keys.hmac, &signed_bytes(&batch))?;
-    batch["signature_hmac"] = Value::String(nexus_worm_log::hex(&tag));
-    let plain = nexus_worm_log::canonical(&batch);
+    }))
+    .map_err(|e| SealError::NotOurTrack(format!("batch not serialisable: {e}")))?;
+    let tag = store.hmac_sha384(&keys.hmac, &body)?;
+    let mut plain = Vec::with_capacity(tag.len() + body.len());
+    plain.extend_from_slice(&tag);
+    plain.extend_from_slice(&body);
     let sealed = store.aes_gcm_seal(
         &keys.aes,
         &aad_for(BATCH_ENVELOPE, &keys.edge_id, &keys.key_id),
-        plain.as_bytes(),
+        &plain,
     )?;
     Ok(json!({
         "envelope": BATCH_ENVELOPE,
@@ -260,6 +266,9 @@ pub fn seal_batch(
         "sealed": B64.encode(sealed),
     }))
 }
+
+/// Length of the HMAC-SHA-384 tag at the start of a sealed batch.
+const BATCH_TAG: usize = 48;
 
 /// Why the core refused a message. Every refusal is audited; the message is dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -498,7 +507,18 @@ impl Receiver {
             )
             .map_err(|_| BadTag)?
             .ok_or(BadTag)?;
-        let batch: Value = serde_json::from_slice(&plain).map_err(|_| MalformedMessage)?;
+        // 2. The signature over the exact body bytes, checked inside the key store.
+        if plain.len() <= BATCH_TAG {
+            return Err(MalformedMessage);
+        }
+        let (tag, body) = plain.split_at(BATCH_TAG);
+        if !store
+            .hmac_sha384_verify(&keys.hmac, body, tag)
+            .map_err(|_| BadSignature)?
+        {
+            return Err(BadSignature);
+        }
+        let mut batch: Value = serde_json::from_slice(body).map_err(|_| MalformedMessage)?;
         if batch["batch_schema"].as_str() != Some(BATCH_ENVELOPE) {
             return Err(MalformedMessage);
         }
@@ -510,15 +530,6 @@ impl Receiver {
         let mut events = Vec::with_capacity(tracks.len());
         for t in tracks {
             events.push(well_formed_in_batch(t).ok_or(MalformedMessage)?);
-        }
-        let tag = hex_bytes(batch["signature_hmac"].as_str().unwrap_or_default())
-            .filter(|t| t.len() == 48)
-            .ok_or(MalformedMessage)?;
-        if !store
-            .hmac_sha384_verify(&keys.hmac, &signed_bytes(&batch), &tag)
-            .map_err(|_| BadSignature)?
-        {
-            return Err(BadSignature);
         }
         if batch["edge_node_id"].as_str() != Some(edge_id)
             || tracks
@@ -555,7 +566,10 @@ impl Receiver {
             seen.ids.insert(id.clone());
             seen.by_time.insert((ms, id));
         }
-        Ok(tracks.clone())
+        match batch["tracks"].take() {
+            Value::Array(list) => Ok(list),
+            _ => Err(MalformedMessage),
+        }
     }
 
     fn check(
@@ -626,13 +640,29 @@ impl Receiver {
     }
 }
 
+/// The fields `telemetry.track.v2` requires, read from the embedded schema once (SC-2: parsing
+/// the schema for every track of a 750-track batch cost more than the cryptography).
+fn required_fields() -> &'static [String] {
+    static FIELDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    FIELDS.get_or_init(|| {
+        nexus_schemas::schema(MESSAGE_SCHEMA)
+            .and_then(|s| {
+                s["required"].as_array().map(|a| {
+                    a.iter()
+                        .filter_map(|f| f.as_str().map(str::to_string))
+                        .collect()
+                })
+            })
+            .expect("telemetry.track.v2 is embedded with its required fields")
+    })
+}
+
 /// A track inside a batch: every field `telemetry.track.v2` requires, version 2.0.0, a null
 /// `signature_hmac` (the batch's HMAC covers it), and a UUIDv7 event_id. Returns its time.
 fn well_formed_in_batch(msg: &Value) -> Option<u64> {
     let obj = msg.as_object()?;
-    let schema = nexus_schemas::schema(MESSAGE_SCHEMA)?;
-    for f in schema["required"].as_array()? {
-        if !obj.contains_key(f.as_str()?) {
+    for f in required_fields() {
+        if !obj.contains_key(f.as_str()) {
             return None;
         }
     }
@@ -647,9 +677,8 @@ fn well_formed_in_batch(msg: &Value) -> Option<u64> {
 /// signature and a UUIDv7 event_id. Returns the event_id's time in Unix milliseconds.
 fn well_formed(msg: &Value) -> Option<u64> {
     let obj = msg.as_object()?;
-    let schema = nexus_schemas::schema(MESSAGE_SCHEMA)?;
-    for f in schema["required"].as_array()? {
-        if !obj.contains_key(f.as_str()?) {
+    for f in required_fields() {
+        if !obj.contains_key(f.as_str()) {
             return None;
         }
     }

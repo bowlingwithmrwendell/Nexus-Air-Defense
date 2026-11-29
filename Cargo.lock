@@ -1196,6 +1196,7 @@ dependencies = [
  "nexus-test-net",
  "nexus-test-pki",
  "nexus-track-link",
+ "nexus-worm-log",
  "serde_json",
  "tokio",
 ]

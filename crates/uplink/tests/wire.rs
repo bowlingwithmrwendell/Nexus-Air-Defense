@@ -416,3 +416,69 @@ fn no_plain_text_or_foreign_certificate_reaches_the_bus() {
     // The right certificate still works.
     assert!(Sender::connect(&bus.cfg("edge"), &edge(6)).is_ok());
 }
+
+/// SC-2 (#313): an intake whose messages are older than 1 s when opened, for 3 s, reports it is
+/// behind (Caution) once, and reports catching up; never silent. Old-stamped batches stand in
+/// for a backlog (the scale run in `tests/scale.rs` shows the real intake keeps up).
+#[test]
+fn falling_behind_is_reported_once_and_catching_up_is_logged() {
+    let Some((_l, bin)) = ready() else { return };
+    let bus = Bus::start(&bin);
+    let shared = open_store("wire1");
+    let st = shared.clone();
+    let (e, k) = (edge(7), key_id());
+    let keys = LinkKeys::generate(&st.lock().unwrap(), &e, &k).unwrap();
+    let mut receiver = Receiver::default();
+    receiver.trust(LinkKeys::load(&st.lock().unwrap(), &e, &k).unwrap());
+    let (stx, srx) = mpsc::channel();
+    let intake = Intake::start(
+        &bus.cfg("core"),
+        shared.clone(),
+        receiver,
+        2,
+        |_| {},
+        |a| panic!("refused: {a}"),
+        move |s| {
+            let _ = stx.send(s);
+        },
+    )
+    .unwrap();
+    let mut sender = Sender::connect(&bus.cfg("edge"), &e).unwrap();
+    let mut n = 0u64;
+    let mut send = |lag_ms: u64, sender: &mut Sender| {
+        let t = now_ms() - lag_ms;
+        n += 1;
+        let tracks = (0..5).map(|i| track(&e, t, n * 10 + i)).collect();
+        sender
+            .send_batch(&st.lock().unwrap(), &keys, &uuid_v7(t, 1 << 30 | n), tracks)
+            .map_err(|(e, _)| e)
+            .unwrap();
+    };
+    // 4.5 s of batches that are 1.5 s old when they arrive.
+    for _ in 0..45 {
+        send(1_500, &mut sender);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let behind = srx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("behind reported");
+    assert_eq!(behind["event"], "intake_behind");
+    assert_eq!(behind["level"], "CAUTION");
+    assert!(behind["message"].as_str().unwrap().contains("behind"));
+    assert!(intake.counts().behind);
+    assert!(srx.try_recv().is_err(), "reported once, not per message");
+    // Fresh again.
+    for _ in 0..5 {
+        send(0, &mut sender);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let back = srx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("catching up reported");
+    assert_eq!(back["event"], "intake_caught_up");
+    let c = intake.counts();
+    assert!(!c.behind);
+    assert_eq!((c.accepted, c.tracks, c.refused), (50, 250, 0));
+    drop(intake);
+    keys.destroy(&st.lock().unwrap()).unwrap();
+}

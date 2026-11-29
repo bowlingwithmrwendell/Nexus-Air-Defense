@@ -221,6 +221,13 @@ jobs:
           NEXUS_REQUIRE_RELEASE: "1"
         run: python -m pytest --target=services -q -rps tests/test_n9_capacity_services.py
 
+      - name: Core intake at 7,500 tracks, release build (SC-2)
+        # Ten edges x 750 tracks x 10 Hz over mTLS NATS, one sealed batch per edge update.
+        env:
+          SOFTHSM_USER_PIN: ${{ secrets.SOFTHSM_USER_PIN }}
+          NAD_EVIDENCE_DIR: ${{ github.workspace }}/test-harness/evidence
+        run: cargo test --release --locked -p nexus-uplink --test scale -- --ignored --nocapture
+
       - name: Keep harness evidence (N-9 capacity results and every other case)
         if: always()
         uses: actions/upload-artifact@v4

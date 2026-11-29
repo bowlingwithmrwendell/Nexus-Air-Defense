@@ -1,6 +1,6 @@
 # Sprint 6 — Planning, Review and Retrospective
 
-**Sprint:** 6 (Edge Sensing: islanding, failover, spoofing, alerts) · **Dates:** Nov 28 – Dec 11, 2026 (Sprint 5 closed early, Nov 27) · **Status:** COMPLETE, 51 of 51 · closes when the Product Owner merges this review and retrospective
+**Sprint:** 6 (Edge Sensing: islanding, failover, spoofing, alerts) · **Dates:** Nov 28 – Dec 11, 2026 (Sprint 5 closed early, Nov 27) · **Status:** CLOSED (Nov 29) · 51 of 51 · Product Owner merged the review and retrospective as written (#293)
 **Product Owner / Scrum Master:** Wendell Killette · **Board:** Nexus Air Defense — Delivery · **Planned:** Nov 27, 2026
 
 ## Sprint goal

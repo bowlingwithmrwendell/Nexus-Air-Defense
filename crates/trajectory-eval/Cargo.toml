@@ -1,0 +1,12 @@
+[package]
+name = "nexus-trajectory-eval"
+description = "PM-3: seeded manoeuvre scenarios through the edge tracker; trajectory prediction error and ellipse coverage at 30-300 s as evidence (synthetic only, G-4)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexus-tracker = { path = "../tracker" }
+nexus-ingest = { path = "../ingest" }
+serde_json.workspace = true

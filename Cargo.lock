@@ -1188,6 +1188,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-trajectory-eval"
+version = "0.1.0"
+dependencies = [
+ "nexus-ingest",
+ "nexus-tracker",
+ "serde_json",
+]
+
+[[package]]
 name = "nexus-uplink"
 version = "0.1.0"
 dependencies = [

@@ -158,3 +158,19 @@ def test_staging_missing_hook_is_unsupported():
         t.fail_attestation("EDGE-US-SW-04")
     with pytest.raises(Unsupported, match="telemetry sequence audit"):
         t.telemetry_check()
+
+
+def test_several_tests_for_one_case_each_keep_their_evidence(monkeypatch, tmp_path):
+    """SC-1: one case proved by several tests (one edge, ten edges, headroom) keeps every file."""
+    import json as _json
+    from nexus_harness import evidence
+    monkeypatch.setattr(evidence, "EVIDENCE_DIR", tmp_path)
+    paths = []
+    for name, tracks in (("one_edge", 750), ("ten_edges", 7_500)):
+        ev = evidence.Evidence("TC-S-01", test_name=name)
+        ev.record(tracks=tracks)
+        paths.append(ev.write("passed"))
+    assert len(set(paths)) == 2 and all(p.exists() for p in paths)
+    docs = [_json.loads(p.read_text()) for p in paths]
+    assert [(d["test"], d["measurements"]["tracks"]) for d in docs] == \
+        [("one_edge", 750), ("ten_edges", 7_500)]

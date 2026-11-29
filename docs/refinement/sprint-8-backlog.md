@@ -87,7 +87,7 @@ Sprint 8 runs **Dec 13 – Dec 26**. CORR-1, CORE-6 and G-6 (16 points) move to 
 | | Points | Ready? |
 |---|---|---|
 | Sprint 7 (committed) | 48 | yes |
-| Sprint 8 (proposed) | 29 | **yes, once the Product Owner answers the four SP-3 decisions in #328** |
+| Sprint 8 (proposed) | 29 | **yes** (SP-3 decisions answered 2026-11-29; PM-5's training tool being confirmed) |
 | Sprint 9 candidates ready now (CORR-1, CORE-6, G-6) | 16 | yes |
 | Sprint 9 Feature 3 candidates (CORE-1 … CORE-5) | 31 | after SP-4 |
 | **Refined and ready** | **93** (48 + 29 + 16) | meets the ~85-point (two-sprint) rule |
@@ -106,7 +106,7 @@ Not in this forecast: Features 2 and 4 still have open sub-features (#199, #200,
 
 ## Open questions for the Product Owner
 
-1. **SP-3 decisions (#328):** method A for trajectories, logistic regression for health, the training tool (Python with scikit-learn, or Rust with `linfa`), and the measures as the acceptance bar. PM-1, PM-2, PM-3, PM-5 and PM-6 become ready when these are answered.
+1. **SP-3 decisions (#328) — answered 2026-11-29:** method A for trajectories, logistic regression for health, and the section 3 measures as the acceptance bar are all approved. Training tool: "all apply"; which tool PM-5 uses is being confirmed. PM-1, PM-2, PM-3 and PM-6 are ready now.
 2. **Region-to-region RPO 0:** blueprint 4.3 says "synchronous Raft consensus across core state stores". Across regions, that adds the link's round trip to every write. SP-4 will measure it. Is a write that waits for the second region acceptable, or should RPO 0 apply within a region only?
 3. ~~Christmas capacity~~ **Answered:** 7 working days; Sprint 8 resized to 29 points.
 4. ~~E-4 and E-5 splits~~ **Answered:** E-4 only (5 + 3).

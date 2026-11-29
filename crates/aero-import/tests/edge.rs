@@ -406,3 +406,173 @@ async fn wait_for_interest(
 }
 
 const PROBE: &[u8] = b"interest-probe";
+
+/// WIRE-2 (#307): over the real mTLS bus, the core resends until each edge confirms. Edge A
+/// listens from the start, edge B joins late (it "was not listening"), edge C never listens.
+#[test]
+fn the_core_resends_until_each_edge_confirms_and_names_the_one_that_never_does() {
+    use futures_util::StreamExt;
+    use nexus_aero_import::resend::{ack_subject, EdgeState, Policy, Resend};
+    use std::process::{Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    let bin = std::env::var_os("NATS_SERVER").unwrap_or_else(|| "nats-server".into());
+    if !Command::new(&bin)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        if std::env::var_os("CI").is_some() {
+            panic!("CI must run the WIRE-2 resend test: nats-server not found");
+        }
+        eprintln!("skipping: nats-server not installed");
+        return;
+    }
+    let key = import_key();
+    let wire = import_at_core(&key, 0);
+    let port = nexus_test_net::free_port();
+    let dir = std::env::temp_dir().join(format!("nad-wire2-{}-{port}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pki = TestPki::generate().unwrap();
+    pki.write_to(&dir).unwrap();
+    let tls = |name: &'static str, cn: &'static str| {
+        let c = pki.issue_service_cert(name, cn).unwrap();
+        std::fs::write(dir.join(format!("{name}.cert.pem")), &c.cert_pem).unwrap();
+        std::fs::write(dir.join(format!("{name}.key.pem")), &c.key_pem).unwrap();
+        nexus_bus::TlsFiles {
+            ca: dir.join("ca.cert.pem"),
+            cert: dir.join(format!("{name}.cert.pem")),
+            key: dir.join(format!("{name}.key.pem")),
+        }
+    };
+    tls("server", "core-hub");
+    let core_tls = tls("core", "core-01");
+    let edge_tls = tls("edge", "edge-a");
+    let name = nexus_test_net::unique_name("nad-wire2");
+    let d = dir.display();
+    std::fs::write(
+        dir.join("server.conf"),
+        format!(
+            "server_name: {name}\nlisten: 127.0.0.1:{port}\ntls {{ cert_file: \"{d}/server.cert.pem\", key_file: \
+             \"{d}/server.key.pem\", ca_file: \"{d}/ca.cert.pem\", verify: true, timeout: 2 }}\n"
+        ),
+    )
+    .unwrap();
+    let mut server = Command::new(&bin)
+        .arg("-c")
+        .arg(dir.join("server.conf"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    if let Err(e) = nexus_test_net::wait_nats(&mut server, port, &name, Duration::from_secs(10)) {
+        let _ = server.kill();
+        panic!("nats-server did not start: {e:?}");
+    }
+    let url = format!("tls://127.0.0.1:{port}");
+    let edges: Vec<String> = ["EDGE-A", "EDGE-B", "EDGE-C"].map(String::from).to_vec();
+    let policy = Policy {
+        first_retry_ms: 100,
+        max_retry_ms: 400,
+        max_sends: 6,
+    };
+
+    let (resend, applied) = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        // An edge: applies every bundle (same checks as R-3) and confirms what it holds.
+        let edge = |id: &'static str| {
+            let (url, tls, public) = (url.clone(), edge_tls.clone(), public(&key));
+            async move {
+                let c = nexus_bus::connect(&url, &tls).await.unwrap();
+                let mut sub = c.subscribe(AERO_SUBJECT).await.unwrap();
+                c.flush().await.unwrap();
+                let guard = Arc::new(Mutex::new(AeroGuard::new(id, &public).unwrap()));
+                let applied = Arc::new(Mutex::new(0u32));
+                let (g, a) = (guard.clone(), applied.clone());
+                tokio::spawn(async move {
+                    while let Some(m) = sub.next().await {
+                        let ack = {
+                            let mut g = g.lock().unwrap();
+                            if g.apply(&m.payload, SystemTime::now()).result.is_ok() {
+                                *a.lock().unwrap() += 1;
+                            }
+                            g.confirmation(&m.payload)
+                        };
+                        if let Some(ack) = ack {
+                            c.publish(ack_subject(id), ack.into()).await.unwrap();
+                            c.flush().await.unwrap();
+                        }
+                    }
+                });
+                applied
+            }
+        };
+        let core = nexus_bus::connect(&url, &core_tls).await.unwrap();
+        let mut acks = core.subscribe("security.aero.ack.*").await.unwrap();
+        core.flush().await.unwrap();
+        let a_applied = edge("EDGE-A").await;
+        tokio::time::sleep(Duration::from_millis(100)).await; // A's subscription reaches the server
+
+        let t0 = std::time::Instant::now();
+        let ms = || t0.elapsed().as_millis() as u64;
+        let mut r = Resend::new(&wire, &day(0), &edges, ms(), policy);
+        let mut b_applied = None;
+        while !r.settled() {
+            if !r.due(ms()).is_empty() {
+                core.publish(AERO_SUBJECT, wire.clone().into())
+                    .await
+                    .unwrap();
+                core.flush().await.unwrap();
+            }
+            // Edge B starts listening only after it has missed the first three sends.
+            if b_applied.is_none()
+                && matches!(r.state("EDGE-B"), Some(EdgeState::Waiting { sends: 3, .. }))
+            {
+                b_applied = Some(edge("EDGE-B").await);
+            }
+            if let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(20), acks.next()).await
+            {
+                r.confirm(m.subject.as_str(), &m.payload, ms()).unwrap();
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(20),
+                "never settled: {}",
+                r.status()
+            );
+        }
+        let applied = (
+            *a_applied.lock().unwrap(),
+            *b_applied.unwrap().lock().unwrap(),
+        );
+        (r, applied)
+    });
+    let _ = server.kill();
+    let _ = server.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let mut resend = resend;
+    assert!(
+        matches!(
+            resend.state("EDGE-A"),
+            Some(EdgeState::Confirmed { sends: 1, .. })
+        ),
+        "{}",
+        resend.status()
+    );
+    match resend.state("EDGE-B") {
+        Some(EdgeState::Confirmed { sends, .. }) => {
+            assert!(*sends >= 4, "B confirmed only once it listened")
+        }
+        other => panic!("B should be confirmed: {other:?}"),
+    }
+    assert_eq!(
+        resend.state("EDGE-C"),
+        Some(&EdgeState::NotConfirmed { sends: 6 })
+    );
+    // Each listening edge applied the bundle once; the resends were refused as not newer and
+    // still confirmed.
+    assert_eq!(applied, (1, 1));
+    let cautions = resend.cautions();
+    assert_eq!(cautions.len(), 1);
+    assert_eq!(cautions[0]["edge_node_id"], "EDGE-C");
+    assert_eq!(cautions[0]["level"], "CAUTION");
+}

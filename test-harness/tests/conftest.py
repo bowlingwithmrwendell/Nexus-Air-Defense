@@ -70,7 +70,7 @@ def ev(request: pytest.FixtureRequest):
     m = request.node.get_closest_marker("case")
     if m is None:
         pytest.fail("tests using `ev` need @pytest.mark.case('TC-...')")
-    record = Evidence(m.args[0])
+    record = Evidence(m.args[0], test_name=request.node.name)
     yield record
     record.write(getattr(request.node, "_nexus_outcome", "unknown"))
 

@@ -1019,6 +1019,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-node-mode"
+version = "0.1.0"
+dependencies = [
+ "p256",
+ "serde_json",
+]
+
+[[package]]
 name = "nexus-posture"
 version = "0.1.0"
 dependencies = [

@@ -185,7 +185,7 @@ fn run_harness() -> ExitCode {
                                            "decision": o.decision.as_str(),
                                            "message": o.message})
                                 }
-None => json!({"accepted": true}),
+                                None => json!({"accepted": true}),
                             }
                         }
                         Err(why) => {

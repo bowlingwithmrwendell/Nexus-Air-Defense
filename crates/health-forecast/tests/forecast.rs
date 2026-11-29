@@ -89,7 +89,7 @@ fn only_the_approved_weight_file_is_used() {
 
 #[test]
 fn no_score_and_a_null_prediction_until_15_minutes_of_history() {
-    let r = run(HELD_OUT.start() + 0);
+    let r = run(*HELD_OUT.start());
     let mut core = CoreHealth::new(model());
     for (k, s) in r.samples.iter().take(HISTORY).enumerate() {
         let out = core.observe(&s.message, s.t_s * 1000);
@@ -113,7 +113,10 @@ fn nexus_health_sim_check(msg: &Value) {
     assert!((0.0..=1.0).contains(&p));
 }
 
-fn drive(seed: u64) -> (Kind, Option<u64>, Vec<(u64, GateDecision, Option<Value>)>) {
+/// (time s, decision, gate record) per message.
+type Trace = Vec<(u64, GateDecision, Option<Value>)>;
+
+fn drive(seed: u64) -> (Kind, Option<u64>, Trace) {
     let r = run(seed);
     let mut core = CoreHealth::new(model());
     let out = r

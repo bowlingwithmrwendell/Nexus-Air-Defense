@@ -36,6 +36,10 @@ mod load;
 #[cfg(feature = "harness")]
 mod alerts;
 
+/// LF-1: ASTERIX over UDP from the sensors on the site network.
+#[cfg(feature = "harness")]
+mod udp;
+
 /// N-7: the edge clock. Both hosts of a pair count from one origin (NAD_CLOCK_ORIGIN_UNIX_MS,
 /// set by whoever starts the second host) so their events and heartbeat times compare.
 #[cfg(feature = "harness")]
@@ -93,6 +97,7 @@ fn run_harness() -> ExitCode {
         cluster: None,
         started,
         load: None,
+        udp: None,
     };
     let stdin = std::io::stdin();
     let result =
@@ -133,6 +138,8 @@ struct Svc {
     started: std::time::Instant,
     /// N-9: the full-rate sensor feed, while one runs.
     load: Option<load::Feed>,
+    /// LF-1: the UDP listener for live feeds, once `feed_listen` has run.
+    udp: Option<udp::Listener>,
 }
 
 /// N-5 (#207): while the edge is ISOLATED, every live track is sealed as it would go to the
@@ -601,6 +608,7 @@ impl nexus_harness_control::Service for Svc {
             "cluster_roles",
             "capacity_feed",
             "alerts",
+            "live_feed",
         ]
     }
     fn handle(
@@ -721,6 +729,28 @@ impl nexus_harness_control::Service for Svc {
                     return Some(Ok(json!({"refused": "NOT_VIP_OWNER", "accepted": 0})));
                 }
             }
+        }
+        // LF-1: listen for the sensors' UDP datagrams. In the field the sensors send to the
+        // site's virtual IP, which only the primary holds (N-7).
+        if op == "feed_listen" {
+            if self.udp.is_some() {
+                return Some(Err("already listening: feed_stop first".into()));
+            }
+            let bind = req
+                .get("bind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("127.0.0.1:0");
+            return Some(udp::start(self.shared.clone(), bind).map(|l| {
+                let port = l.port;
+                self.udp = Some(l);
+                json!({"port": port})
+            }));
+        }
+        if op == "feed_stop" {
+            if let Some(l) = self.udp.take() {
+                udp::stop(l);
+            }
+            return Some(Ok(json!({"stopped": true})));
         }
         // N-9: a full-rate sensor feed (TC-S-01, -04, -05). Like any sensor input, it goes to
         // the host holding the virtual IP only.
@@ -1118,6 +1148,61 @@ impl nexus_harness_control::Service for Svc {
                 let t = link::now_ms(&s);
                 json!({"alerting": a.status(t), "panel": a.board.lock().unwrap().to_json()})
             })),
+            // LF-1: bind a sensor to its source, and the feed's figures.
+            "feed_bind" => {
+                let id = nexus_ingest::SensorId {
+                    sac: num("sac").unwrap_or(0.0) as u8,
+                    sic: num("sic").unwrap_or(0.0) as u8,
+                };
+                match req
+                    .get("source")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .parse::<std::net::SocketAddr>()
+                {
+                    Ok(a) => s
+                        .feeds
+                        .bind(id, a)
+                        .map(|()| json!({"sensor": id.to_string(), "source": a.to_string()}))
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(format!("source: {e}")),
+                }
+            }
+            "feed_stats" => {
+                let (n, p50, p99, max) = crate::udp::figures(&s.feed_us);
+                Ok(json!({
+                    "datagrams": s.feeds.datagrams,
+                    "refused": s.feeds.refused,
+                    "unknown_sources": s.feeds.unknown_sources,
+                    "bound": s.feeds.bound().map(|(a, id)| (a.to_string(), id.to_string()))
+                        .collect::<std::collections::BTreeMap<_, _>>(),
+                    "admitted": n,
+                    "arrival_to_track_us": {"p50": p50, "p99": p99, "max": max},
+                    "measurements": s.measurements,
+                    "ingest_refused": s.ingest.unattributed().refused,
+                }))
+            }
+            // LF-1 tests: the scenario's blocks as bytes, to send over UDP like a sensor would.
+            "scenario_blocks" => {
+                let sc = nexus_asterix::scenario::Scenario::new(
+                    req.get("seed")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(1),
+                    (num("count").unwrap_or(20.0) as usize).min(5000),
+                    link::SITE.0,
+                    link::SITE.1,
+                );
+                let t_s = num("t_s").unwrap_or(0.0);
+                let hex = |bs: Vec<Vec<u8>>| {
+                    bs.iter()
+                        .map(|b| b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+                        .collect::<Vec<_>>()
+                };
+                match (sc.radar_blocks(0.0, t_s), sc.adsb_blocks(0.0, t_s)) {
+                    (Ok(r), Ok(a)) => Ok(json!({"radar": hex(r), "adsb": hex(a)})),
+                    _ => Err("scenario could not be encoded".into()),
+                }
+            }
             // C-3 (TC-G-15): `count` alerts raised the way every edge alert is, as events.
             // `{n}` in the message becomes 0, 1, 2, … so a storm has distinct wording.
             "alert_raise" => {
@@ -1220,6 +1305,10 @@ mod link {
         pub flag_alert_ms: std::collections::BTreeMap<u32, u64>,
         /// C-2: when the last air picture went to the display feed.
         pub picture_ms: Option<u64>,
+        /// LF-1: which source each sensor is bound to, and what was refused.
+        pub feeds: nexus_ingest::feed::Feeds,
+        /// LF-1: arrival-to-track times of admitted datagrams (microseconds).
+        pub feed_us: Vec<u64>,
         /// C-3: the alert service, and how far through `events` its alerts have been sent.
         pub alert_svc: Option<Arc<crate::alerts::Service>>,
         pub alert_cursor: usize,
@@ -1394,6 +1483,8 @@ mod link {
                 track_update_max_us: 0,
                 flag_alert_ms: std::collections::BTreeMap::new(),
                 picture_ms: None,
+                feeds: nexus_ingest::feed::Feeds::default(),
+                feed_us: Vec::new(),
                 alert_svc: None,
                 alert_cursor: 0,
                 health: Health::new(),
@@ -1435,6 +1526,26 @@ mod link {
 
     /// N-2: this edge's identity in track messages (telemetry.track.v2 `edge_node_id`).
     pub const EDGE_NODE_ID: &str = "EDGE-US-SW-04";
+
+    /// LF-1: one datagram from the site network. Its source must be bound to the sensor the
+    /// block names; otherwise it is refused and counted here, before anything is applied or
+    /// copied to the standby. Admitted blocks take the same path as every other (N-1, N-7).
+    pub fn ingest_datagram(
+        s: &mut Shared,
+        source: std::net::SocketAddr,
+        bytes: &[u8],
+        now: u64,
+    ) -> Value {
+        match s.feeds.check(source, bytes) {
+            Ok(_) => ingest_block(s, bytes, now),
+            Err(r) => {
+                s.events
+                    .push(json!({"kind": "datagram_refused", "t_ms": now,
+                    "reason": r.code(), "source": source.to_string(), "detail": r.to_string()}));
+                json!({"refused": r.code()})
+            }
+        }
+    }
 
     /// N-1: take one ASTERIX block. A refusal is counted (inside `Ingest`) and logged as an event.
     /// N-2: every accepted measurement goes straight to the tracker.

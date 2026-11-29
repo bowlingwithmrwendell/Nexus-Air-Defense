@@ -13,8 +13,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nexus_bus::TlsFiles;
 use nexus_keystore::{pin_from_env, KeyStore, KeyStoreConfig};
+use nexus_node_mode::Mode;
 use nexus_track_link::{seal, LinkKeys};
 use nexus_uplink::{BusConfig, Sender};
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{json, Value};
 
 static TOKEN_LOCK: Mutex<()> = Mutex::new(());
@@ -208,9 +211,44 @@ fn read_lines(out: ChildStdout) -> mpsc::Receiver<Value> {
     rx
 }
 
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The test's mode signing key (a throwaway; the real one is held by the ceremony, ADR-013).
+fn mode_key() -> SigningKey {
+    SigningKey::from_slice(&[0x5c; 32]).unwrap()
+}
+
+/// A signed mode configuration for `node` in `mode`, written next to the bus files.
+fn mode_file(dir: &Path, node: &str, mode: &str, signer: &SigningKey) -> PathBuf {
+    let text = json!({"node_id": node, "mode": mode, "set_by": "ops.test",
+                      "issued_utc": "2026-11-29T10:00:00Z"})
+    .to_string();
+    let sig: Signature = signer.sign(text.as_bytes());
+    let p = dir.join(format!(
+        "mode-{node}-{mode}-{}.json",
+        nexus_test_net::free_port()
+    ));
+    std::fs::write(
+        &p,
+        json!({"config": text, "signature": hex(sig.to_der().as_bytes())}).to_string(),
+    )
+    .unwrap();
+    p
+}
+
 fn core_cmd(cfg: &BusConfig, trusted: &str) -> Command {
+    core_cmd_in(cfg, trusted, "OPERATIONAL")
+}
+
+fn core_cmd_in(cfg: &BusConfig, trusted: &str, mode: &str) -> Command {
+    let dir = cfg.tls.ca.parent().unwrap().to_path_buf();
+    let signer = mode_key();
     let mut c = Command::new(env!("CARGO_BIN_EXE_nexus-core"));
     c.arg("run")
+        .env("NAD_MODE_CONFIG", mode_file(&dir, "CORE-01", mode, &signer))
+        .env("NAD_MODE_KEY", hex(&signer.verifying_key().to_sec1_bytes()))
         .env("NAD_BUS_URL", &cfg.url)
         .env("NAD_BUS_CA", &cfg.tls.ca)
         .env("NAD_BUS_CERT", &cfg.tls.cert)
@@ -223,7 +261,11 @@ fn core_cmd(cfg: &BusConfig, trusted: &str) -> Command {
 }
 
 fn start_core(cfg: &BusConfig, trusted: &str) -> Core {
-    let mut child = core_cmd(cfg, trusted).spawn().unwrap();
+    start(core_cmd(cfg, trusted))
+}
+
+fn start(mut cmd: Command) -> Core {
+    let mut child = cmd.spawn().unwrap();
     let lines = read_lines(child.stdout.take().unwrap());
     let core = Core { child, lines };
     core.next("intake_started");
@@ -336,7 +378,67 @@ fn the_shipped_core_refuses_to_start_without_safe_settings() {
     wrong.tls.key = write(&bus.dir, "wrong.key.pem", &c.key_pem);
     let err = refused(&mut core_cmd(&wrong, &good));
     assert!(err.contains("BUS_CONNECT_FAILED"), "{err}");
-    // With everything right it starts.
-    drop(start_core(&ok, &good));
+    // OP-1: no mode, an unsigned or foreign-signed mode, or another node's mode: no start.
+    let err = refused(core_cmd(&ok, &good).env_remove("NAD_MODE_CONFIG"));
+    assert!(err.contains("MODE_CONFIG_MISSING"), "{err}");
+    let other_signer = SigningKey::from_slice(&[0x77; 32]).unwrap();
+    let foreign = mode_file(&bus.dir, "CORE-01", "OPERATIONAL", &other_signer);
+    let err = refused(core_cmd(&ok, &good).env("NAD_MODE_CONFIG", &foreign));
+    assert!(err.contains("MODE_CONFIG_BAD_SIGNATURE"), "{err}");
+    let edge_mode = mode_file(&bus.dir, "EDGE-US-01", "OPERATIONAL", &mode_key());
+    let err = refused(core_cmd(&ok, &good).env("NAD_MODE_CONFIG", &edge_mode));
+    assert!(err.contains("MODE_CONFIG_OTHER_NODE"), "{err}");
+    // A training core holds no operational keys for this edge: it does not start.
+    let err = refused(&mut core_cmd_in(&ok, &good, "TRAINING"));
+    assert!(
+        err.contains("EDGE_KEYS_MISSING") && err.contains("TRAINING"),
+        "{err}"
+    );
+    // With everything right it starts, and says which mode it runs in.
+    let core = start_core(&ok, &good);
+    drop(core);
     keys.destroy(&st).unwrap();
+}
+
+#[test]
+fn operational_and_training_never_connect_over_the_bus() {
+    let Some((_l, bin)) = ready() else { return };
+    let bus = Bus::start(&bin);
+    let st = store();
+    let (e, k) = (edge(4), key_id());
+    // The same edge id has keys in both namespaces (as after two ceremonies).
+    let op = LinkKeys::generate_in(&st, Mode::Operational, &e, &k).unwrap();
+    let tr = LinkKeys::generate_in(&st, Mode::Training, &e, &k).unwrap();
+    let core = start_core(&bus.cfg("core"), &format!("{e}:{k}")); // OPERATIONAL
+    let mut sender = Sender::connect(&bus.cfg("edge"), &e).unwrap();
+    let t = now_ms();
+    // A training edge's track reaches the operational core and is refused: wrong keys.
+    sender.send_track(&st, &tr, track(&e, t, 1)).unwrap();
+    let r = core.next("track_refused");
+    assert_eq!(r["audit"]["threat_indicators"][0], "BAD_TAG", "{r}");
+    // The operational edge's track is accepted.
+    sender.send_track(&st, &op, track(&e, t, 2)).unwrap();
+    assert_eq!(
+        core.next("track_accepted")["track_id"],
+        format!("{e}-T00002")
+    );
+    drop(core);
+
+    // A training core: the operational track is refused, the training one accepted.
+    let core = start(core_cmd_in(
+        &bus.cfg("core"),
+        &format!("{e}:{k}"),
+        "TRAINING",
+    ));
+    sender.send_track(&st, &op, track(&e, t, 3)).unwrap();
+    let r = core.next("track_refused");
+    assert_eq!(r["audit"]["threat_indicators"][0], "BAD_TAG", "{r}");
+    sender.send_track(&st, &tr, track(&e, t, 4)).unwrap();
+    assert_eq!(
+        core.next("track_accepted")["track_id"],
+        format!("{e}-T00004")
+    );
+    drop(core);
+    op.destroy(&st).unwrap();
+    tr.destroy(&st).unwrap();
 }

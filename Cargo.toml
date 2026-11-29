@@ -27,6 +27,7 @@ members = [
     "crates/ring-buffer",
     "crates/standby",
     "crates/uplink",
+    "crates/node-mode",
     "services/edge",
     "services/core",
     "services/signin-gateway",

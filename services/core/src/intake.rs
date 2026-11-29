@@ -1,19 +1,22 @@
 //! WIRE-1 (#303): the shipped core's track intake over the mTLS bus.
 //!
-//! `nexus-core run` reads its settings from the environment only, opens the key store, trusts
-//! the edges named in `NAD_TRUSTED_EDGES` (keys already loaded by the key ceremony, ADR-008),
+//! `nexus-core run` reads its settings from the environment only, loads its signed mode (OP-1,
+//! `NAD_MODE_CONFIG` and `NAD_MODE_KEY`), opens the key store, trusts the edges named in
+//! `NAD_TRUSTED_EDGES` with **that mode's** link keys (keys already loaded by the key ceremony,
+//! ADR-008; a training core never holds operational keys, so the two never connect),
 //! subscribes to `nad.track.*` and opens every envelope with the N-4 checks. It writes one JSON
 //! line per event to standard output (the core's own security log comes with Feature 3):
 //!
 //! ```text
-//! {"event":"intake_started","trusted_edges":2}
+//! {"event":"node_mode","mode":"OPERATIONAL","audit":{…NODE_MODE, set_by…}}
+//! {"event":"intake_started","mode":"OPERATIONAL","trusted_edges":2}
 //! {"event":"track_accepted","edge_node_id":"EDGE-…","track_id":"…","event_id":"…"}
 //! {"event":"track_refused","audit":{…security.audit.v1, decision DENY…}}
 //! {"event":"intake_counts","received":…,"accepted":…,"refused":…}   (every 10 s)
 //! ```
 //!
-//! Fails closed: a missing setting, a key store that will not open or an edge whose keys are not
-//! in the store stops the core before it subscribes ("refused to start"). Nothing secret is
+//! Fails closed: a missing or unsigned mode, a missing setting, a key store that will not open or
+//! an edge whose keys (for this mode) are not in the store stops the core before it subscribes ("refused to start"). Nothing secret is
 //! printed: tracks are reported by id only, refusals by their audit event.
 
 use std::io::Write;
@@ -21,9 +24,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nexus_keystore::{pin_from_env, KeyStore, KeyStoreConfig};
+use nexus_node_mode::Mode;
 use nexus_track_link::{LinkKeys, Receiver};
 use nexus_uplink::{BusConfig, Intake, SharedStore};
 use serde_json::{json, Value};
+
+/// The core's node id in its signed mode configuration (OP-1).
+pub const CORE_NODE_ID: &str = "CORE-01";
 
 /// How often the running core reports its counts.
 const COUNTS_EVERY: Duration = Duration::from_secs(10);
@@ -57,6 +64,7 @@ fn line(v: Value) {
 
 /// What the core needs before it subscribes.
 struct Ready {
+    mode: Mode,
     bus: BusConfig,
     store: SharedStore,
     receiver: Receiver,
@@ -65,6 +73,34 @@ struct Ready {
 
 /// Everything before the first subscription; any error here means the core does not start.
 fn prepare() -> Result<Ready, String> {
+    let mode = nexus_node_mode::load(
+        std::env::var("NAD_MODE_CONFIG").ok().as_deref(),
+        std::env::var("NAD_MODE_KEY").ok().as_deref(),
+        CORE_NODE_ID,
+    )
+    .map_err(|e| format!("{e} ({})", e.code()))?;
+    line(json!({
+        "event": "node_mode",
+        "mode": mode.mode.as_str(),
+        "audit": nexus_security::access::audit_event(
+            &nexus_security::access::LoginRequest {
+                principal: mode.set_by.clone(),
+                role: "configuration".into(),
+                local: true,
+                device_fingerprint: CORE_NODE_ID.into(),
+                source_ip: "configuration".into(),
+            },
+            "NODE_MODE",
+            &format!("{CORE_NODE_ID}/mode"),
+            nexus_security::access::Decision::Allow,
+            &[],
+            &format!(
+                "{CORE_NODE_ID} runs in {} mode, set by {} (signed configuration issued {})",
+                mode.mode, mode.set_by, mode.issued_utc
+            ),
+            std::time::SystemTime::now(),
+        ),
+    }));
     let bus = BusConfig::from_env().map_err(|e| e.to_string())?;
     let edges = trusted_edges(&std::env::var("NAD_TRUSTED_EDGES").unwrap_or_default())?;
     let cfg = KeyStoreConfig::from_env().map_err(|e| e.to_string())?;
@@ -75,11 +111,16 @@ fn prepare() -> Result<Ready, String> {
     .map_err(|e| e.to_string())?;
     let mut receiver = Receiver::default();
     for (edge, key_id) in &edges {
-        let keys = LinkKeys::load(&store, edge, key_id)
-            .map_err(|e| format!("EDGE_KEYS_MISSING: {edge} key {key_id}: {e}"))?;
+        let keys = LinkKeys::load_in(&store, mode.mode, edge, key_id).map_err(|e| {
+            format!(
+                "EDGE_KEYS_MISSING: {edge} key {key_id} ({} keys): {e}",
+                mode.mode.as_str()
+            )
+        })?;
         receiver.trust(keys);
     }
     Ok(Ready {
+        mode: mode.mode,
         bus,
         store: Arc::new(Mutex::new(store)),
         receiver,
@@ -90,6 +131,7 @@ fn prepare() -> Result<Ready, String> {
 /// Runs until the process is stopped. Returns only if the core could not start.
 pub fn run() -> Result<(), String> {
     let Ready {
+        mode,
         bus,
         store,
         receiver,
@@ -110,7 +152,7 @@ pub fn run() -> Result<(), String> {
         |a| line(json!({"event": "track_refused", "audit": a})),
     )
     .map_err(|e| e.to_string())?;
-    line(json!({"event": "intake_started", "trusted_edges": n}));
+    line(json!({"event": "intake_started", "mode": mode.as_str(), "trusted_edges": n}));
     loop {
         std::thread::sleep(COUNTS_EVERY);
         let c = intake.counts();

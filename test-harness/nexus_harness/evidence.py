@@ -27,6 +27,7 @@ def worst_case(measure: Callable[[int], float], reps: int | None = None) -> tupl
 @dataclass
 class Evidence:
     test_id: str
+    test_name: str = ""
     measurements: dict[str, Any] = field(default_factory=dict)
     events: list[dict[str, Any]] = field(default_factory=list)
     signoff: list[str] = field(default_factory=list)
@@ -48,6 +49,7 @@ class Evidence:
             status = "automated-passed, awaiting tester sign-off"
         doc = {
             "test_id": self.test_id,
+            "test": self.test_name,
             "title": entry.title,
             "mode": entry.mode,
             "status": status,
@@ -57,6 +59,12 @@ class Evidence:
             "notes": self.notes,
             "events": self.events,
         }
+        # Several tests can prove one case (SC-1: one edge, ten edges, headroom); each keeps
+        # its own file instead of overwriting the first.
         path = out_dir / f"{self.test_id}.json"
+        n = 2
+        while path.exists():
+            path = out_dir / f"{self.test_id}--{n}.json"
+            n += 1
         path.write_text(json.dumps(doc, indent=2, default=str))
         return path

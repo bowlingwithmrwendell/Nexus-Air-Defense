@@ -7,6 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# OP-1: each mode has its own key labels.
+nexus-node-mode = { path = "../node-mode" }
 # Both keys and every operation on them stay in the key store (E-2, ADR-003).
 nexus-keystore = { path = "../keystore" }
 nexus-security.workspace = true

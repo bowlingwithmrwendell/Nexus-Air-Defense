@@ -919,12 +919,14 @@ dependencies = [
  "nexus-harness-control",
  "nexus-keystore",
  "nexus-node-health",
+ "nexus-node-mode",
  "nexus-schemas",
  "nexus-security",
  "nexus-test-net",
  "nexus-test-pki",
  "nexus-track-link",
  "nexus-uplink",
+ "p256",
  "serde_json",
 ]
 
@@ -944,6 +946,7 @@ dependencies = [
  "nexus-keystore",
  "nexus-link-monitor",
  "nexus-node-health",
+ "nexus-node-mode",
  "nexus-revocation",
  "nexus-ring-buffer",
  "nexus-schemas",
@@ -1020,6 +1023,14 @@ dependencies = [
  "nexus-test-pki",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "nexus-node-mode"
+version = "0.1.0"
+dependencies = [
+ "p256",
+ "serde_json",
 ]
 
 [[package]]
@@ -1144,6 +1155,7 @@ dependencies = [
  "futures-util",
  "nexus-bus",
  "nexus-keystore",
+ "nexus-node-mode",
  "nexus-schemas",
  "nexus-security",
  "nexus-test-net",

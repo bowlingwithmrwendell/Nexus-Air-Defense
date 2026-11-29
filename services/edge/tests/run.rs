@@ -518,8 +518,18 @@ fn cut_from_the_bus_the_edge_buffers_and_replays_in_order_on_rejoin() {
 }
 
 fn refused(cmd: &mut Command) -> String {
-    let out = cmd.output().unwrap();
-    assert!(!out.status.success(), "the edge must not start");
+    // A edge that starts after all keeps running: stop it after 10 s and fail, never hang.
+    let mut child = cmd.spawn().unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let running = child.try_wait().unwrap().is_none();
+    if running {
+        let _ = child.kill();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!running && !out.status.success(), "the edge must not start");
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(!stdout.contains("edge_started"), "{stdout}");
     String::from_utf8_lossy(&out.stderr).to_string()

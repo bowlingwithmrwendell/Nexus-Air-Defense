@@ -351,6 +351,31 @@ impl Receiver {
         result
     }
 
+    /// [`Receiver::open`] for an envelope taken off the bus (WIRE-1, #303): the subject it
+    /// arrived on must be the one its edge publishes to (`nad.track.<edge>`), so one edge cannot
+    /// post on another edge's subject. A mismatch is refused as [`Refusal::EdgeMismatch`],
+    /// counted and audited like every other refusal.
+    pub fn open_from(
+        &mut self,
+        store: &KeyStore,
+        bus_subject: &str,
+        envelope: &[u8],
+        now_ms: u64,
+        audit: &mut dyn FnMut(Value),
+    ) -> Result<Value, Refusal> {
+        let claimed = serde_json::from_slice::<Value>(envelope)
+            .ok()
+            .and_then(|v| v.get("edge_id").and_then(Value::as_str).map(str::to_string));
+        if let Some(edge) = &claimed {
+            if bus_subject != subject(edge) {
+                *self.refused.entry(Refusal::EdgeMismatch).or_default() += 1;
+                audit(refusal_event(edge, Refusal::EdgeMismatch));
+                return Err(Refusal::EdgeMismatch);
+            }
+        }
+        self.open(store, envelope, now_ms, audit)
+    }
+
     fn check(
         &mut self,
         store: &KeyStore,

@@ -3,10 +3,22 @@
 
 use std::process::ExitCode;
 
+/// WIRE-1 (#303): the shipped edge (`nexus-edge run`).
+mod run;
+
 fn main() -> ExitCode {
     let harness = std::env::args().skip(1).any(|a| a == "--harness");
     if harness {
         return run_harness();
+    }
+    if std::env::args().nth(1).as_deref() == Some("run") {
+        return match run::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("nexus-edge: refused to start: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     println!("nexus-edge scaffold — schemas available:");
     for (id, _) in nexus_schemas::ALL {

@@ -1,0 +1,22 @@
+[package]
+name = "nexus-uplink"
+description = "Sealed tracks over the mTLS bus in the shipped binaries (WIRE-1, #303): edge sender and core intake."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The only way to open a bus connection: mTLS, no plain text, no password (E-3, ADR-002).
+nexus-bus = { path = "../bus" }
+# N-4 sealing and the core's checks; keys stay in the key store (E-2).
+nexus-track-link = { path = "../track-link" }
+nexus-keystore = { path = "../keystore" }
+serde_json.workspace = true
+# Same versions already in the tree (through nexus-bus / async-nats).
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+futures-util = "0.3"
+
+[dev-dependencies]
+nexus-test-net = { path = "../test-net" }
+nexus-test-pki.workspace = true

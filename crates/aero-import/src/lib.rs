@@ -18,6 +18,8 @@
 //! the import key's **public** half; the private half signs on the outside, in a key store.
 
 pub mod edge;
+/// WIRE-2 (#307): resend the bundle until each edge confirms it.
+pub mod resend;
 
 use std::collections::HashMap;
 use std::fmt;

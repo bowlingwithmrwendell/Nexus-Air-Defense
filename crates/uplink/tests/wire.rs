@@ -431,12 +431,16 @@ fn falling_behind_is_reported_once_and_catching_up_is_logged() {
     let mut receiver = Receiver::default();
     receiver.trust(LinkKeys::load(&st.lock().unwrap(), &e, &k).unwrap());
     let (stx, srx) = mpsc::channel();
+    let delivered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let d2 = delivered.clone();
     let intake = Intake::start(
         &bus.cfg("core"),
         shared.clone(),
         receiver,
         2,
-        |_| {},
+        move |_| {
+            d2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        },
         |a| panic!("refused: {a}"),
         move |s| {
             let _ = stx.send(s);
@@ -479,6 +483,11 @@ fn falling_behind_is_reported_once_and_catching_up_is_logged() {
     let c = intake.counts();
     assert!(!c.behind);
     assert_eq!((c.accepted, c.tracks, c.refused), (50, 250, 0));
+    assert_eq!(
+        delivered.load(std::sync::atomic::Ordering::Relaxed),
+        250,
+        "every track of every batch handed on, not just counted"
+    );
     drop(intake);
     keys.destroy(&st.lock().unwrap()).unwrap();
 }

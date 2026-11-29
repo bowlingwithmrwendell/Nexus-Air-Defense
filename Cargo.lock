@@ -1015,6 +1015,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-model-governance"
+version = "0.1.0"
+dependencies = [
+ "nexus-security",
+ "serde_json",
+]
+
+[[package]]
 name = "nexus-node-health"
 version = "0.1.0"
 dependencies = [

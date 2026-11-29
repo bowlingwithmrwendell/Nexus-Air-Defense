@@ -21,10 +21,10 @@ Both were built and merged in **Sprint 2** and closed by the Product Owner (E-4 
 
 | Story | Delivered | Points recorded in Sprint 2 | Proposed Dev + Test for the board |
 |---|---|---|---|
-| E-4 Edge reports ISOLATED within 100 ms (#61) | Sprint 2, link monitor HEALTHY ⇄ DEGRADED ⇄ ISOLATED (#135) | 8 | **5 + 3 = 8** |
-| E-5 ADR-004 WORM security log (#63) | Sprint 2, ADR-004 (#121, decision in #134) | 2 | **1 + 1 = 2** |
+| E-4 Edge reports ISOLATED within 100 ms (#61) | Sprint 2, link monitor HEALTHY ⇄ DEGRADED ⇄ ISOLATED (#135) | 8 | **5 + 3 = 8** (Product Owner, 2026-11-29: put on the board) |
+| E-5 ADR-004 WORM security log (#63) | Sprint 2, ADR-004 (#121, decision in #134) | 2 | left as a 2-point total (Product Owner, 2026-11-29: E-4 only) |
 
-Sprint 2 recorded single totals, before the Dev + Test split started in Sprint 3. The split keeps each total unchanged, so no past velocity moves. They do not count toward the two-sprint rule.
+Sprint 2 recorded single totals, before the Dev + Test split started in Sprint 3. The split keeps the total unchanged, so no past velocity moves. They do not count toward the two-sprint rule.
 
 ## Feature 3 decomposed
 
@@ -63,32 +63,34 @@ Three new sub-features under Feature 3 (#12):
 
 Neighbour re-homing itself (4.5, edge side) stays with Feature 2.
 
-## Proposed Sprint 8 (45 points)
+## Proposed Sprint 8 (29 points, 7 working days)
+
+**Product Owner, 2026-11-29: Sprint 8 has 7 working days** (of the usual 10). At 42.7 points per 10 days that is about **30 points**.
 
 ```text
- week 1:  SP-4 (core state spike)      PM-4 (degradation data) ──► PM-5 (training) ──► PM-6 (core inference)
-          PM-1 (trajectory) ──► PM-2 (incursions)        PM-3 (scenarios, evidence for PM-1)
- week 2:  CORR-1 (one track per aircraft)   CORE-6 (NO COVERAGE)   G-6 (compliance map)
+ SP-4 (core state spike)      PM-4 (degradation data) ──► PM-5 (training) ──► PM-6 (core inference)
+ PM-1 (trajectory) ──► PM-2 (incursions)        PM-3 (scenarios, evidence for PM-1)
 ```
 
 | Story | Points |
 |---|---|
-| SP-4, PM-1, PM-2, PM-3, PM-4, PM-5, PM-6 | 3 + 26 = 29 |
-| CORR-1, CORE-6, G-6 | 8 + 5 + 3 = 16 |
-| **Total** | **45** (average 42.7; range 31–55) |
+| SP-4 | 3 |
+| PM-1, PM-2, PM-3, PM-4, PM-5, PM-6 | 26 |
+| **Total** | **29** (7 days × 4.27 a day ≈ 30) |
 
-Sprint 8 runs **Dec 13 – Dec 26** and includes Christmas. If the team is off for part of it, drop CORE-6 and G-6 first (8 points) to keep it at 37.
+Sprint 8 runs **Dec 13 – Dec 26**. CORR-1, CORE-6 and G-6 (16 points) move to Sprint 9.
 
-**Sprint 9 (Dec 27 – Jan 9), after SP-4:** CORE-1, CORE-2, CORE-3, CORE-4, CORE-5 = **31 points**, refined once SP-4 answers. The rest of Sprint 9 comes from Features 2 and 4, which need refining at Sprint 8.
+**Sprint 9 (Dec 27 – Jan 9), 10 working days assumed:** CORR-1, CORE-6, G-6 (16), then CORE-1, CORE-2, CORE-3 (21) once SP-4 answers = **37 points**. CORE-4 and CORE-5 (10) go to Sprint 10.
 
 ## Backlog health after this refinement
 
 | | Points | Ready? |
 |---|---|---|
 | Sprint 7 (committed) | 48 | yes |
-| Sprint 8 (proposed) | 45 | **yes, once the Product Owner answers the four SP-3 decisions in #328** |
-| Sprint 9 Feature 3 candidates | 31 | after SP-4 |
-| **Refined and ready** | **93** | meets the ~85-point (two-sprint) rule |
+| Sprint 8 (proposed) | 29 | **yes, once the Product Owner answers the four SP-3 decisions in #328** |
+| Sprint 9 candidates ready now (CORR-1, CORE-6, G-6) | 16 | yes |
+| Sprint 9 Feature 3 candidates (CORE-1 … CORE-5) | 31 | after SP-4 |
+| **Refined and ready** | **93** (48 + 29 + 16) | meets the ~85-point (two-sprint) rule |
 
 ## Delivery forecast
 
@@ -97,8 +99,8 @@ From the 42.7-point average (range 31–55 over seven sprints):
 | What | Points left | Expected | Range |
 |---|---|---|---|
 | Sprint 7 goal (live feeds, bus, 750 per edge) | 48 committed | **Dec 12, 2026** | all 9 built: 6 merged, LF-2 and SP-3 in review, SC-2 ready for its PR (opens Dec 1) |
-| Predictions (FR-2.1, FR-2.2) | 26 | **Dec 26, 2026** (end of Sprint 8) | Jan 9 if Christmas cuts capacity |
-| Feature 3 complete (failover, RPO 0, correlation, NO COVERAGE) | 73 + G-6 | **Jan 9, 2027** (end of Sprint 9) | Jan 23 (Sprint 10) at the lowest velocity, or if SP-4 finds cross-region RPO 0 is costly |
+| Predictions (FR-2.1, FR-2.2) | 26 | **Dec 26, 2026** (end of Sprint 8, sized to its 7 days) | Jan 9 if a model misses its measure |
+| Feature 3 complete (failover, RPO 0, correlation, NO COVERAGE) | 73 + G-6 | **Jan 23, 2027** (end of Sprint 10) | Feb 6 (Sprint 11) at the lowest velocity, or if SP-4 finds cross-region RPO 0 is costly |
 
 Not in this forecast: Features 2 and 4 still have open sub-features (#199, #200, #201) that are not yet sized. A whole-product date needs them refined first, which is proposed for Sprint 8 refinement.
 
@@ -106,8 +108,8 @@ Not in this forecast: Features 2 and 4 still have open sub-features (#199, #200,
 
 1. **SP-3 decisions (#328):** method A for trajectories, logistic regression for health, the training tool (Python with scikit-learn, or Rust with `linfa`), and the measures as the acceptance bar. PM-1, PM-2, PM-3, PM-5 and PM-6 become ready when these are answered.
 2. **Region-to-region RPO 0:** blueprint 4.3 says "synchronous Raft consensus across core state stores". Across regions, that adds the link's round trip to every write. SP-4 will measure it. Is a write that waits for the second region acceptable, or should RPO 0 apply within a region only?
-3. **Christmas capacity:** how many working days does Sprint 8 have?
-4. **E-4 and E-5:** record them as 5 + 3 and 1 + 1 on the board?
+3. ~~Christmas capacity~~ **Answered:** 7 working days; Sprint 8 resized to 29 points.
+4. ~~E-4 and E-5 splits~~ **Answered:** E-4 only (5 + 3).
 
 ## Data boundary
 

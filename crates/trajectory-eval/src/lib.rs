@@ -234,8 +234,8 @@ pub fn evaluate(seed: u64) -> (Profile, Vec<Check>) {
             let d = [te - p.east_nm, tn - p.north_nm];
             let c = p.cov;
             let det = c[0][0] * c[1][1] - c[0][1] * c[1][0];
-            let m2 = (c[1][1] * d[0] * d[0] - 2.0 * c[0][1] * d[0] * d[1] + c[0][0] * d[1] * d[1])
-                / det;
+            let m2 =
+                (c[1][1] * d[0] * d[0] - 2.0 * c[0][1] * d[0] * d[1] + c[0][0] * d[1] * d[1]) / det;
             checks.push(Check {
                 horizon_s: h,
                 error_nm: (d[0] * d[0] + d[1] * d[1]).sqrt(),

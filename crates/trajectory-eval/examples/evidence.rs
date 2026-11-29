@@ -6,7 +6,11 @@ use nexus_trajectory_eval::{report, DEVELOPMENT, HELD_OUT};
 
 fn main() {
     let which = std::env::args().nth(1).unwrap_or_else(|| "held_out".into());
-    let seeds = if which == "dev" { DEVELOPMENT } else { HELD_OUT };
+    let seeds = if which == "dev" {
+        DEVELOPMENT
+    } else {
+        HELD_OUT
+    };
     let mut r = report(seeds.clone());
     r["seeds"] = format!("{}-{}", seeds.start(), seeds.end()).into();
     let text = serde_json::to_string_pretty(&r).expect("json") + "\n";

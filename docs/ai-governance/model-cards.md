@@ -87,7 +87,17 @@ The three inputs that pushed the score up most are named with their values. The 
 - **Owner:** Product Owner (to confirm)
 - **Artifact SHA-256:** `b2cbc1eb483890d485f535686aaa97323295ce20f90afd78e488ef9f22060daf` (SHA-256 of `nexus_tracker::parameters_json()`; a test fails if the running constants differ)
 - **Can trigger failover:** no
-- **Evaluation:** `crates/tracker/tests/predict.rs`: coverage of the 95% ellipse on 200 straight flights (≥ 95% required; 100% measured), median error at 300 s under 1 NM, wider ellipses in a standard-rate turn, refusals. Held-out manoeuvre evaluation comes with PM-3.
+- **Evaluation:** `crates/tracker/tests/predict.rs` (unit checks) and, on **held-out seeds 801–1000 of PM-3's manoeuvre scenarios** (`docs/ai-governance/evidence/edge-trajectory-extrapolation-1.0.0.json`, checked by a test):
+
+  | Horizon | Median error | 95th percentile | Truth inside the 95% ellipse | Median semi-major |
+  |---|---|---|---|---|
+  | 30 s | 0.13 NM | 2.3 NM | 82% | 0.5 NM |
+  | 60 s | 0.23 NM | 6.5 NM | 78% | 1.0 NM |
+  | 120 s | 0.50 NM | 15.5 NM | 74% | 2.2 NM |
+  | 180 s | 0.98 NM | 24.1 NM | 70% | 3.7 NM |
+  | 300 s | 7.8 NM | 42.4 NM | 61% | 7.1 NM |
+
+  By profile, inside the ellipse at 30 / 120 / 300 s: straight 100 / 100 / 100%, speed change 99 / 98 / 98%, approach 94 / 79 / 40%, turn 87 / 68 / 27%, S-turns 27 / 29 / 61%. **The ellipse is honest for straight flight and speed changes, and too small during and after turns:** a constant-velocity method cannot see a turn coming. Widening it until 95% of turns fit (manoeuvre noise ×64) makes a straight flight's 300 s ellipse 37 NM, too wide to warn of anything. Product Owner decision pending (PM-3 PR).
 
 ## Product Owner review
 

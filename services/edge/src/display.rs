@@ -40,6 +40,8 @@ pub struct Picture {
     pub aero_json: String,
     /// R-6: the airfields on the map layer, as a JSON array.
     pub airfields_json: String,
+    /// OP-1: OPERATIONAL or TRAINING. A training console marks everything TRAINING.
+    pub mode: &'static str,
 }
 
 #[derive(Debug, Default)]
@@ -96,8 +98,8 @@ pub fn frame_json(frame_ms: u64, picture: Option<&Picture>, alerts: Option<&Aler
 fn frame_base(frame_ms: u64, picture: Option<&Picture>) -> String {
     match picture {
         Some(p) => format!(
-            "{{\"frame_ms\":{frame_ms},\"picture_ms\":{},\"link\":\"{}\",\"tracks\":{},\"aero\":{},\"airfields\":{}}}",
-            p.at_ms, p.link, p.tracks_json, p.aero_json, p.airfields_json
+            "{{\"frame_ms\":{frame_ms},\"picture_ms\":{},\"link\":\"{}\",\"tracks\":{},\"aero\":{},\"airfields\":{},\"mode\":\"{}\"}}",
+            p.at_ms, p.link, p.tracks_json, p.aero_json, p.airfields_json, p.mode
         ),
         None => format!(
             "{{\"frame_ms\":{frame_ms},\"picture_ms\":null,\"link\":\"UNKNOWN\",\"tracks\":[],\"aero\":null,\"airfields\":[]}}"
@@ -165,6 +167,7 @@ mod tests {
             tracks_json: r#"[{"id":"T1"}]"#.into(),
             aero_json: r#"{"caution":"Aeronautical data out of date"}"#.into(),
             airfields_json: r#"[{"id":"KDFW"}]"#.into(),
+            mode: "TRAINING",
         };
         let v: serde_json::Value = serde_json::from_str(&frame_json(9, Some(&p), None)).unwrap();
         assert_eq!(v["link"], "ISOLATED");
@@ -172,6 +175,7 @@ mod tests {
         assert_eq!(v["tracks"][0]["id"], "T1");
         assert_eq!(v["aero"]["caution"], "Aeronautical data out of date");
         assert_eq!(v["airfields"][0]["id"], "KDFW");
+        assert_eq!(v["mode"], "TRAINING", "OP-1: the console is told the mode");
         // C-3: the alert part goes on the end, and the frame is still one JSON object.
         let part = AlertPart {
             alerting: "FAILED",

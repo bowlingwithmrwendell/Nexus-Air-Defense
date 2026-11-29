@@ -55,6 +55,9 @@ pub struct Scenario {
     pub origin_lat: f64,
     pub origin_lon: f64,
     pub aircraft: Vec<Aircraft>,
+    /// The SIM flag on every report (I048/020, I021/040). Always true except in tests that
+    /// stand in for a live feed (OP-1): the traffic is still synthetic, only the flag changes.
+    pub simulated: bool,
 }
 
 impl Scenario {
@@ -83,6 +86,7 @@ impl Scenario {
             origin_lat,
             origin_lon,
             aircraft,
+            simulated: true,
         }
     }
 
@@ -119,7 +123,7 @@ impl Scenario {
                     sic: 1,
                     time_of_day_s: (start_tod_s + t).rem_euclid(86_400.0),
                     detection_type: 3,
-                    simulated: true,
+                    simulated: self.simulated,
                     range_nm: range,
                     azimuth_deg: if az >= 360.0 { 0.0 } else { az },
                     mode3a: Some(Mode3A {
@@ -150,7 +154,7 @@ impl Scenario {
                     sac: 0,
                     sic: 2,
                     address_type: 0,
-                    simulated: true,
+                    simulated: self.simulated,
                     target_address: a.address,
                     track_number: Some(i as u16 & 0x0fff),
                     time_of_day_s: (start_tod_s + t).rem_euclid(86_400.0),

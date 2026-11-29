@@ -88,3 +88,6 @@ html, body {
 .alert.advisory { color: var(--advisory); }
 .alert.p1 { border-width: 2px 2px 2px 10px; }
 .alert.seen { opacity: 0.55; border-style: dashed; }
+
+/* OP-1: a training node's header notice: caution colour, dashed, never mistaken for live. */
+.training { color: var(--caution); font-weight: 700; padding: 0 0.6rem; border: 2px dashed currentColor; border-radius: 3px; }

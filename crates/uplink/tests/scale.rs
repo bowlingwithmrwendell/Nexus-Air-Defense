@@ -94,10 +94,9 @@ fn ten_edges_at_750_tracks_and_10_hz_are_opened_without_falling_behind() {
     let (Ok(cfg), Ok(pin)) = (KeyStoreConfig::from_env(), pin_from_env("SOFTHSM_USER_PIN")) else {
         panic!("the SC-2 scale run needs the key store settings");
     };
-    assert!(
-        !cfg!(debug_assertions),
-        "run the SC-2 scale test in a release build"
-    );
+    if cfg!(debug_assertions) {
+        panic!("run the SC-2 scale test in a release build");
+    }
     let store = Arc::new(Mutex::new(
         KeyStore::open(&cfg, &pin, "sc2-scale", &mut |e| panic!("audit: {e}")).unwrap(),
     ));

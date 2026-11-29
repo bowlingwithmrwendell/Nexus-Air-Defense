@@ -1260,8 +1260,10 @@ mod link {
         pub block_max_us: u64,
     }
 
-    /// N-9: the tracks one edge is rated for (blueprint 3.4 baseline at the edge).
-    pub const RATED_TRACKS: usize = 5_000;
+    /// SC-1 (#309): the tracks one edge is rated for. Blueprint 3.4 as revised for Sprint 7:
+    /// up to 750 per edge, so ten edges carry the 7,500 maximum (N-9 rated 5,000 on one edge).
+    /// The islanding buffer is sized for the same figure (N-5, `Sizing::DEFAULT`).
+    pub const RATED_TRACKS: usize = 750;
     /// N-9: the edge-processing budget per sensor block (FR-1.2).
     pub const BLOCK_BUDGET_MS: u64 = 50;
     /// N-9: how long without a breach before the overload clears.
@@ -2448,6 +2450,16 @@ mod link {
             let cleared = kinds(&s, "edge_overload_cleared");
             assert_eq!(cleared.len(), 1);
             assert_eq!(cleared[0]["worst_block_ms"], 80.0);
+        }
+
+        #[test]
+        fn the_rated_figure_is_750_and_the_islanding_buffer_is_sized_for_it() {
+            assert_eq!(RATED_TRACKS, 750);
+            assert_eq!(
+                nexus_ring_buffer::Sizing::DEFAULT.tracks as usize,
+                RATED_TRACKS,
+                "72 hours of buffer holds the rated tracks, no fewer"
+            );
         }
 
         #[test]

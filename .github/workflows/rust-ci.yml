@@ -238,3 +238,15 @@ jobs:
         run: |
           command -v cargo-audit || cargo install cargo-audit --locked
           cargo audit
+
+      # The runner ran out of disk while saving the cache on PR #322 (twice;
+      # every build and test step had passed). The release build for the
+      # capacity tests is rebuilt each run anyway, so it is not cached, and
+      # the debug incremental data is dropped before the cache is saved.
+      - name: Keep the build cache small enough to save
+        if: always()
+        run: |
+          df -h . | tail -1
+          rm -rf target/release target/debug/incremental
+          du -sh target 2>/dev/null || true
+          df -h . | tail -1

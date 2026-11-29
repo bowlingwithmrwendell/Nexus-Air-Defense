@@ -206,12 +206,14 @@ fn core(bus: &Bus, st: &Arc<Mutex<KeyStore>>, edge: &str, key_id: &str, mode: Mo
         &bus.cfg("core"),
         st.clone(),
         receiver,
+        2,
         move |t| {
             let _ = tt.send(t);
         },
         move |a| {
             let _ = at.send(a);
         },
+        |_| {},
     )
     .unwrap();
     CoreSide {

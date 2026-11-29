@@ -37,6 +37,10 @@ use serde_json::{json, Value};
 
 /// Name and version of the envelope; also the first part of the AES-GCM additional data.
 pub const ENVELOPE: &str = "nad.track-envelope.v1";
+/// SC-2 (#313): one envelope per edge update, holding all of that edge's tracks, with one HMAC
+/// and one AES-GCM in the key store (Product Owner, 2026-11-29: "batch per update"). At 10
+/// edges × 10 Hz that is 100 key-store operations a second at the core, not 75,000.
+pub const BATCH_ENVELOPE: &str = "nad.track-batch.v1";
 /// The message schema inside the envelope.
 pub const MESSAGE_SCHEMA: &str = "telemetry.track.v2";
 /// Bus subject for an edge's tracks: `nad.track.<edge id>`.
@@ -164,8 +168,13 @@ impl From<KeyStoreError> for SealError {
 /// length-prefixed so no two different pairs give the same bytes. Moving a sealed payload into
 /// another edge's envelope breaks the tag.
 fn aad(edge_id: &str, key_id: &str) -> Vec<u8> {
+    aad_for(ENVELOPE, edge_id, key_id)
+}
+
+/// The same, for an envelope kind; a single-track payload can't be passed off as a batch.
+fn aad_for(kind: &str, edge_id: &str, key_id: &str) -> Vec<u8> {
     format!(
-        "{ENVELOPE}|{}:{edge_id}|{}:{key_id}",
+        "{kind}|{}:{edge_id}|{}:{key_id}",
         edge_id.len(),
         key_id.len()
     )
@@ -204,6 +213,48 @@ pub fn seal(store: &KeyStore, keys: &LinkKeys, track: Value) -> Result<Value, Se
     )?;
     Ok(json!({
         "envelope": ENVELOPE,
+        "edge_id": keys.edge_id,
+        "key_id": keys.key_id,
+        "sealed": B64.encode(sealed),
+    }))
+}
+
+/// SC-2: seals every track of one edge update into one batch envelope. Each track keeps its
+/// own `event_id`; their `signature_hmac` is null, because the batch's HMAC covers them all.
+/// `batch_id` is a UUIDv7 made by the edge for this batch (replay and age are checked on it).
+pub fn seal_batch(
+    store: &KeyStore,
+    keys: &LinkKeys,
+    batch_id: &str,
+    tracks: Vec<Value>,
+) -> Result<Value, SealError> {
+    let mut list = Vec::with_capacity(tracks.len());
+    for mut t in tracks {
+        match t.get("edge_node_id").and_then(Value::as_str) {
+            Some(id) if id == keys.edge_id => {}
+            Some(id) => return Err(SealError::NotOurTrack(format!("edge_node_id is {id}"))),
+            None => return Err(SealError::NotOurTrack("no edge_node_id".into())),
+        }
+        t["signature_hmac"] = Value::Null;
+        list.push(t);
+    }
+    let mut batch = json!({
+        "batch_schema": BATCH_ENVELOPE,
+        "batch_id": batch_id,
+        "edge_node_id": keys.edge_id,
+        "tracks": list,
+        "signature_hmac": null,
+    });
+    let tag = store.hmac_sha384(&keys.hmac, &signed_bytes(&batch))?;
+    batch["signature_hmac"] = Value::String(nexus_worm_log::hex(&tag));
+    let plain = nexus_worm_log::canonical(&batch);
+    let sealed = store.aes_gcm_seal(
+        &keys.aes,
+        &aad_for(BATCH_ENVELOPE, &keys.edge_id, &keys.key_id),
+        plain.as_bytes(),
+    )?;
+    Ok(json!({
+        "envelope": BATCH_ENVELOPE,
         "edge_id": keys.edge_id,
         "key_id": keys.key_id,
         "sealed": B64.encode(sealed),
@@ -260,18 +311,20 @@ impl fmt::Display for Refusal {
 }
 
 /// Core side: checks every message from every edge it trusts.
+#[derive(Clone)]
 pub struct Receiver {
     keys: HashMap<String, Vec<LinkKeys>>,
     seen: HashMap<String, Seen>,
     max_age_ms: u64,
     max_skew_ms: u64,
     accepted: u64,
+    tracks_accepted: u64,
     refused: HashMap<Refusal, u64>,
 }
 
 /// Accepted event_ids for one edge, dropped once older than the age limit (anything that old
 /// is refused as too old anyway, so forgetting it cannot let a replay through).
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Seen {
     ids: HashSet<String>,
     by_time: BTreeSet<(u64, String)>,
@@ -303,6 +356,7 @@ impl Receiver {
             max_age_ms,
             max_skew_ms,
             accepted: 0,
+            tracks_accepted: 0,
             refused: HashMap::new(),
         }
     }
@@ -376,6 +430,134 @@ impl Receiver {
         self.open(store, envelope, now_ms, audit)
     }
 
+    /// SC-2: opens a batch envelope taken off `bus_subject`. The checks are those of a single
+    /// message, once for the batch: subject, known edge and key, tag, HMAC, edge inside and out,
+    /// age and replay (of the batch and of every track's event_id). Any failure refuses the whole
+    /// batch, audited once. On success returns its tracks.
+    pub fn open_batch_from(
+        &mut self,
+        store: &KeyStore,
+        bus_subject: &str,
+        envelope: &[u8],
+        now_ms: u64,
+        audit: &mut dyn FnMut(Value),
+    ) -> Result<Vec<Value>, Refusal> {
+        let mut claimed = String::from("unknown");
+        let result = self.check_batch(store, bus_subject, envelope, now_ms, &mut claimed);
+        match &result {
+            Ok(tracks) => {
+                self.accepted += 1;
+                self.tracks_accepted += tracks.len() as u64;
+            }
+            Err(why) => {
+                *self.refused.entry(*why).or_default() += 1;
+                audit(refusal_event(&claimed, *why));
+            }
+        }
+        result
+    }
+
+    /// Tracks accepted inside batches (SC-2); `accepted` counts envelopes.
+    pub fn tracks_accepted(&self) -> u64 {
+        self.tracks_accepted
+    }
+
+    fn check_batch(
+        &mut self,
+        store: &KeyStore,
+        bus_subject: &str,
+        envelope: &[u8],
+        now_ms: u64,
+        claimed: &mut String,
+    ) -> Result<Vec<Value>, Refusal> {
+        use Refusal::*;
+        let env: Value = serde_json::from_slice(envelope).map_err(|_| MalformedEnvelope)?;
+        let field = |k: &str| env.get(k).and_then(Value::as_str);
+        if field("envelope") != Some(BATCH_ENVELOPE) {
+            return Err(MalformedEnvelope);
+        }
+        let (Some(edge_id), Some(key_id), Some(sealed)) =
+            (field("edge_id"), field("key_id"), field("sealed"))
+        else {
+            return Err(MalformedEnvelope);
+        };
+        if edge_id.len() <= 32 && edge_id.chars().all(|c| c.is_ascii_graphic()) {
+            *claimed = edge_id.to_string();
+        }
+        if bus_subject != subject(edge_id) {
+            return Err(EdgeMismatch);
+        }
+        let keys = self.keys.get(edge_id).ok_or(UnknownEdge)?;
+        let keys = keys.iter().find(|k| k.key_id == key_id).ok_or(UnknownKey)?;
+        let sealed = B64.decode(sealed).map_err(|_| MalformedEnvelope)?;
+        let plain = store
+            .aes_gcm_open(
+                &keys.aes,
+                &aad_for(BATCH_ENVELOPE, edge_id, key_id),
+                &sealed,
+            )
+            .map_err(|_| BadTag)?
+            .ok_or(BadTag)?;
+        let batch: Value = serde_json::from_slice(&plain).map_err(|_| MalformedMessage)?;
+        if batch["batch_schema"].as_str() != Some(BATCH_ENVELOPE) {
+            return Err(MalformedMessage);
+        }
+        let batch_ms = batch["batch_id"]
+            .as_str()
+            .and_then(uuid_v7_ms)
+            .ok_or(MalformedMessage)?;
+        let tracks = batch["tracks"].as_array().ok_or(MalformedMessage)?;
+        let mut events = Vec::with_capacity(tracks.len());
+        for t in tracks {
+            events.push(well_formed_in_batch(t).ok_or(MalformedMessage)?);
+        }
+        let tag = hex_bytes(batch["signature_hmac"].as_str().unwrap_or_default())
+            .filter(|t| t.len() == 48)
+            .ok_or(MalformedMessage)?;
+        if !store
+            .hmac_sha384_verify(&keys.hmac, &signed_bytes(&batch), &tag)
+            .map_err(|_| BadSignature)?
+        {
+            return Err(BadSignature);
+        }
+        if batch["edge_node_id"].as_str() != Some(edge_id)
+            || tracks
+                .iter()
+                .any(|t| t["edge_node_id"].as_str() != Some(edge_id))
+        {
+            return Err(EdgeMismatch);
+        }
+        if batch_ms > now_ms.saturating_add(self.max_skew_ms) {
+            return Err(FromFuture);
+        }
+        let oldest = now_ms.saturating_sub(self.max_age_ms);
+        if batch_ms < oldest {
+            return Err(TooOld);
+        }
+        let seen = self.seen.entry(edge_id.to_string()).or_default();
+        seen.prune(oldest);
+        let batch_key = format!("batch:{}", batch["batch_id"].as_str().unwrap_or_default());
+        let ids: Vec<String> = tracks
+            .iter()
+            .map(|t| t["event_id"].as_str().unwrap_or_default().to_string())
+            .collect();
+        let mut fresh = std::collections::HashSet::new();
+        if seen.ids.contains(&batch_key)
+            || ids
+                .iter()
+                .any(|id| seen.ids.contains(id) || !fresh.insert(id))
+        {
+            return Err(Replayed);
+        }
+        seen.ids.insert(batch_key.clone());
+        seen.by_time.insert((batch_ms, batch_key));
+        for (id, ms) in ids.into_iter().zip(events) {
+            seen.ids.insert(id.clone());
+            seen.by_time.insert((ms, id));
+        }
+        Ok(tracks.clone())
+    }
+
     fn check(
         &mut self,
         store: &KeyStore,
@@ -442,6 +624,23 @@ impl Receiver {
         seen.by_time.insert((event_ms, id));
         Ok(msg)
     }
+}
+
+/// A track inside a batch: every field `telemetry.track.v2` requires, version 2.0.0, a null
+/// `signature_hmac` (the batch's HMAC covers it), and a UUIDv7 event_id. Returns its time.
+fn well_formed_in_batch(msg: &Value) -> Option<u64> {
+    let obj = msg.as_object()?;
+    let schema = nexus_schemas::schema(MESSAGE_SCHEMA)?;
+    for f in schema["required"].as_array()? {
+        if !obj.contains_key(f.as_str()?) {
+            return None;
+        }
+    }
+    if obj.get("schema_version")?.as_str()? != "2.0.0" || !obj.get("signature_hmac")?.is_null() {
+        return None;
+    }
+    obj.get("edge_node_id")?.as_str()?;
+    uuid_v7_ms(obj.get("event_id")?.as_str()?)
 }
 
 /// Checks the message has every field `telemetry.track.v2` requires, a 96-hex-digit

@@ -209,12 +209,14 @@ fn core(
         &bus.cfg("core"),
         store,
         receiver,
+        2,
         move |t| {
             let _ = tt.send(t);
         },
         move |a| {
             let _ = at.send(a);
         },
+        |_| {},
     )
     .expect("core intake starts over mTLS");
     (intake, tr, ar)
@@ -270,8 +272,8 @@ fn sealed_tracks_sent_by_the_edge_are_opened_by_the_core() {
     assert!(audits.recv_timeout(Duration::from_millis(200)).is_err());
     let c = intake.counts();
     assert_eq!((c.received, c.accepted, c.refused), (5, 5, 0));
-    let receiver = intake.stop();
-    assert_eq!(receiver.accepted(), 5);
+    let done = intake.stop();
+    assert_eq!(done.accepted, 5);
     keys.destroy(&st.lock().unwrap()).unwrap();
 }
 

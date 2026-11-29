@@ -51,6 +51,9 @@ pub struct Feed {
     pub picture: Option<Picture>,
     /// The newest frame as the console receives it (JSON), shared without copying.
     latest: Option<Arc<str>>,
+    /// C-3: the alert service. The display thread reads its panel and checks its beat itself,
+    /// so a failed alert service is reported on this separate path (TC-G-14).
+    pub alerts: Option<Arc<crate::alerts::Service>>,
 }
 
 impl Feed {
@@ -67,9 +70,30 @@ impl Feed {
     }
 }
 
+/// C-3: the alert part of a frame: whether alerting works, and the alert panel (JSON).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlertPart {
+    /// OK, or FAILED when the alert service has stopped beating.
+    pub alerting: &'static str,
+    pub panel_json: String,
+}
+
 /// The console's frame: when it was sent, how old its picture is, the link state and the tracks.
-/// With no picture yet, the link is UNKNOWN and there are no tracks.
-pub fn frame_json(frame_ms: u64, picture: Option<&Picture>) -> String {
+/// With no picture yet, the link is UNKNOWN and there are no tracks. C-3: then the alerts.
+pub fn frame_json(frame_ms: u64, picture: Option<&Picture>, alerts: Option<&AlertPart>) -> String {
+    let base = frame_base(frame_ms, picture);
+    match alerts {
+        Some(a) => format!(
+            "{},\"alerting\":\"{}\",\"alerts\":{}}}",
+            &base[..base.len() - 1],
+            a.alerting,
+            a.panel_json
+        ),
+        None => base,
+    }
+}
+
+fn frame_base(frame_ms: u64, picture: Option<&Picture>) -> String {
     match picture {
         Some(p) => format!(
             "{{\"frame_ms\":{frame_ms},\"picture_ms\":{},\"link\":\"{}\",\"tracks\":{},\"aero\":{},\"airfields\":{}}}",
@@ -104,7 +128,11 @@ pub fn spawn(feed: Arc<Mutex<Feed>>, started: Instant) -> std::thread::JoinHandl
                 f.frames.drain(..KEEP / 2);
             }
             f.frames.push(t);
-            let json = frame_json(t, f.picture.as_ref());
+            let part = f.alerts.as_ref().map(|a| AlertPart {
+                alerting: a.status(t),
+                panel_json: a.board.lock().unwrap().to_json().to_string(),
+            });
+            let json = frame_json(t, f.picture.as_ref(), part.as_ref());
             f.latest = Some(Arc::from(json));
         }
     })
@@ -128,7 +156,7 @@ mod tests {
     #[test]
     fn frames_carry_the_newest_picture() {
         assert_eq!(
-            frame_json(7, None),
+            frame_json(7, None, None),
             r#"{"frame_ms":7,"picture_ms":null,"link":"UNKNOWN","tracks":[],"aero":null,"airfields":[]}"#
         );
         let p = Picture {
@@ -138,12 +166,25 @@ mod tests {
             aero_json: r#"{"caution":"Aeronautical data out of date"}"#.into(),
             airfields_json: r#"[{"id":"KDFW"}]"#.into(),
         };
-        let v: serde_json::Value = serde_json::from_str(&frame_json(9, Some(&p))).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&frame_json(9, Some(&p), None)).unwrap();
         assert_eq!(v["link"], "ISOLATED");
         assert_eq!(v["picture_ms"], 5);
         assert_eq!(v["tracks"][0]["id"], "T1");
         assert_eq!(v["aero"]["caution"], "Aeronautical data out of date");
         assert_eq!(v["airfields"][0]["id"], "KDFW");
+        // C-3: the alert part goes on the end, and the frame is still one JSON object.
+        let part = AlertPart {
+            alerting: "FAILED",
+            panel_json: r#"{"total":1,"unacknowledged":1,"lines":[]}"#.into(),
+        };
+        let v: serde_json::Value =
+            serde_json::from_str(&frame_json(9, Some(&p), Some(&part))).unwrap();
+        assert_eq!(v["alerting"], "FAILED");
+        assert_eq!(v["alerts"]["total"], 1);
+        assert_eq!(v["tracks"][0]["id"], "T1");
+        let v: serde_json::Value = serde_json::from_str(&frame_json(9, None, Some(&part))).unwrap();
+        assert_eq!(v["link"], "UNKNOWN");
+        assert_eq!(v["alerting"], "FAILED");
 
         let feed = Arc::new(Mutex::new(Feed::default()));
         let h = spawn(feed.clone(), Instant::now());

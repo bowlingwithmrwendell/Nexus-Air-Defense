@@ -32,8 +32,21 @@
 // - Nothing is stored in the browser: no cookies, localStorage, sessionStorage, IndexedDB,
 //   Cache API or service worker (test/storage.test.mjs checks the built file). The server also
 //   clears site data whenever the console opens.
-// - Read-only. The only request is GET /tracks; there is no button, form or command anywhere,
-//   so no control is offered without a verified session (Feature 1 rules unchanged).
+// - Read-only, with one exception. The requests are GET /tracks and, since C-3, one
+//   POST /alerts/<id>/ack when the operator clicks an alert ("I've seen it"; Product Owner
+//   2026-11-28, option A). The node takes the name from the card and audits it. No other
+//   button, form or command exists: no control is offered without a verified session.
+//
+// C-3 (#215): tiered alerts, beside the scope.
+//
+//   ⬣ WARNING ×1   EDGE-US-SW-04: failover, edge-us-sw-04b took over     ← red, 3 high beeps,
+//   ▲ CAUTION ×600 sensor 0/599 report rejected                             again every 4 s
+//   ● ADVISORY ×40 aerodrome data expires in 39 days                     ← amber 2 / blue 1 beep
+//   ✓ seen by Test Operator 01 (dimmed, still listed; a new alert reopens it)
+//
+//   Colour is never the only sign: each tier has its own symbol and word. Alike alerts are one
+//   line with a count, so a storm never hides a P1 (P1 is always first). ALERTING FAILED in
+//   the header when the node says its alert service has stopped (TC-G-14).
 // - Every function that does arithmetic is exported and tested without a browser.
 
 /** Default display range: the radius from the node to the edge of the scope, in nautical miles. */
@@ -116,6 +129,26 @@ export interface Aero {
   caution: string | null;
 }
 
+/** C-3: one line on the alert panel, as the node sends it. */
+export interface AlertLine {
+  id: number;
+  tier: "ADVISORY" | "CAUTION" | "WARNING";
+  priority: string | null;
+  message: string;
+  count: number;
+  last_ms: number;
+  acknowledged: boolean;
+  acked_by: string | null;
+  new_since_ack: number;
+}
+
+/** C-3: the alert panel: every line, and the count of every alert ever raised. */
+export interface Alerts {
+  total: number;
+  unacknowledged: number;
+  lines: AlertLine[];
+}
+
 /** One air picture: the node's link state, its tracks and its aerodrome data status. */
 export interface Frame {
   frame_ms: number;
@@ -126,6 +159,35 @@ export interface Frame {
   aero: Aero | null;
   /** R-6: the airfields on the map layer (none before the node holds aerodrome data). */
   airfields: Airfield[];
+  /** C-3: OK or FAILED; null from a node without alerting. */
+  alerting: "OK" | "FAILED" | null;
+  alerts: Alerts | null;
+}
+
+const TIERS = ["ADVISORY", "CAUTION", "WARNING"];
+
+/** C-3: the alert part of a frame. Anything malformed refuses the whole frame. */
+function parseAlerts(v: unknown): Alerts | null | undefined {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== "object") return undefined;
+  const a = v as Record<string, unknown>;
+  if (!num(a.total) || !num(a.unacknowledged) || !Array.isArray(a.lines)) return undefined;
+  const lines: AlertLine[] = [];
+  for (const x of a.lines as unknown[]) {
+    if (typeof x !== "object" || x === null) return undefined;
+    const r = x as Record<string, unknown>;
+    if (!num(r.id) || typeof r.tier !== "string" || !TIERS.includes(r.tier)) return undefined;
+    if (!strOrNull(r.priority) || typeof r.message !== "string" || !num(r.count)) return undefined;
+    if (!num(r.last_ms) || typeof r.acknowledged !== "boolean" || !strOrNull(r.acked_by))
+      return undefined;
+    if (!num(r.new_since_ack)) return undefined;
+    lines.push({
+      id: r.id, tier: r.tier as AlertLine["tier"], priority: r.priority, message: r.message,
+      count: r.count, last_ms: r.last_ms, acknowledged: r.acknowledged, acked_by: r.acked_by,
+      new_since_ack: r.new_since_ack,
+    });
+  }
+  return { total: a.total, unacknowledged: a.unacknowledged, lines };
 }
 
 const LINKS = ["HEALTHY", "DEGRADED", "ISOLATED", "UNKNOWN"];
@@ -183,10 +245,82 @@ export function parseFrame(text: string): Frame | null {
       expired: a.expired, caution: a.caution,
     };
   }
+  let alerting: Frame["alerting"] = null;
+  if (f.alerting !== undefined) {
+    if (f.alerting !== "OK" && f.alerting !== "FAILED") return null;
+    alerting = f.alerting;
+  }
+  const alerts = parseAlerts(f.alerts);
+  if (alerts === undefined) return null;
   return {
     frame_ms: f.frame_ms, picture_ms: f.picture_ms, link: f.link as Frame["link"], tracks, aero,
-    airfields,
+    airfields, alerting, alerts,
   };
+}
+
+/** C-3: how each tier looks and sounds. Colour is never the only sign. */
+export interface TierStyle {
+  symbol: string;
+  word: string;
+  cls: "advisory" | "caution" | "warning";
+  beeps: number;
+  freqHz: number;
+  /** Repeat the beeps this often while any line of this tier is unacknowledged (0: once). */
+  repeatMs: number;
+}
+
+export function tierStyle(tier: AlertLine["tier"]): TierStyle {
+  switch (tier) {
+    case "WARNING":
+      return { symbol: "⬣", word: "WARNING", cls: "warning", beeps: 3, freqHz: 1_320, repeatMs: 4_000 };
+    case "CAUTION":
+      return { symbol: "▲", word: "CAUTION", cls: "caution", beeps: 2, freqHz: 880, repeatMs: 0 };
+    default:
+      return { symbol: "●", word: "ADVISORY", cls: "advisory", beeps: 1, freqHz: 520, repeatMs: 0 };
+  }
+}
+
+/** C-3: one line's text: symbol, word, P1, count, message; then who saw it. */
+export function alertText(a: AlertLine): { head: string; seen: string | null } {
+  const st = tierStyle(a.tier);
+  const p1 = a.priority === "P1" ? " P1" : "";
+  const head = `${st.symbol} ${st.word}${p1} ×${a.count}  ${a.message}`;
+  if (a.acknowledged && a.acked_by) return { head, seen: `✓ seen by ${a.acked_by}` };
+  if (a.acked_by && a.new_since_ack > 0)
+    return { head, seen: `${a.new_since_ack} new since seen by ${a.acked_by}` };
+  return { head, seen: null };
+}
+
+/** C-3: the header notice when alerting itself has failed (TC-G-14), else null. */
+export function alertingNotice(frame: Frame | null): string | null {
+  return frame?.alerting === "FAILED" ? "ALERTING FAILED · alerts may not be shown" : null;
+}
+
+/** C-3: the path one click sends. */
+export function ackPath(id: number): string {
+  return `/alerts/${Math.trunc(id)}/ack`;
+}
+
+/**
+ * C-3: which tier to sound now, loudest first, or null. A tier sounds when one of its lines is
+ * new or has new alerts since the last frame heard (`heard`: id → count), and a Warning repeats
+ * every `repeatMs` while any Warning line is unacknowledged. `lastWarnMs` is when it last did.
+ */
+export function soundDue(
+  lines: AlertLine[],
+  heard: Map<number, number>,
+  nowMs: number,
+  lastWarnMs: number,
+): AlertLine["tier"] | null {
+  let due: AlertLine["tier"] | null = null;
+  const rank = (t: AlertLine["tier"]) => TIERS.indexOf(t);
+  for (const l of lines) {
+    if (l.acknowledged) continue;
+    const fresh = (heard.get(l.id) ?? 0) < l.count;
+    const repeat = l.tier === "WARNING" && nowMs - lastWarnMs >= tierStyle("WARNING").repeatMs;
+    if ((fresh || repeat) && (due === null || rank(l.tier) > rank(due))) due = l.tier;
+  }
+  return due;
 }
 
 /** R-3: the Caution line for the header, or null when the aerodrome data is current. */
@@ -431,13 +565,95 @@ function draw(canvas: HTMLCanvasElement, t: Theme): void {
   g.stroke();
 }
 
+/** C-3: beeps through Web Audio. Browsers allow sound only after the operator's first click or
+ * key, so until then the header says SOUND OFF. */
+class Beeper {
+  private ctx: AudioContext | null = null;
+
+  get on(): boolean {
+    return this.ctx !== null && this.ctx.state === "running";
+  }
+
+  enable(): void {
+    if (this.ctx === null && typeof AudioContext !== "undefined") this.ctx = new AudioContext();
+    void this.ctx?.resume();
+  }
+
+  play(st: TierStyle): void {
+    const c = this.ctx;
+    if (!c || c.state !== "running") return;
+    for (let i = 0; i < st.beeps; i++) {
+      const at = c.currentTime + i * 0.22;
+      const o = c.createOscillator();
+      const g = c.createGain();
+      o.frequency.value = st.freqHz;
+      g.gain.setValueAtTime(st.cls === "advisory" ? 0.08 : 0.2, at);
+      g.gain.exponentialRampToValueAtTime(0.0001, at + 0.16);
+      o.connect(g).connect(c.destination);
+      o.start(at);
+      o.stop(at + 0.17);
+    }
+  }
+}
+
+/** C-3: draws the alert panel. Text only (never HTML from the network); one click acknowledges. */
+function renderAlerts(panel: HTMLElement, alerts: Alerts | null, onAck: (id: number) => void): void {
+  const rows: HTMLElement[] = [];
+  for (const a of alerts?.lines ?? []) {
+    const st = tierStyle(a.tier);
+    const t = alertText(a);
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `alert ${st.cls}${a.acknowledged ? " seen" : ""}${a.priority === "P1" ? " p1" : ""}`;
+    b.dataset.id = String(a.id);
+    const head = document.createElement("span");
+    head.className = "head";
+    head.textContent = t.head;
+    b.append(head);
+    if (t.seen) {
+      const seen = document.createElement("span");
+      seen.className = "who";
+      seen.textContent = t.seen;
+      b.append(seen);
+    }
+    b.title = a.acknowledged ? "Seen" : "Click once: seen";
+    b.addEventListener("click", () => onAck(a.id));
+    rows.push(b);
+  }
+  panel.replaceChildren(...rows);
+  panel.hidden = rows.length === 0;
+}
+
 function boot(): void {
   const canvas = document.getElementById("scope");
   const clock = document.getElementById("clock");
   const mode = document.getElementById("mode");
   const rates = document.getElementById("rates");
   const aero = document.getElementById("aero");
+  const alerting = document.getElementById("alerting");
+  const sound = document.getElementById("sound");
+  const panel = document.getElementById("alerts");
   if (!(canvas instanceof HTMLCanvasElement) || !clock || !mode || !rates || !aero) return;
+  if (!alerting || !sound || !panel) return;
+  // C-3: sound needs one click or key first (the browser's rule); then it stays on.
+  const beeper = new Beeper();
+  const wake = () => {
+    beeper.enable();
+  };
+  document.addEventListener("pointerdown", wake);
+  document.addEventListener("keydown", wake);
+  const heard = new Map<number, number>();
+  let lastWarn = -Infinity;
+  let shown = "";
+  const ack = async (id: number) => {
+    try {
+      await fetch(ackPath(id), {
+        method: "POST", cache: "no-store", headers: { "X-Nexus-Ack": "1" },
+      });
+    } catch {
+      // Not acknowledged: the line stays as it is and can be clicked again.
+    }
+  };
   // A console, not a web page: no context menu, no dragging things out of it.
   document.addEventListener("contextmenu", (e) => e.preventDefault());
   document.addEventListener("dragstart", (e) => e.preventDefault());
@@ -483,6 +699,25 @@ function boot(): void {
     const notice = aeroNotice(frame);
     if (aero.textContent !== (notice ?? "")) aero.textContent = notice ?? "";
     aero.hidden = notice === null;
+    // C-3: alerting failure in the header, the panel, and the sound for anything new.
+    const failed = alertingNotice(frame);
+    if (alerting.textContent !== (failed ?? "")) alerting.textContent = failed ?? "";
+    alerting.hidden = failed === null;
+    const soundText = beeper.on ? "SOUND ON" : "SOUND OFF · click to enable";
+    if (sound.textContent !== soundText) sound.textContent = soundText;
+    sound.className = beeper.on ? "sound" : "sound off";
+    const lines = frame?.alerts?.lines ?? [];
+    const key = JSON.stringify(lines);
+    if (key !== shown) {
+      shown = key;
+      renderAlerts(panel, frame?.alerts ?? null, (id) => void ack(id));
+    }
+    const due = soundDue(lines, heard, now, lastWarn);
+    if (due !== null) {
+      beeper.play(tierStyle(due));
+      if (due === "WARNING") lastWarn = now;
+    }
+    for (const l of lines) heard.set(l.id, l.count);
     const g = canvas.getContext("2d");
     if (g && frame) {
       const w = canvas.clientWidth;

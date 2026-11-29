@@ -136,4 +136,8 @@ def test_the_console_offers_no_control(edge):
     _, _, app = get(connect(t, pki), "/app.js")
     js = app.decode()
     assert 'fetch("/tracks"' in js
-    assert js.count("fetch(") == 1, "the only request the console makes is GET /tracks"
+    # C-3 (#215), Product Owner 2026-11-28 (option A): one more request, the acknowledgment.
+    # Before: one fetch, GET /tracks. After: two, and the second is only POST /alerts/<id>/ack.
+    assert js.count("fetch(") == 2, "GET /tracks and the C-3 acknowledgment, nothing else"
+    assert "fetch(ackPath(id)" in js and js.count('method: "POST"') == 1
+    assert all(m not in js for m in ('method: "PUT"', 'method: "PATCH"', 'method: "DELETE"'))

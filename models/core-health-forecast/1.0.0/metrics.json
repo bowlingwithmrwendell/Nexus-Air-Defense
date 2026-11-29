@@ -1,0 +1,18 @@
+{
+ "bar": {
+  "calibration_error": 0.05,
+  "median_warning_min": 15.0,
+  "precision_at_threshold": 0.9
+ },
+ "calibration_error": 0.012,
+ "failing_runs": 93,
+ "failing_runs_never_warned": 0,
+ "held_out_seeds": "801-1000",
+ "median_warning_min": 39.5,
+ "meets_bar": true,
+ "non_failing_runs_with_sustained_alarm": 0,
+ "precision_at_threshold": 0.9782,
+ "recall_at_threshold": 0.6297,
+ "samples": 236477,
+ "threshold": 0.85
+}

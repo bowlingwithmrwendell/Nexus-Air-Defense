@@ -77,6 +77,17 @@ A score alone never fails a core over. The gate applies the blueprint's rule:
 
 The three inputs that pushed the score up most are named with their values. The model version is always named, so the operator and the security officer know which version said it.
 
+### Model card: core-health-forecast 1.0.0
+
+- **Purpose:** FR-2.2: probability that a node fails within the next hour, from its last 15 minutes of `system.health.v2` (PM-5). Its score goes to the failover gate (blueprint 4.3), which needs it above 0.85 for 3 evaluations over at least 30 s *and* an independent health signal before it recommends failover.
+- **Training data:** synthetic only (G-4): `nexus-health-sim` (PM-4) seeds 1–600 to fit and 601–800 to calibrate. 40% healthy nodes, 10% recovering load spikes, 50% thermal runaway, memory leak, link degradation or HSM loss. No real node data.
+- **Method:** logistic regression on 23 features (`tools/health-model/features.py`), Platt-calibrated and folded into the weights; scikit-learn 1.5.2 offline (Product Owner, 2026-11-29). The product computes a dot product and a sigmoid (PM-6), with no inference library.
+- **Limits:** no score with under 15 minutes of history. Knows only the four synthetic failure kinds and their synthetic shapes: **real failures will look different**, so these results are an upper bound until it is checked against approved real data. A failure with no warning in the metrics (sudden power loss) is not predicted. Not to be used for edge failover (4.2).
+- **Owner:** Product Owner (to confirm)
+- **Artifact SHA-256:** `d78e1cd4fe2491cde39f1e6707195b8f1d5ded4b7efc54a5f5116cd87d1b81f8` (`models/core-health-forecast/1.0.0/weights.json`)
+- **Can trigger failover:** yes, only through the gate (score, persistence and corroboration), never alone
+- **Evaluation:** held-out seeds 801–1000, scored once (`metrics.json`): precision 0.978 at 0.85 (bar ≥ 0.90), median warning 39.5 min (bar ≥ 15), calibration error 0.012 (bar ≤ 0.05), all 93 failing nodes warned, 0 sustained alarms on the 107 nodes that did not fail. Training twice gives the same bytes.
+
 ## Product Owner review
 
 - [ ] The card fields above, and synthetic-only training data unless you say otherwise

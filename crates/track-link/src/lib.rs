@@ -24,6 +24,7 @@
 //! * **Nothing secret in a log or message.** Refusal audits carry the claimed edge, the reason
 //!   and nothing from the payload.
 
+use nexus_node_mode::Mode;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::time::SystemTime;
@@ -68,17 +69,35 @@ impl fmt::Debug for LinkKeys {
 }
 
 impl LinkKeys {
-    /// Key store labels: `nad-link-<edge>-<key id>-hmac` and `…-aes`.
+    /// Key store labels: `nad-link-<edge>-<key id>-hmac` and `…-aes` (operational).
     pub fn labels(edge_id: &str, key_id: &str) -> (String, String) {
+        Self::labels_in(Mode::Operational, edge_id, key_id)
+    }
+
+    /// OP-1: each mode has its own labels (`nad-link-…` / `nad-train-link-…`). A node only ever
+    /// loads its own mode's keys, so an operational core can never open a training node's
+    /// messages: they are refused as from an unknown edge or key, and audited.
+    pub fn labels_in(mode: Mode, edge_id: &str, key_id: &str) -> (String, String) {
+        let p = mode.link_key_prefix();
         (
-            format!("nad-link-{edge_id}-{key_id}-hmac"),
-            format!("nad-link-{edge_id}-{key_id}-aes"),
+            format!("{p}{edge_id}-{key_id}-hmac"),
+            format!("{p}{edge_id}-{key_id}-aes"),
         )
     }
 
     /// Finds an edge's keys already in the store (loaded by the key ceremony, ADR-008).
     pub fn load(store: &KeyStore, edge_id: &str, key_id: &str) -> Result<Self, KeyStoreError> {
-        let (h, a) = Self::labels(edge_id, key_id);
+        Self::load_in(store, Mode::Operational, edge_id, key_id)
+    }
+
+    /// OP-1: [`LinkKeys::load`] for a node in `mode`.
+    pub fn load_in(
+        store: &KeyStore,
+        mode: Mode,
+        edge_id: &str,
+        key_id: &str,
+    ) -> Result<Self, KeyStoreError> {
+        let (h, a) = Self::labels_in(mode, edge_id, key_id);
         Ok(Self {
             edge_id: edge_id.into(),
             key_id: key_id.into(),
@@ -90,7 +109,17 @@ impl LinkKeys {
     /// Makes an edge's keys inside the store. For CI and tests, where edge and core share one
     /// token; in the field the ceremony in ADR-008 puts the same keys in both stores.
     pub fn generate(store: &KeyStore, edge_id: &str, key_id: &str) -> Result<Self, KeyStoreError> {
-        let (h, a) = Self::labels(edge_id, key_id);
+        Self::generate_in(store, Mode::Operational, edge_id, key_id)
+    }
+
+    /// OP-1: [`LinkKeys::generate`] for a node in `mode`.
+    pub fn generate_in(
+        store: &KeyStore,
+        mode: Mode,
+        edge_id: &str,
+        key_id: &str,
+    ) -> Result<Self, KeyStoreError> {
+        let (h, a) = Self::labels_in(mode, edge_id, key_id);
         Ok(Self {
             edge_id: edge_id.into(),
             key_id: key_id.into(),

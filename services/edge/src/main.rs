@@ -67,6 +67,19 @@ fn run_harness() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // OP-1: one mode, from signed configuration, or the node does not start (fail closed).
+    let mode = nexus_node_mode::load(
+        std::env::var("NAD_MODE_CONFIG").ok().as_deref(),
+        std::env::var("NAD_MODE_KEY").ok().as_deref(),
+        link::EDGE_NODE_ID,
+    );
+    match mode {
+        Ok(c) => link::set_mode(&mut shared.lock().unwrap(), &c),
+        Err(e) => {
+            eprintln!("nexus-edge: refused to start: {e} ({})", e.code());
+            return ExitCode::FAILURE;
+        }
+    }
     // A-4: the display feed has its own thread and its own lock, separate from access control.
     let feed = std::sync::Arc::new(std::sync::Mutex::new(display::Feed::default()));
     // C-3: the alert service, its own thread; the display thread watches its beat.
@@ -559,10 +572,12 @@ impl Svc {
             link::audit(&mut s, t, event);
         })
         .map_err(|e| e.to_string())?;
+        // OP-1: only this node's mode's keys (training and operational never share keys).
+        let mode = self.shared.lock().unwrap().mode;
         let keys = if generate {
-            nexus_track_link::LinkKeys::generate(&store, link::EDGE_NODE_ID, key_id)
+            nexus_track_link::LinkKeys::generate_in(&store, mode, link::EDGE_NODE_ID, key_id)
         } else {
-            nexus_track_link::LinkKeys::load(&store, link::EDGE_NODE_ID, key_id)
+            nexus_track_link::LinkKeys::load_in(&store, mode, link::EDGE_NODE_ID, key_id)
         }
         .map_err(|e| e.to_string())?;
         let out = serde_json::json!({"edge_id": keys.edge_id, "key_id": keys.key_id});
@@ -601,6 +616,7 @@ impl nexus_harness_control::Service for Svc {
             "cluster_roles",
             "capacity_feed",
             "alerts",
+            "node_mode",
         ]
     }
     fn handle(
@@ -940,12 +956,18 @@ impl nexus_harness_control::Service for Svc {
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(20) as usize;
                 let t_s = num("t_s").unwrap_or(0.0);
-                let sc = nexus_asterix::scenario::Scenario::new(
+                let mut sc = nexus_asterix::scenario::Scenario::new(
                     seed,
                     count.min(5000),
                     link::SITE.0,
                     link::SITE.1,
                 );
+                // OP-1 tests: `live` clears the SIM flag to stand in for a live feed. The traffic
+                // is still the seeded synthetic scenario (G-2 R-3).
+                sc.simulated = !req
+                    .get("live")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
                 match (sc.radar_blocks(0.0, t_s), sc.adsb_blocks(0.0, t_s)) {
                     (Ok(r), Ok(a)) => {
                         let t = link::now_ms(&s);
@@ -1118,6 +1140,11 @@ impl nexus_harness_control::Service for Svc {
                 let t = link::now_ms(&s);
                 json!({"alerting": a.status(t), "panel": a.board.lock().unwrap().to_json()})
             })),
+            // OP-1: this node's mode and what it has refused.
+            "edge_mode" => Ok(
+                json!({"mode": s.mode.as_str(), "simulated_refused": s.sim_refused,
+                "measurements": s.measurements}),
+            ),
             // C-3 (TC-G-15): `count` alerts raised the way every edge alert is, as events.
             // `{n}` in the message becomes 0, 1, 2, … so a storm has distinct wording.
             "alert_raise" => {
@@ -1220,6 +1247,12 @@ mod link {
         pub flag_alert_ms: std::collections::BTreeMap<u32, u64>,
         /// C-2: when the last air picture went to the display feed.
         pub picture_ms: Option<u64>,
+        /// OP-1: this node's mode, from its signed configuration (TRAINING until set).
+        pub mode: nexus_node_mode::Mode,
+        /// OP-1: simulated reports refused in OPERATIONAL mode, by sensor ("sac/sic").
+        pub sim_refused: std::collections::BTreeMap<String, u64>,
+        /// OP-1: when each sensor last raised its Caution (one per sensor per minute).
+        pub sim_alert_ms: std::collections::BTreeMap<String, u64>,
         /// C-3: the alert service, and how far through `events` its alerts have been sent.
         pub alert_svc: Option<Arc<crate::alerts::Service>>,
         pub alert_cursor: usize,
@@ -1394,6 +1427,9 @@ mod link {
                 track_update_max_us: 0,
                 flag_alert_ms: std::collections::BTreeMap::new(),
                 picture_ms: None,
+                mode: nexus_node_mode::Mode::Training,
+                sim_refused: std::collections::BTreeMap::new(),
+                sim_alert_ms: std::collections::BTreeMap::new(),
                 alert_svc: None,
                 alert_cursor: 0,
                 health: Health::new(),
@@ -1458,6 +1494,8 @@ mod link {
         );
         match s.ingest.block(block, now) {
             Ok(m) => {
+                // OP-1: in OPERATIONAL mode a report marked simulated never reaches a track.
+                let m = admit(s, m, now);
                 s.measurements += m.len() as u64;
                 for one in &m {
                     let t0 = Instant::now();
@@ -1474,6 +1512,67 @@ mod link {
                 json!({"refused": e.code()})
             }
         }
+    }
+
+    /// OP-1: the reports this node's mode admits. A simulated report at an OPERATIONAL node is
+    /// refused, counted and logged; its sensor raises one Caution a minute at most.
+    pub fn admit(
+        s: &mut Shared,
+        m: Vec<nexus_ingest::Measurement>,
+        now: u64,
+    ) -> Vec<nexus_ingest::Measurement> {
+        if m.iter().all(|x| s.mode.admits(x.simulated)) {
+            return m;
+        }
+        let mut kept = Vec::with_capacity(m.len());
+        for x in m {
+            if s.mode.admits(x.simulated) {
+                kept.push(x);
+                continue;
+            }
+            let sensor = format!("{}/{}", x.sensor.sac, x.sensor.sic);
+            *s.sim_refused.entry(sensor.clone()).or_default() += 1;
+            s.events.push(
+                json!({"kind": "simulated_refused", "t_ms": now, "sensor": sensor,
+                "mode": s.mode.as_str()}),
+            );
+            let due = s
+                .sim_alert_ms
+                .get(&sensor)
+                .is_none_or(|&t| now.saturating_sub(t) >= 60_000);
+            if due {
+                s.sim_alert_ms.insert(sensor.clone(), now);
+                s.events
+                    .push(json!({"kind": "alert", "t_ms": now, "level": "CAUTION",
+                    "message": format!("{EDGE_NODE_ID}: simulated reports from sensor {sensor} \
+                        refused in OPERATIONAL mode; none reach a track")}));
+            }
+        }
+        kept
+    }
+
+    /// OP-1: records this node's mode, and who set it, in the security log.
+    pub fn set_mode(s: &mut Shared, c: &nexus_node_mode::ModeConfig) {
+        s.mode = c.mode;
+        let t = now_ms(s);
+        let now = SystemTime::now();
+        let event = json!({
+            "schema_version": "1.0.0",
+            "audit_id": uuid_v7(),
+            "timestamp_utc": nexus_security::access::rfc3339_utc(now),
+            "actor": {"principal_id": c.set_by, "role": "configuration",
+                      "device_fingerprint": DEVICE, "source_ip": "configuration"},
+            "action": "NODE_MODE",
+            "resource": format!("{EDGE_NODE_ID}/mode"),
+            "decision": "ALLOW",
+            "threat_indicators": [],
+            "automated_response_taken": format!("{EDGE_NODE_ID} runs in {} mode, set by {} \
+                (signed configuration issued {})", c.mode, c.set_by, c.issued_utc),
+        });
+        audit(s, t, event);
+        s.events
+            .push(json!({"kind": "mode", "t_ms": t, "mode": c.mode.as_str(),
+            "set_by": c.set_by}));
     }
 
     /// N-3: every flagged report is logged with its sensor and reason. The operator gets a
@@ -2155,6 +2254,7 @@ mod link {
             tracks_json: Value::Array(tracks).to_string(),
             // R-3: every console sees whether the aerodrome data is out of date.
             airfields_json: crate::airfields::layer_json(s),
+            mode: s.mode.as_str(),
             aero_json: s
                 .aero
                 .as_ref()

@@ -7,6 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# OP-1 (#294): one mode per node, from signed configuration.
+nexus-node-mode = { path = "../../crates/node-mode" }
 nexus-schemas.workspace = true
 nexus-security.workspace = true
 nexus-harness-control = { workspace = true, optional = true }

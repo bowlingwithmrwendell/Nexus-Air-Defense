@@ -26,6 +26,7 @@ members = [
     "crates/test-net",
     "crates/ring-buffer",
     "crates/standby",
+    "crates/node-mode",
     "services/edge",
     "services/core",
     "services/signin-gateway",

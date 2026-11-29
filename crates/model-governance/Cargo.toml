@@ -1,0 +1,12 @@
+[package]
+name = "nexus-model-governance"
+description = "G-5 (#56): model cards, versioned models with human approval and one-step rollback, and failover-relevant predictions logged and explained (blueprint 4.3)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Audit events in the security.audit.v1 shape every other decision uses.
+nexus-security.workspace = true
+serde_json.workspace = true

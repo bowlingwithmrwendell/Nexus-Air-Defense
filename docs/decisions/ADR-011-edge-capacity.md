@@ -64,16 +64,31 @@ The edge is **over capacity** while it holds more than **5,000 tracks** (`RATED_
 | **TC-S-04** islanded, with the encrypted buffer | 5,000 held in every run. Measured capacity **7,000 to over 12,000** tracks (median about 9,000). Before the buffer fix it was 6,000, and once 5,000 itself failed (a 67 ms block) |
 | **TC-S-05** 6,000, then 10,000 | Warned once, at 5,040 tracks during the ramp. Every report processed and no aircraft lost. 6,000 is within the time limits. At 10,000 it depends on the host: from 0 to 130 late scans and a slowest block of 30–102 ms. Cleared once the load was gone |
 
+### SC-1 (#309, Sprint 7): 750 per edge, ten edges for 7,500
+
+`RATED_TRACKS` is now **750**, the figure the islanding buffer is sized for (a unit test keeps the two equal). The same test file now measures the new figures (first local run, release build, 2-core host):
+
+| Case | Result |
+|---|---|
+| **TC-S-01** one edge at 750 | Within every limit; no overload |
+| **TC-S-01** ten edges at once, 750 each (7,500) | All ten within every limit; slowest block **22 ms**, slowest track 10.03 Hz. Ten processes shared two cores, harder than the field, where each edge has its own computer |
+| **TC-S-01** headroom above 750 | Held every limit up to **6,000** on one edge (8 times the rated figure) |
+| **TC-S-04** islanded, with the buffer | Held up to **8,000** |
+| **TC-S-05** 825 (110%), then 1,500 | Warned once; every report processed; no aircraft lost; cleared after the load |
+
+**"Split across cores"** is met by running each edge as its own process, so ten edges use all of a host's cores. One edge's tracking is not split across threads: at 750 tracks a single core has about 8 times headroom, and splitting the association step would add risk for no gain. If a site ever needs more than the measured headroom on one edge, that is the change to make.
+
 The figures are kept as CI evidence (`harness-evidence` artifact, `TC-S-0*.json`). They depend on the host. The harness host is a shared cloud VM, which is why the islanded capacity spreads so widely. **The low end is the figure to plan on**, and a site's hardware should be measured with the same test before it goes live.
 
 ## Consequences
 
 - At 5,000 tracks the edge spends about a quarter of each 100 ms cycle on tracking, leaving headroom for N-10 health, C-3 alerts and the standby link.
-- **The islanding buffer is sized for 750 tracks per edge** (N-5, Sprint 7's figure). At 5,000 tracks it fills about 6.7 times faster, so it holds about 11 hours instead of 72. SC-1 (750 per edge) matches the buffer; a single edge carrying 5,000 does not.
+- **The islanding buffer is sized for 750 tracks per edge** (N-5, Sprint 7's figure). At 5,000 tracks it fills about 6.7 times faster, so it holds about 11 hours instead of 72. SC-1 (750 per edge) matches the buffer; a single edge carrying 5,000 does not. Done in SC-1: the rated figure is 750, so an edge above it is reported as over capacity (the overload rule).
 - When C-3 (alerts) lands, TC-S-01 is re-run so the recorded figures include the alert service.
 
 ## Product Owner review
 
-- [ ] **Rated capacity:** 5,000 tracks per edge (the N-9 figure). SC-1 will change it to 750.
+- [ ] **Rated capacity:** 750 tracks per edge (SC-1; was 5,000 in N-9). Ten edges carry the 7,500 maximum.
+- [ ] **"Split across cores" as one process per edge**, not threads inside one edge (see SC-1 above).
 - [ ] **The overload rule** as in section 3: keep every report, warn once, clear after 10 s.
 - [ ] **Release build** for capacity tests in CI (adds one build step).

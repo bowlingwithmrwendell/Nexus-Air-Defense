@@ -47,6 +47,36 @@ NODE_A, NODE_B = "edge-us-sw-04a", "edge-us-sw-04b"
 CHANNEL = {NODE_A: "nexus-edge", NODE_B: "nexus-edge-b"}
 
 
+# OP-1 (#294): every node needs a signed mode configuration or it refuses to start. The
+# harness makes a throwaway mode key per run and signs one configuration per node. All harness
+# feeds are simulated (SIM flag set), so the default is TRAINING; OPERATIONAL refuses them.
+EDGE_NODE_ID, CORE_NODE_ID = "EDGE-US-SW-04", "CORE-01"
+
+
+def sign_mode(key: Any, node_id: str, mode: str, set_by: str = "harness.operator") -> bytes:
+    """A mode configuration file, signed with `key` (a cryptography P-256 private key)."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    text = json.dumps({"node_id": node_id, "mode": mode, "set_by": set_by,
+                       "issued_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    sig = key.sign(text.encode(), ec.ECDSA(hashes.SHA256()))
+    return json.dumps({"config": text, "signature": sig.hex()}).encode()
+
+
+def mode_key() -> Any:
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    return ec.generate_private_key(ec.SECP256R1())
+
+
+def mode_key_hex(key: Any) -> str:
+    from cryptography.hazmat.primitives import serialization
+
+    return key.public_key().public_bytes(serialization.Encoding.X962,
+                                         serialization.PublicFormat.UncompressedPoint).hex()
+
+
 class _Bmc:
     """N-8: the site's BMC, simulated. `power_off` puts the host on the fence list and kills its
     process outright; only the harness (a person at the BMC console) takes a host off the list.
@@ -204,7 +234,9 @@ class ServicesTarget(Target):
 
     def __init__(self, bin_dir: str | Path | None = None, tracks: int | None = None,
                  edge_env: dict[str, str] | None = None, keystore: bool = False,
-                 cluster: bool = False) -> None:
+                 cluster: bool = False, mode: str = "TRAINING", core_mode: str | None = None,
+                 mode_files: dict[str, bytes | None] | None = None,
+                 mode_signing_key: Any = None) -> None:
         if tracks is not None:
             raise Unsupported("track load injection")
         # N-4: only a test that asks gets the key store settings, passed explicitly to the edge
@@ -227,6 +259,21 @@ class ServicesTarget(Target):
         self.log = EventLog()
         self._bin_dir = bin_dir
         self._edge_env = dict(edge_env or {})
+        # OP-1: signed mode configurations (a test may replace either file, or leave it out).
+        self._mode_dir = tempfile.mkdtemp(prefix="nad-mode-")
+        self.mode_key = mode_signing_key or mode_key()
+        files = {"nexus-edge": sign_mode(self.mode_key, EDGE_NODE_ID, mode),
+                 "nexus-core": sign_mode(self.mode_key, CORE_NODE_ID, core_mode or mode)}
+        files.update(mode_files or {})
+        self._mode_env: dict[str, dict[str, str]] = {}
+        for name, body in files.items():
+            env = {"NAD_MODE_KEY": mode_key_hex(self.mode_key)}
+            if body is not None:
+                path = os.path.join(self._mode_dir, f"{name}.mode.json")
+                with open(path, "wb") as f:
+                    f.write(body)
+                env["NAD_MODE_CONFIG"] = path
+            self._mode_env[name] = env
         self.services: dict[str, _Channel] = {}
         self.info: dict[str, dict[str, Any]] = {}
         # The simulator starts warmed up with baseline traffic; these services carry none until
@@ -246,7 +293,8 @@ class ServicesTarget(Target):
 
     def _start(self, name: str, binary: str | None = None) -> None:
         edge = (binary or name) == "nexus-edge"
-        env = {**self._ks_env, **(self._edge_env if edge else {})}
+        env = {**self._ks_env, **self._mode_env["nexus-edge" if edge else "nexus-core"],
+               **(self._edge_env if edge else {})}
         ch = _Channel(self._bin_dir / (binary or name), env or None)
         self.services[name] = ch
         hello = ch.call("hello")
@@ -342,6 +390,9 @@ class ServicesTarget(Target):
         if self._vip_dir:
             shutil.rmtree(self._vip_dir, ignore_errors=True)
             self._vip_dir = None
+        if getattr(self, "_mode_dir", None):
+            shutil.rmtree(self._mode_dir, ignore_errors=True)
+            self._mode_dir = None
 
     # ---- clock (real time, read from the edge service) -----------------------------------
     @property

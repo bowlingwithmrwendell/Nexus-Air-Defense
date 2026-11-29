@@ -1,0 +1,15 @@
+[package]
+name = "nexus-node-mode"
+description = "OP-1 (#294): every node runs in exactly one mode, operational or training, from signed configuration; the two never mix."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Already in the workspace (aero-import, edge-access, revocation…): P-256 ECDSA, no new dependency.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std", "pkcs8"] }

@@ -159,6 +159,8 @@ export interface Frame {
   aero: Aero | null;
   /** R-6: the airfields on the map layer (none before the node holds aerodrome data). */
   airfields: Airfield[];
+  /** OP-1: the node's mode; null from a node that does not say. */
+  mode: "OPERATIONAL" | "TRAINING" | null;
   /** C-3: OK or FAILED; null from a node without alerting. */
   alerting: "OK" | "FAILED" | null;
   alerts: Alerts | null;
@@ -245,6 +247,11 @@ export function parseFrame(text: string): Frame | null {
       expired: a.expired, caution: a.caution,
     };
   }
+  let mode: Frame["mode"] = null;
+  if (f.mode !== undefined) {
+    if (f.mode !== "OPERATIONAL" && f.mode !== "TRAINING") return null;
+    mode = f.mode;
+  }
   let alerting: Frame["alerting"] = null;
   if (f.alerting !== undefined) {
     if (f.alerting !== "OK" && f.alerting !== "FAILED") return null;
@@ -254,7 +261,7 @@ export function parseFrame(text: string): Frame | null {
   if (alerts === undefined) return null;
   return {
     frame_ms: f.frame_ms, picture_ms: f.picture_ms, link: f.link as Frame["link"], tracks, aero,
-    airfields, alerting, alerts,
+    airfields, mode, alerting, alerts,
   };
 }
 
@@ -349,10 +356,16 @@ export function flightLevel(altFt: number | null): string {
 }
 
 /** The track label: squawk (or callsign), flight level, "near KDFW" (R-6), STALE when it is. */
-export function label(t: Track, stale: boolean): string {
+export function label(t: Track, stale: boolean, training = false): string {
   const who = t.squawk ?? t.callsign ?? "----";
   const near = t.near ? ` near ${t.near}` : "";
-  return `${who} ${flightLevel(t.alt_ft)}${near}${stale ? " STALE" : ""}`;
+  // OP-1: a training node marks every track, so no one mistakes it for the live picture.
+  return `${training ? "TRAINING · " : ""}${who} ${flightLevel(t.alt_ft)}${near}${stale ? " STALE" : ""}`;
+}
+
+/** OP-1: the header notice for a training node, else null. */
+export function modeNotice(frame: Frame | null): string | null {
+  return frame?.mode === "TRAINING" ? "TRAINING · simulated traffic, not the live picture" : null;
 }
 
 /** R-6: an airfield's label: its code, then the IATA code when it adds something. */
@@ -462,6 +475,7 @@ export function drawTracks(
   sinceMs: number,
   feedAgeMs: number,
   colors: { live: string; stale: string },
+  training = false,
 ): number {
   g.font = "12px system-ui, sans-serif";
   g.textAlign = "left";
@@ -493,7 +507,7 @@ export function drawTracks(
       g.stroke();
     }
     g.setLineDash([]);
-    g.fillText(label(t, stale), x + 10, y - 10);
+    g.fillText(label(t, stale, training), x + 10, y - 10);
     drawn++;
   }
   return drawn;
@@ -631,10 +645,11 @@ function boot(): void {
   const rates = document.getElementById("rates");
   const aero = document.getElementById("aero");
   const alerting = document.getElementById("alerting");
+  const training = document.getElementById("training");
   const sound = document.getElementById("sound");
   const panel = document.getElementById("alerts");
   if (!(canvas instanceof HTMLCanvasElement) || !clock || !mode || !rates || !aero) return;
-  if (!alerting || !sound || !panel) return;
+  if (!alerting || !sound || !panel || !training) return;
   // C-3: sound needs one click or key first (the browser's rule); then it stays on.
   const beeper = new Beeper();
   const wake = () => {
@@ -699,6 +714,10 @@ function boot(): void {
     const notice = aeroNotice(frame);
     if (aero.textContent !== (notice ?? "")) aero.textContent = notice ?? "";
     aero.hidden = notice === null;
+    // OP-1: a training node says so in the header; its tracks say so too (drawTracks).
+    const tn = modeNotice(frame);
+    if (training.textContent !== (tn ?? "")) training.textContent = tn ?? "";
+    training.hidden = tn === null;
     // C-3: alerting failure in the header, the panel, and the sound for anything new.
     const failed = alertingNotice(frame);
     if (alerting.textContent !== (failed ?? "")) alerting.textContent = failed ?? "";
@@ -725,7 +744,7 @@ function boot(): void {
       const ppn = pixelsPerNm(w, h, RANGE_NM);
       // R-6: airfields under the tracks, in the dim text colour so tracks stay on top.
       drawAirfields(g, frame.airfields, w / 2, h / 2, ppn, colors.stale);
-      drawTracks(g, frame.tracks, w / 2, h / 2, ppn, feedAge, feedAge, colors);
+      drawTracks(g, frame.tracks, w / 2, h / 2, ppn, feedAge, feedAge, colors, frame.mode === "TRAINING");
     }
     redraws.tick(now);
     clock.textContent = utcClock(new Date());

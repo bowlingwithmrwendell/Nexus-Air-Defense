@@ -15,7 +15,7 @@ const aero = (over = {}) => ({ cycle_effective: "2026-10-01", cycle_expires: "20
 
 test("a good picture is read; anything malformed is refused whole", () => {
   // C-3: a frame from a node without alerting reads as alerting null, no alerts.
-  assert.deepEqual(parseFrame(JSON.stringify(frame())), { ...frame(), alerting: null, alerts: null });
+  assert.deepEqual(parseFrame(JSON.stringify(frame())), { ...frame(), mode: null, alerting: null, alerts: null });
   assert.deepEqual(parseFrame(JSON.stringify(frame({ picture_ms: null, tracks: [] }))).tracks, []);
   const bad = [
     "not json", "null", "[]",

@@ -915,12 +915,16 @@ dependencies = [
 name = "nexus-core"
 version = "0.1.0"
 dependencies = [
+ "nexus-bus",
  "nexus-harness-control",
  "nexus-keystore",
  "nexus-node-health",
  "nexus-schemas",
  "nexus-security",
+ "nexus-test-net",
+ "nexus-test-pki",
  "nexus-track-link",
+ "nexus-uplink",
  "serde_json",
 ]
 

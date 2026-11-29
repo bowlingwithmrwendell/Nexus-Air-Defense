@@ -3,10 +3,22 @@
 
 use std::process::ExitCode;
 
+mod intake;
+
 fn main() -> ExitCode {
     let harness = std::env::args().skip(1).any(|a| a == "--harness");
     if harness {
         return run_harness();
+    }
+    // WIRE-1 (#303): the shipped core's track intake over the mTLS bus.
+    if std::env::args().nth(1).as_deref() == Some("run") {
+        return match intake::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("nexus-core: refused to start: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     println!("nexus-core scaffold — schemas available:");
     for (id, _) in nexus_schemas::ALL {

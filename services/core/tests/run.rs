@@ -1,0 +1,342 @@
+//! WIRE-1 (#303): the **shipped** `nexus-core` binary (a normal build, no harness channel)
+//! takes sealed tracks off a real mTLS NATS server, opens them and audits refusals.
+//!
+//! Needs `nats-server` and the SoftHSM2 key store settings; locally without them the tests print
+//! a skip line; in CI (`CI=true`) anything missing is a failure. Synthetic tracks only (G-2 R-3).
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::mpsc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use nexus_bus::TlsFiles;
+use nexus_keystore::{pin_from_env, KeyStore, KeyStoreConfig};
+use nexus_track_link::{seal, LinkKeys};
+use nexus_uplink::{BusConfig, Sender};
+use serde_json::{json, Value};
+
+static TOKEN_LOCK: Mutex<()> = Mutex::new(());
+
+fn ready() -> Option<(std::sync::MutexGuard<'static, ()>, PathBuf)> {
+    let guard = TOKEN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let bin = std::env::var_os("NATS_SERVER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nats-server"));
+    let nats = Command::new(&bin)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let store = KeyStoreConfig::from_env().is_ok() && pin_from_env("SOFTHSM_USER_PIN").is_ok();
+    match (nats, store) {
+        (true, true) => Some((guard, bin)),
+        _ if std::env::var_os("CI").is_some() => {
+            panic!("CI must run the WIRE-1 core tests: nats-server or key store settings missing")
+        }
+        _ => {
+            eprintln!("skipping WIRE-1 core test locally: nats-server or key store not configured");
+            None
+        }
+    }
+}
+
+fn store() -> KeyStore {
+    let cfg = KeyStoreConfig::from_env().unwrap();
+    let pin = pin_from_env("SOFTHSM_USER_PIN").unwrap();
+    KeyStore::open(&cfg, &pin, "wire1-core-test", &mut |e| panic!("audit: {e}")).unwrap()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn edge(n: u32) -> String {
+    format!(
+        "EDGE-US-C{}-{:02}",
+        (b'A' + (std::process::id() % 26) as u8) as char,
+        n % 100
+    )
+}
+
+fn key_id() -> String {
+    format!("c{}", now_ms() % 1_000_000_000)
+}
+
+fn uuid_v7(ms: u64, n: u64) -> String {
+    let h = format!("{ms:012x}");
+    format!(
+        "{}-{}-7{:03x}-8{:03x}-{:012x}",
+        &h[0..8],
+        &h[8..12],
+        n & 0xfff,
+        (n >> 12) & 0xfff,
+        n
+    )
+}
+
+/// A synthetic `telemetry.track.v2` message, numbered `n`.
+fn track(edge: &str, ms: u64, n: u64) -> Value {
+    json!({
+        "schema_version": "2.0.0",
+        "event_id": uuid_v7(ms, n),
+        "timestamp_utc": "2026-11-29T12:00:00.000Z",
+        "edge_node_id": edge,
+        "track_id": format!("{edge}-T{n:05}"),
+        "classification": "UNKNOWN",
+        "iff_squawk": "1200",
+        "kinematics": {
+            "latitude_deg": 32.9, "longitude_deg": -97.04, "altitude_baro_ft": 3500.0,
+            "altitude_geo_ft": null, "ground_speed_kts": 180.0, "heading_deg": 90.0,
+            "vertical_rate_fpm": 0.0,
+        },
+        "sensor_fusion": {
+            "source_count": 1, "confidence_score": 0.9,
+            "covariance_m2": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        },
+        "signature_hmac": null,
+    })
+}
+
+fn write(dir: &Path, name: &str, contents: &str) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, contents).unwrap();
+    p
+}
+
+/// One mTLS-only NATS server (verify: true) and certificates from a fresh test CA.
+struct Bus {
+    child: Child,
+    dir: PathBuf,
+    url: String,
+    port: u16,
+}
+
+impl Drop for Bus {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Bus {
+    fn start(bin: &Path) -> Bus {
+        let port = nexus_test_net::free_port();
+        let dir = std::env::temp_dir().join(format!("nad-wire1-{}-{port}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pki = nexus_test_pki::TestPki::generate().unwrap();
+        pki.write_to(&dir).unwrap();
+        for (name, cn) in [
+            ("server", "core-hub"),
+            ("core", "core-01"),
+            ("edge", "edge-01"),
+        ] {
+            let c = pki.issue_service_cert(name, cn).unwrap();
+            write(&dir, &format!("{name}.cert.pem"), &c.cert_pem);
+            write(&dir, &format!("{name}.key.pem"), &c.key_pem);
+        }
+        let name = nexus_test_net::unique_name("nad-wire1");
+        let d = dir.display();
+        let conf = write(
+            &dir,
+            "server.conf",
+            &format!(
+                "server_name: {name}\nlisten: 127.0.0.1:{port}\ntls {{ cert_file: \"{d}/server.cert.pem\", \
+                 key_file: \"{d}/server.key.pem\", ca_file: \"{d}/ca.cert.pem\", verify: true, timeout: 2 }}\n"
+            ),
+        );
+        let mut child = Command::new(bin)
+            .arg("-c")
+            .arg(&conf)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let up = nexus_test_net::wait_nats(&mut child, port, &name, Duration::from_secs(10));
+        let bus = Bus {
+            child,
+            dir,
+            url: format!("tls://127.0.0.1:{port}"),
+            port,
+        };
+        up.expect("nats-server started");
+        bus
+    }
+
+    fn cfg(&self, who: &str) -> BusConfig {
+        BusConfig {
+            url: self.url.clone(),
+            tls: TlsFiles {
+                ca: self.dir.join("ca.cert.pem"),
+                cert: self.dir.join(format!("{who}.cert.pem")),
+                key: self.dir.join(format!("{who}.key.pem")),
+            },
+        }
+    }
+}
+
+/// The shipped core, started with `run` and the settings given.
+struct Core {
+    child: Child,
+    lines: mpsc::Receiver<Value>,
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn read_lines(out: ChildStdout) -> mpsc::Receiver<Value> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for l in BufReader::new(out).lines().map_while(Result::ok) {
+            let v = serde_json::from_str(&l).unwrap_or_else(|_| json!({ "raw": l }));
+            if tx.send(v).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+fn core_cmd(cfg: &BusConfig, trusted: &str) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_nexus-core"));
+    c.arg("run")
+        .env("NAD_BUS_URL", &cfg.url)
+        .env("NAD_BUS_CA", &cfg.tls.ca)
+        .env("NAD_BUS_CERT", &cfg.tls.cert)
+        .env("NAD_BUS_KEY", &cfg.tls.key)
+        .env("NAD_TRUSTED_EDGES", trusted)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    c
+}
+
+fn start_core(cfg: &BusConfig, trusted: &str) -> Core {
+    let mut child = core_cmd(cfg, trusted).spawn().unwrap();
+    let lines = read_lines(child.stdout.take().unwrap());
+    let core = Core { child, lines };
+    core.next("intake_started");
+    core
+}
+
+impl Core {
+    /// The next line with this event (other events are skipped).
+    fn next(&self, event: &str) -> Value {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let v = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no {event} from the core"));
+            if v["event"] == event {
+                return v;
+            }
+        }
+    }
+}
+
+#[test]
+fn the_shipped_core_opens_sealed_tracks_and_audits_refusals() {
+    let Some((_l, bin)) = ready() else { return };
+    let bus = Bus::start(&bin);
+    let st = store();
+    let (e, k) = (edge(1), key_id());
+    let (foreign, fk) = (edge(2), key_id());
+    let keys = LinkKeys::generate(&st, &e, &k).unwrap();
+    let foreign_keys = LinkKeys::generate(&st, &foreign, &fk).unwrap();
+    let core = start_core(&bus.cfg("core"), &format!("{e}:{k}"));
+
+    let mut sender = Sender::connect(&bus.cfg("edge"), &e).unwrap();
+    let t = now_ms();
+    for n in 1..=3 {
+        sender.send_track(&st, &keys, track(&e, t, n)).unwrap();
+    }
+    let accepted: Vec<Value> = (0..3).map(|_| core.next("track_accepted")).collect();
+    assert_eq!(
+        accepted
+            .iter()
+            .map(|a| a["track_id"].clone())
+            .collect::<Vec<_>>(),
+        (1..=3)
+            .map(|n| json!(format!("{e}-T{n:05}")))
+            .collect::<Vec<_>>()
+    );
+    // Nothing from the track body beyond its ids reaches the log.
+    assert!(accepted.iter().all(|a| a.get("kinematics").is_none()));
+
+    // Replayed, then a foreign edge: refused and audited.
+    let again = seal(&st, &keys, track(&e, t, 1)).unwrap().to_string();
+    sender.replay([again.into_bytes()]).unwrap();
+    let r = core.next("track_refused");
+    assert_eq!(r["audit"]["decision"], "DENY", "{r}");
+    assert_eq!(r["audit"]["threat_indicators"][0], "REPLAYED", "{r}");
+    let mut fs = Sender::connect(&bus.cfg("edge"), &foreign).unwrap();
+    fs.send_track(&st, &foreign_keys, track(&foreign, t, 9))
+        .unwrap();
+    let r = core.next("track_refused");
+    assert_eq!(r["audit"]["decision"], "DENY", "{r}");
+    assert_eq!(r["audit"]["threat_indicators"][0], "UNKNOWN_EDGE", "{r}");
+    drop(core);
+    keys.destroy(&st).unwrap();
+    foreign_keys.destroy(&st).unwrap();
+}
+
+fn refused(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success(), "the core must not start");
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(!stdout.contains("intake_started"), "{stdout}");
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+#[test]
+fn the_shipped_core_refuses_to_start_without_safe_settings() {
+    let Some((_l, bin)) = ready() else { return };
+    let bus = Bus::start(&bin);
+    let st = store();
+    let (e, k) = (edge(3), key_id());
+    let keys = LinkKeys::generate(&st, &e, &k).unwrap();
+    let ok = bus.cfg("core");
+    let good = format!("{e}:{k}");
+
+    let err = refused(&mut core_cmd(&ok, ""));
+    assert!(
+        err.contains("refused to start: TRUSTED_EDGES_MISSING"),
+        "{err}"
+    );
+    let err = refused(&mut core_cmd(&ok, "*"));
+    assert!(err.contains("TRUSTED_EDGES_MALFORMED"), "{err}");
+    let err = refused(&mut core_cmd(&ok, &format!("{e}:not-{k}")));
+    assert!(err.contains("EDGE_KEYS_MISSING"), "{err}");
+    let mut plain = ok.clone();
+    plain.url = format!("nats://127.0.0.1:{}", bus.port);
+    let err = refused(&mut core_cmd(&plain, &good));
+    assert!(err.contains("BUS_NOT_TLS"), "{err}");
+    let err = refused(core_cmd(&ok, &good).env_remove("NAD_BUS_CERT"));
+    assert!(err.contains("BUS_CONFIG_MISSING: NAD_BUS_CERT"), "{err}");
+    let err = refused(core_cmd(&ok, &good).env_remove("SOFTHSM_USER_PIN"));
+    assert!(err.contains("refused to start"), "{err}");
+    // A certificate from another CA: the bus refuses, so the core does not start.
+    let other = nexus_test_pki::TestPki::generate().unwrap();
+    let c = other.issue_service_cert("core", "core-99").unwrap();
+    let mut wrong = ok.clone();
+    wrong.tls.cert = write(&bus.dir, "wrong.cert.pem", &c.cert_pem);
+    wrong.tls.key = write(&bus.dir, "wrong.key.pem", &c.key_pem);
+    let err = refused(&mut core_cmd(&wrong, &good));
+    assert!(err.contains("BUS_CONNECT_FAILED"), "{err}");
+    // With everything right it starts.
+    drop(start_core(&ok, &good));
+    keys.destroy(&st).unwrap();
+}

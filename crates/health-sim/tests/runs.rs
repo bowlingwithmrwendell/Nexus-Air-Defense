@@ -220,3 +220,31 @@ fn some_nodes_have_no_thermal_sensor_but_every_overheating_node_does() {
         "{nulls} of 1000 without a sensor"
     );
 }
+
+#[test]
+fn only_the_four_failure_kinds_fail_and_only_they_have_a_failure_time() {
+    let fails: Vec<_> = [
+        Kind::Healthy,
+        Kind::LoadSpike,
+        Kind::ThermalRunaway,
+        Kind::MemoryLeak,
+        Kind::LinkDegradation,
+        Kind::HsmLoss,
+    ]
+    .into_iter()
+    .filter(|k| k.fails())
+    .collect();
+    assert_eq!(
+        fails,
+        [
+            Kind::ThermalRunaway,
+            Kind::MemoryLeak,
+            Kind::LinkDegradation,
+            Kind::HsmLoss
+        ]
+    );
+    for seed in 1..=300 {
+        let r = run(seed);
+        assert_eq!(r.failure_s.is_some(), r.kind.fails(), "seed {seed}");
+    }
+}

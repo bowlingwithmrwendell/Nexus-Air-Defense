@@ -3,7 +3,8 @@
 
 use nexus_ingest::{Measurement, SensorId, SensorKind};
 use nexus_tracker::{
-    ellipse, parameters_json, NoPrediction, Tracker, ELLIPSE_CHI2_95, HORIZONS_S, STALE_MS,
+    ellipse, parameters_json, NoPrediction, Tracker, ELLIPSE_CHI2_95, HORIZONS_S, PREDICT_Q,
+    STALE_MS,
 };
 use sha2::{Digest, Sha256};
 
@@ -145,6 +146,15 @@ fn ellipses_grow_with_the_horizon_and_stay_bounded() {
         ps[4].semi_major_nm < 8.0,
         "300 s: {:.2} NM",
         ps[4].semi_major_nm
+    );
+    // The chance of acceleration is in the ellipse, in every direction, not only the velocity's
+    // uncertainty: at 300 s even the narrow axis is at least the straight-flight model's
+    // acceleration term on its own (the manoeuvre model's is larger).
+    let floor = (ELLIPSE_CHI2_95 * PREDICT_Q[0] * 300f64.powi(3) / 3.0).sqrt();
+    assert!(
+        ps[4].semi_minor_nm >= floor,
+        "300 s narrow axis: {:.2} NM < {floor:.2}",
+        ps[4].semi_minor_nm
     );
 }
 

@@ -19,6 +19,8 @@
 //! removing the aircraft's height (from its flight level). A radar report without a flight level
 //! is placed at its slant range and marked `height_corrected: false`.
 
+pub mod feed;
+
 use std::collections::BTreeMap;
 use std::fmt;
 

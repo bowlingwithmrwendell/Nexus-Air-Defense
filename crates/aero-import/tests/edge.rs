@@ -576,3 +576,34 @@ fn the_core_resends_until_each_edge_confirms_and_names_the_one_that_never_does()
     assert_eq!(cautions[0]["edge_node_id"], "EDGE-C");
     assert_eq!(cautions[0]["level"], "CAUTION");
 }
+
+/// WIRE-2: an edge confirms the bundle it holds, also when a resend of it is refused as not
+/// newer; it never confirms a bundle it does not hold.
+#[test]
+fn an_edge_confirms_only_the_bundle_it_holds_even_on_a_resend() {
+    use nexus_aero_import::resend::confirmation;
+    let key = import_key();
+    let wire = import_at_core(&key, 0);
+    let newer = import_at_core(&key, 1);
+    let mut guard = AeroGuard::new("EDGE-A", &public(&key)).unwrap();
+    assert_eq!(guard.confirmation(&wire), None, "nothing held yet");
+    guard.apply(&wire, SystemTime::now()).result.unwrap();
+    assert_eq!(
+        guard.confirmation(&wire),
+        Some(confirmation("EDGE-A", &wire))
+    );
+    assert!(
+        guard.apply(&wire, SystemTime::now()).result.is_err(),
+        "a resend is not newer"
+    );
+    assert_eq!(
+        guard.confirmation(&wire),
+        Some(confirmation("EDGE-A", &wire)),
+        "and still confirmed"
+    );
+    assert_eq!(guard.confirmation(&newer), None, "not held");
+    let mut tampered = wire.clone();
+    let i = tampered.len() / 3;
+    tampered[i] = if tampered[i] == b'0' { b'1' } else { b'0' };
+    assert_eq!(guard.confirmation(&tampered), None);
+}

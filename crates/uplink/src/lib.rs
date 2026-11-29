@@ -24,6 +24,10 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// The key store shared between the parts of one node that use it (one PKCS#11 login per
+/// process), as the edge already shares it between N-4 sealing and the N-5 buffer.
+pub type SharedStore = Arc<Mutex<KeyStore>>;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -112,6 +116,15 @@ impl std::fmt::Display for UplinkError {
 
 impl std::error::Error for UplinkError {}
 
+/// Plain text is never offered: anything but `tls://` is refused before a socket opens.
+fn checked(cfg: &BusConfig) -> Result<(), UplinkError> {
+    if cfg.url.starts_with("tls://") {
+        Ok(())
+    } else {
+        Err(UplinkError::Connect(ConfigError::NotTls.to_string()))
+    }
+}
+
 fn runtime() -> Result<tokio::runtime::Runtime, UplinkError> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -130,6 +143,7 @@ pub struct Sender {
 impl Sender {
     /// Connects over mTLS (one attempt, no plain-text fallback).
     pub fn connect(cfg: &BusConfig, edge_id: &str) -> Result<Self, UplinkError> {
+        checked(cfg)?;
         let rt = runtime()?;
         let client = rt
             .block_on(nexus_bus::connect(&cfg.url, &cfg.tls))
@@ -206,7 +220,7 @@ pub struct IntakeCounts {
 pub struct Intake {
     stop: Arc<AtomicBool>,
     counts: Arc<Mutex<IntakeCounts>>,
-    thread: Option<JoinHandle<(KeyStore, Receiver)>>,
+    thread: Option<JoinHandle<Receiver>>,
 }
 
 impl Intake {
@@ -215,7 +229,7 @@ impl Intake {
     /// `security.audit.v1` event.
     pub fn start<T, A>(
         cfg: &BusConfig,
-        store: KeyStore,
+        store: SharedStore,
         receiver: Receiver,
         mut on_track: T,
         mut on_audit: A,
@@ -224,6 +238,7 @@ impl Intake {
         T: FnMut(Value) + Send + 'static,
         A: FnMut(Value) + Send + 'static,
     {
+        checked(cfg)?;
         let rt = runtime()?;
         let (client, mut sub) = rt.block_on(async {
             let client = nexus_bus::connect(&cfg.url, &cfg.tls)
@@ -261,13 +276,15 @@ impl Intake {
                             .unwrap_or_default()
                             .as_millis() as u64;
                         let mut audit = None;
+                        let guard = store.lock().unwrap_or_else(|p| p.into_inner());
                         let r = receiver.open_from(
-                            &store,
+                            &guard,
                             msg.subject.as_str(),
                             &msg.payload,
                             now,
                             &mut |e| audit = Some(e),
                         );
+                        drop(guard);
                         {
                             let mut c = counts2.lock().unwrap_or_else(|p| p.into_inner());
                             c.received += 1;
@@ -282,7 +299,7 @@ impl Intake {
                         }
                     }
                 });
-                (store, receiver)
+                receiver
             })
             .map_err(|e| UplinkError::Subscribe(e.to_string()))?;
         Ok(Self {
@@ -300,8 +317,8 @@ impl Intake {
             .clone()
     }
 
-    /// Stops the loop and hands back the key store and receiver (with its per-reason counts).
-    pub fn stop(mut self) -> (KeyStore, Receiver) {
+    /// Stops the loop and hands back the receiver (with its per-reason counts).
+    pub fn stop(mut self) -> Receiver {
         self.stop.store(true, Ordering::Relaxed);
         self.thread
             .take()

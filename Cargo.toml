@@ -30,6 +30,7 @@ members = [
     "crates/node-mode",
     "crates/model-governance",
     "crates/health-sim",
+    "crates/health-forecast",
     "services/edge",
     "services/core",
     "services/signin-gateway",

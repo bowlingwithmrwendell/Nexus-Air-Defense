@@ -1,0 +1,15 @@
+[package]
+name = "nexus-health-forecast"
+description = "PM-6: FR-2.2 health inference at the core (core-health-forecast weights, digest-checked) feeding the blueprint 4.3 failover gate."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexus-model-governance = { path = "../model-governance" }
+serde_json.workspace = true
+sha2 = "0.10"
+
+[dev-dependencies]
+nexus-health-sim = { path = "../health-sim" }

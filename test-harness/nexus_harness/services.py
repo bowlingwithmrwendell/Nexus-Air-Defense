@@ -236,7 +236,7 @@ class ServicesTarget(Target):
                  edge_env: dict[str, str] | None = None, keystore: bool = False,
                  cluster: bool = False, mode: str = "TRAINING", core_mode: str | None = None,
                  mode_files: dict[str, bytes | None] | None = None,
-                 mode_signing_key: Any = None) -> None:
+                 mode_signing_key: Any = None, core_env: dict[str, str] | None = None) -> None:
         if tracks is not None:
             raise Unsupported("track load injection")
         # N-4: only a test that asks gets the key store settings, passed explicitly to the edge
@@ -259,6 +259,7 @@ class ServicesTarget(Target):
         self.log = EventLog()
         self._bin_dir = bin_dir
         self._edge_env = dict(edge_env or {})
+        self._core_env = dict(core_env or {})  # PM-6: e.g. the approved health model
         # OP-1: signed mode configurations (a test may replace either file, or leave it out).
         self._mode_dir = tempfile.mkdtemp(prefix="nad-mode-")
         self.mode_key = mode_signing_key or mode_key()
@@ -294,7 +295,7 @@ class ServicesTarget(Target):
     def _start(self, name: str, binary: str | None = None) -> None:
         edge = (binary or name) == "nexus-edge"
         env = {**self._ks_env, **self._mode_env["nexus-edge" if edge else "nexus-core"],
-               **(self._edge_env if edge else {})}
+               **(self._edge_env if edge else self._core_env)}
         ch = _Channel(self._bin_dir / (binary or name), env or None)
         self.services[name] = ch
         hello = ch.call("hello")
@@ -773,6 +774,14 @@ class ServicesTarget(Target):
 
     def health_outbox(self) -> dict:
         return self._need("nexus-edge", "health_report").call("health_outbox")
+
+    def core_audit_log(self) -> list[dict]:
+        """The core's audit entries (kept in memory until it has its own security log)."""
+        return self.services["nexus-core"].call("audit_log")["entries"]
+
+    def core_health_predictions(self) -> dict:
+        """PM-6: the core's model (name, version, digest) and every gate evaluation it logged."""
+        return self.services["nexus-core"].call("health_predictions")
 
     def core_receive_health(self, message: dict | str, know: str | None = None) -> dict:
         ch = self._need("nexus-core", "health_receive")

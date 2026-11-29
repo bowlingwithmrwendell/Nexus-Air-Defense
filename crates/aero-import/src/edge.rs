@@ -230,6 +230,15 @@ impl AeroGuard {
         }
     }
 
+    /// WIRE-2: the confirmation for `wire` if this edge holds exactly that bundle, whether it
+    /// was just applied or already held (a resend of the held bundle is refused as not newer,
+    /// but must still be confirmed, or the core would resend it until it gives up).
+    pub fn confirmation(&self, wire: &[u8]) -> Option<Vec<u8>> {
+        let held = self.held.as_ref()?;
+        (held.bundle_sha256 == bundle_digest(wire))
+            .then(|| crate::resend::confirmation(&self.edge_node, &held.wire))
+    }
+
     /// What every console should show now. Expired data stays in use with a Caution.
     pub fn status(&self, now: SystemTime) -> AeroStatus {
         match &self.held {

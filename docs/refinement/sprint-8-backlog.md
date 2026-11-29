@@ -43,12 +43,12 @@ Three new sub-features under Feature 3 (#12):
 
 | ID | Story | Blueprint · tests | Dev + Test | Depends on | Ready? |
 |---|---|---|---|---|---|
-| **PM-1** | **Trajectory extrapolation 30–300 s** from the edge tracker's state, with 95% ellipses, at the edge | FR-2.1 | 3 + 2 = **5** | SP-3 decision 1 | after SP-3 decisions |
-| **PM-2** | **Incursion vectors:** predicted ellipses checked against R-4 protected zones; alert through C-3, shown on the console | FR-2.1, FR-4.2 | 3 + 2 = **5** | PM-1 | after SP-3 decisions |
-| **PM-3** | **Seeded manoeuvre scenarios;** trajectory error measured at 30 / 60 / 120 / 300 s and kept as evidence | FR-2.1, G-5 | 2 + 1 = **3** | — | after SP-3 decision 4 |
+| **PM-1** | **Trajectory extrapolation 30–300 s** from the edge tracker's state, with 95% ellipses, at the edge | FR-2.1 | 3 + 2 = **5** | SP-3 decision 1 | yes |
+| **PM-2** | **Incursion vectors:** predicted ellipses checked against R-4 protected zones; alert through C-3, shown on the console | FR-2.1, FR-4.2 | 3 + 2 = **5** | PM-1 | yes |
+| **PM-3** | **Seeded manoeuvre scenarios;** trajectory error measured at 30 / 60 / 120 / 300 s and kept as evidence | FR-2.1, G-5 | 2 + 1 = **3** | — | yes |
 | **PM-4** | **Seeded node-degradation generator** for `system.health.v2` (synthetic only) | FR-2.2, G-4 | 2 + 1 = **3** | — | yes |
-| **PM-5** | **Offline training** (logistic regression) with calibration and held-out evaluation; signed weight file; model card | FR-2.2, G-5 | 3 + 2 = **5** | PM-4, SP-3 decision 3 | after SP-3 decisions |
-| **PM-6** | **Health inference at the core:** `predicted_failure_probability_1h` filled, `FailoverGate` wired, explanation on the console | FR-2.2, 4.3 · TC-4.3-03, TC-4.3-04 | 3 + 2 = **5** | PM-5 | after SP-3 decisions |
+| **PM-5** | **Offline training** in Python with scikit-learn (logistic regression) with calibration and held-out evaluation; signed weight file; model card | FR-2.2, G-5 | 3 + 2 = **5** | PM-4 | yes |
+| **PM-6** | **Health inference at the core:** `predicted_failure_probability_1h` filled, `FailoverGate` wired, explanation on the console | FR-2.2, 4.3 · TC-4.3-03, TC-4.3-04 | 3 + 2 = **5** | PM-5 | yes |
 | **SP-4** | **Spike: core state store and region-to-region replication.** RPO 0 needs a write acknowledged in both regions. Options: NATS JetStream clustered streams (already ADR-002), an embedded Raft library, or a replicated database. Measures commit latency against the 50 ms degraded rule | 4.3 · TC-4.3-02, TC-4.3-07 | 2 + 1 = **3** | — | yes |
 | **CORE-1** | **Core state with no lost writes:** three consensus nodes per region; every acknowledged track and audit write survives the loss of the active core; quorum loss stops writes safely with a P1 | 4.3 · TC-4.3-02, TC-4.3-07 | 5 + 3 = **8** | SP-4 | after SP-4 |
 | **CORE-2** | **Degraded-core rule:** a node lost > 5 s or write-commit latency > 50 ms for 10 s marks the core DEGRADED (Caution); exact boundaries tested | 4.3 · TC-4.3-05 | 3 + 2 = **5** | CORE-1 | after SP-4 |
@@ -87,7 +87,7 @@ Sprint 8 runs **Dec 13 – Dec 26**. CORR-1, CORE-6 and G-6 (16 points) move to 
 | | Points | Ready? |
 |---|---|---|
 | Sprint 7 (committed) | 48 | yes |
-| Sprint 8 (proposed) | 29 | **yes** (SP-3 decisions answered 2026-11-29; PM-5's training tool being confirmed) |
+| Sprint 8 (proposed) | 29 | **yes** (SP-3 decisions answered 2026-11-29) |
 | Sprint 9 candidates ready now (CORR-1, CORE-6, G-6) | 16 | yes |
 | Sprint 9 Feature 3 candidates (CORE-1 … CORE-5) | 31 | after SP-4 |
 | **Refined and ready** | **93** (48 + 29 + 16) | meets the ~85-point (two-sprint) rule |
@@ -106,7 +106,7 @@ Not in this forecast: Features 2 and 4 still have open sub-features (#199, #200,
 
 ## Open questions for the Product Owner
 
-1. **SP-3 decisions (#328) — answered 2026-11-29:** method A for trajectories, logistic regression for health, and the section 3 measures as the acceptance bar are all approved. Training tool: "all apply"; which tool PM-5 uses is being confirmed. PM-1, PM-2, PM-3 and PM-6 are ready now.
+1. **SP-3 decisions (#328) — answered 2026-11-29:** method A for trajectories, logistic regression for health, and the section 3 measures as the acceptance bar are all approved. Training tool: Python with scikit-learn first, offline; the product reads the signed weights in Rust; Rust with `linfa` later only if wanted. All six PM stories are ready.
 2. **Region-to-region RPO 0:** blueprint 4.3 says "synchronous Raft consensus across core state stores". Across regions, that adds the link's round trip to every write. SP-4 will measure it. Is a write that waits for the second region acceptable, or should RPO 0 apply within a region only?
 3. ~~Christmas capacity~~ **Answered:** 7 working days; Sprint 8 resized to 29 points.
 4. ~~E-4 and E-5 splits~~ **Answered:** E-4 only (5 + 3).

@@ -38,9 +38,18 @@ pub const PREDICT_Q: [f64; 2] = [
     crate::ACCEL_SIGMA * crate::ACCEL_SIGMA,
     crate::MANEUVER_ACCEL_SIGMA * crate::MANEUVER_ACCEL_SIGMA,
 ];
+/// PM-7 (version 1.1.0): a track turning at least this fast (degrees per second) is predicted
+/// along its arc, not a straight line.
+pub const TURN_PREDICT_MIN_DPS: f64 = 0.5;
+/// PM-7: the turn is assumed to go on for at most this long, then the flight is straight
+/// (tuned on PM-3 development seeds: 30, 60, 90, 120, 180, 300 s tried).
+pub const TURN_MAX_S: f64 = 120.0;
+/// PM-7: both motion models follow the arc (true) or only the manoeuvre model (false). Only
+/// the manoeuvre model, measured: it keeps straight flight as it was (PM-3 development seeds).
+pub const ARC_BOTH: bool = false;
 /// Model name and version for the G-5 registry.
 pub const MODEL: &str = "edge-trajectory-extrapolation";
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "1.1.0";
 
 /// The model's constants as canonical text. Its SHA-256 is the model card's `artifact_sha256`.
 pub fn parameters_json() -> String {
@@ -53,6 +62,12 @@ pub fn parameters_json() -> String {
         "min_hits": MIN_HITS,
         "stale_ms": STALE_MS,
         "predict_q_nm2_s3": PREDICT_Q,
+        "turn_predict_min_dps": TURN_PREDICT_MIN_DPS,
+        "turn_max_s": TURN_MAX_S,
+        "arc_both": ARC_BOTH,
+        "turn_sample_ms": crate::TURN_SAMPLE_MS,
+        "turn_smoothing": crate::TURN_SMOOTHING,
+        "turn_min_kt": crate::TURN_MIN_KT,
     })
     .to_string()
 }
@@ -96,9 +111,23 @@ impl NoPrediction {
     }
 }
 
-/// One model flown ahead `t` seconds with continuous white-acceleration noise `q`.
-fn fly(m: &Model, t: f64, q: f64) -> Model {
-    let x = [m.x[0] + t * m.x[2], m.x[1] + t * m.x[3], m.x[2], m.x[3]];
+/// One model flown ahead `t` seconds with continuous white-acceleration noise `q`, turning at
+/// `omega_dps` (positive right) for the first `turn_s` seconds, then straight.
+fn fly(m: &Model, t: f64, q: f64, omega_dps: f64, turn_s: f64) -> Model {
+    let (ve, vn) = (m.x[2], m.x[3]);
+    let x = if omega_dps.abs() < 1e-9 || turn_s <= 0.0 {
+        [m.x[0] + t * ve, m.x[1] + t * vn, ve, vn]
+    } else {
+        let w = omega_dps.to_radians();
+        let tau = t.min(turn_s);
+        let (s, c) = ((w * tau).sin(), (w * tau).cos());
+        // Velocity turned clockwise by w·tau (heading grows when turning right).
+        let (ve2, vn2) = (ve * c + vn * s, -ve * s + vn * c);
+        let de = ve * s / w + vn * (1.0 - c) / w;
+        let dn = -ve * (1.0 - c) / w + vn * s / w;
+        let rest = t - tau;
+        [m.x[0] + de + rest * ve2, m.x[1] + dn + rest * vn2, ve2, vn2]
+    };
     let f: M4 = [
         [1.0, 0.0, t, 0.0],
         [0.0, 1.0, 0.0, t],
@@ -141,9 +170,20 @@ pub fn ellipse(cov: [[f64; 2]; 2]) -> (f64, f64, f64) {
 
 fn predict_track(tr: &Tracker, t: &Track, now_ms: u64, horizon_s: u32) -> Predicted {
     let ahead_s = now_ms.saturating_sub(t.last_ms) as f64 / 1000.0 + horizon_s as f64;
+    let omega = if t.turn_rate_dps.abs() >= TURN_PREDICT_MIN_DPS {
+        t.turn_rate_dps
+    } else {
+        0.0
+    };
     let flown = [
-        fly(&t.models[0], ahead_s, PREDICT_Q[0]),
-        fly(&t.models[1], ahead_s, PREDICT_Q[1]),
+        fly(
+            &t.models[0],
+            ahead_s,
+            PREDICT_Q[0],
+            if ARC_BOTH { omega } else { 0.0 },
+            TURN_MAX_S,
+        ),
+        fly(&t.models[1], ahead_s, PREDICT_Q[1], omega, TURN_MAX_S),
     ];
     let c = crate::combine(&flown, t.mode);
     let cov = [[c.p[0][0], c.p[0][1]], [c.p[1][0], c.p[1][1]]];

@@ -346,8 +346,9 @@ fn turn_sample(t: &mut Track, now_ms: u64) {
     }
 }
 
-/// PM-7: turn-rate samples are at least this far apart.
-pub const TURN_SAMPLE_MS: u64 = 3_000;
+/// PM-7: turn-rate samples are at least this far apart (tuned on PM-3 development seeds and a
+/// standard-rate turn: 3, 4, 8 and 12 s tried; 8 s halves the spread at the same coverage).
+pub const TURN_SAMPLE_MS: u64 = 8_000;
 /// PM-7: weight of the newest turn-rate sample.
 pub const TURN_SMOOTHING: f64 = 0.5;
 /// PM-7: below this speed no turn rate is estimated.

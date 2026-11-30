@@ -92,10 +92,11 @@ fn held_out_flights_entering_class_b_are_warned_and_false_alarms_are_few() {
         "{warned_30}/{entries} warned 30 s ahead"
     );
     assert!(median >= 60, "median warning {median} s");
-    // Version 1.0.0 cannot see a turn coming (PM-3): an aircraft heading in that then turns
+    // Prediction 1.1.0 (PM-7) follows a turn in progress but still cannot see one coming: an
+    // aircraft heading in that then turns
     // away still got its Caution. That is most of these; steady flights must have none.
     assert!(
-        false_alarms as f64 / alerted.max(1) as f64 <= 0.45,
+        false_alarms as f64 / alerted.max(1) as f64 <= 0.40,
         "{false_alarms}/{alerted} without an entry"
     );
     let steady: Vec<u64> = HELD_OUT

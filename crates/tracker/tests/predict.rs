@@ -264,7 +264,7 @@ fn the_model_card_digest_is_the_digest_of_the_running_constants() {
     ))
     .unwrap();
     let card = cards
-        .split("## Model card: edge-trajectory-extrapolation 1.0.0")
+        .split("## Model card: edge-trajectory-extrapolation 1.1.0")
         .nth(1)
         .unwrap_or_else(|| panic!("no card; its digest would be {digest}"));
     assert!(card.contains(&digest), "card digest must be {digest}");
@@ -272,4 +272,85 @@ fn the_model_card_digest_is_the_digest_of_the_running_constants() {
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A standard-rate turn (3°/s right) at 250 kt; returns the tracker, track id, last report time
+/// and the true path.
+fn turning(seed: u64) -> (Tracker, u32, u64, Vec<(f64, f64)>) {
+    let mut tr = Tracker::new(SITE.0, SITE.1, EDGE);
+    let mut noise = Noise(seed * 31 + 5);
+    let v = 250.0 / 3600.0;
+    let (mut e, mut n, mut hdg) = (-10.0f64, 20.0f64, 90.0f64);
+    let mut path = Vec::new();
+    for s in 0..=400u64 {
+        path.push((e, n));
+        if s >= 60 {
+            hdg += 3.0;
+        }
+        e += v * hdg.to_radians().sin();
+        n += v * hdg.to_radians().cos();
+    }
+    let mut id = 0;
+    let last = 120u64;
+    for k in 0..=(last / 4) {
+        let t = k * 4;
+        let (me, mn) = noisy(&mut noise, path[t as usize].0, path[t as usize].1);
+        id = tr.update(&radar(me, mn, t * 1000)).track_id();
+    }
+    (tr, id, last * 1000, path)
+}
+
+#[test]
+fn a_standard_rate_turn_is_measured_at_about_3_degrees_a_second() {
+    for seed in 1..=20 {
+        let (tr, id, _, _) = turning(seed);
+        let rate = tr.track(id).unwrap().turn_rate_dps;
+        assert!((1.8..=4.2).contains(&rate), "seed {seed}: {rate:.2}°/s");
+    }
+    let (st, sid, _, _) = straight(4, 300.0, 45.0, 40);
+    assert!(
+        st.track(sid).unwrap().turn_rate_dps.abs() < 0.5,
+        "straight flight is not turning"
+    );
+}
+
+#[test]
+fn a_turning_track_is_predicted_along_its_arc() {
+    // PM-7: 30 s ahead in the middle of a turn, the prediction must beat a straight line from
+    // the same state, and the truth must be inside its ellipse on most seeds.
+    let (mut beat, mut inside) = (0, 0);
+    for seed in 1..=40 {
+        let (tr, id, last, path) = turning(seed);
+        let p = tr.predict(id, last, 30).unwrap();
+        let t = tr.track(id).unwrap();
+        let (se, sn) = (t.x[0] + 30.0 * t.x[2], t.x[1] + 30.0 * t.x[3]);
+        let (te, tn) = path[(last / 1000 + 30) as usize];
+        let err = ((te - p.east_nm).powi(2) + (tn - p.north_nm).powi(2)).sqrt();
+        let straight_err = ((te - se).powi(2) + (tn - sn).powi(2)).sqrt();
+        beat += (err < straight_err) as u32;
+        let d = [te - p.east_nm, tn - p.north_nm];
+        let c = p.cov;
+        let det = c[0][0] * c[1][1] - c[0][1] * c[1][0];
+        let m2 =
+            (c[1][1] * d[0] * d[0] - 2.0 * c[0][1] * d[0] * d[1] + c[0][0] * d[1] * d[1]) / det;
+        inside += (m2 <= ELLIPSE_CHI2_95) as u32;
+    }
+    assert!(beat >= 36, "beat a straight line on {beat} of 40");
+    assert!(inside >= 34, "inside the ellipse on {inside} of 40");
+}
+
+#[test]
+#[ignore]
+fn turn_rate_spread() {
+    let mut v: Vec<f64> = (1..=60)
+        .map(|s| {
+            let (tr, id, _, _) = turning(s);
+            tr.track(id).unwrap().turn_rate_dps
+        })
+        .collect();
+    v.sort_by(f64::total_cmp);
+    eprintln!(
+        "SPREAD min {:.2} p10 {:.2} med {:.2} p90 {:.2} max {:.2}",
+        v[0], v[6], v[30], v[54], v[59]
+    );
 }

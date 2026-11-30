@@ -62,6 +62,9 @@ struct Shared {
     peer_beats: Vec<(u64, Role)>,
     /// A request to read every stored id back (checks), and its answer.
     read_requested: bool,
+    /// The pair is ready: this core is active, or it has seen the other core holding the
+    /// lease (its start-up grace is over).
+    ready: bool,
     stored: Option<Result<Vec<String>, String>>,
     stop: bool,
 }
@@ -114,6 +117,12 @@ impl Node {
 
     pub fn now_ms(&self) -> u64 {
         now_ms(self.origin)
+    }
+
+    /// True once this core is active or has seen the other core holding the lease. Before
+    /// that, a loss of the other core's site is noticed only after the store's election.
+    pub fn ready(&self) -> bool {
+        self.shared.lock().unwrap().ready
     }
 
     /// The node's role (None until it has connected).
@@ -392,6 +401,10 @@ where
                     fo.end_startup_grace(now);
                 }
             }
+        }
+        {
+            let mut g = sh.lock().unwrap();
+            g.ready = fo.role() != Role::Standby || !fo.in_startup_grace(now);
         }
         let acts = fo.on(Event::Tick { at_ms: now });
         apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);

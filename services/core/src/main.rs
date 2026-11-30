@@ -209,9 +209,11 @@ fn run_harness() -> ExitCode {
                     Ok(json!({}))
                 }
                 "failover_status" => match &self.failover {
-                    Some(n) => Ok(json!({"role": n.role().map(|r| r.as_str()),
+                    Some(n) => Ok(
+                        json!({"role": n.role().map(|r| r.as_str()), "ready": n.ready(),
                                          "pending": n.pending(), "acked": n.acked().len(),
-                                         "now_ms": n.now_ms()})),
+                                         "now_ms": n.now_ms()}),
+                    ),
                     None => Err("failover not started".into()),
                 },
                 // Queues n writes and waits (up to wait_ms) until each is acknowledged or a

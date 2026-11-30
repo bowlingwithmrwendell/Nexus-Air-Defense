@@ -499,7 +499,8 @@ class ServicesTarget(Target):
         deadline = time.monotonic() + 30.0
         while True:
             roles = {c: self._core_role(c) for c in self.CORES}
-            if roles == {"CORE-A": "ACTIVE", "CORE-B": "STANDBY"}:
+            ready = all(self._core(c).call("failover_status")["ready"] for c in self.CORES)
+            if roles == {"CORE-A": "ACTIVE", "CORE-B": "STANDBY"} and ready:
                 break
             if time.monotonic() > deadline:
                 raise ServiceError(f"core pair did not settle: {roles}")

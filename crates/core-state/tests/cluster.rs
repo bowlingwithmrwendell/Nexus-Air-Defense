@@ -661,7 +661,7 @@ async fn a_full_site_outage_moves_service_and_sessions_and_loses_no_write() {
     let mut a = node("CORE-A", "CORE-B", true, urls(0));
     let b = node("CORE-B", "CORE-A", false, urls(1));
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !(a.role() == Some(Role::Active) && b.role() == Some(Role::Standby)) {
+    while !(a.role() == Some(Role::Active) && b.role() == Some(Role::Standby) && b.ready()) {
         assert!(Instant::now() < deadline, "{:?} {:?}", a.role(), b.role());
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -777,7 +777,8 @@ async fn wait_roles(
     within: Duration,
 ) {
     let deadline = Instant::now() + within;
-    while !(a.role() == Some(ra) && b.role() == Some(rb)) {
+    // Both in the wanted roles and ready (each has seen the other core's lease).
+    while !(a.role() == Some(ra) && b.role() == Some(rb) && a.ready() && b.ready()) {
         assert!(
             Instant::now() < deadline,
             "roles {:?} {:?}, wanted {ra:?} {rb:?}",

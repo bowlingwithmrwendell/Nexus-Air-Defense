@@ -354,3 +354,20 @@ fn turn_rate_spread() {
         v[0], v[6], v[30], v[54], v[59]
     );
 }
+
+#[test]
+fn a_hovering_or_fixed_target_is_not_given_a_turn_rate() {
+    // Radar noise around a fixed point: the filtered velocity is tiny and its heading jumps
+    // about. PM-7 must not read that as a turn.
+    for seed in 1..=20 {
+        let mut tr = Tracker::new(SITE.0, SITE.1, EDGE);
+        let mut noise = Noise(seed * 101 + 3);
+        let mut id = 0;
+        for k in 0..60u64 {
+            let (me, mn) = noisy(&mut noise, 8.0, 12.0);
+            id = tr.update(&radar(me, mn, k * SCAN_MS)).track_id();
+        }
+        let rate = tr.track(id).unwrap().turn_rate_dps;
+        assert!(rate.abs() < 0.5, "seed {seed}: {rate:.2}°/s");
+    }
+}

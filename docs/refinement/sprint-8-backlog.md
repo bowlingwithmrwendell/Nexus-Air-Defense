@@ -49,6 +49,7 @@ Three new sub-features under Feature 3 (#12):
 | **PM-4** | **Seeded node-degradation generator** for `system.health.v2` (synthetic only) | FR-2.2, G-4 | 2 + 1 = **3** | — | yes |
 | **PM-5** | **Offline training** in Python with scikit-learn (logistic regression) with calibration and held-out evaluation; signed weight file; model card | FR-2.2, G-5 | 3 + 2 = **5** | PM-4 | yes |
 | **PM-6** | **Health inference at the core:** `predicted_failure_probability_1h` filled, `FailoverGate` wired, explanation on the console | FR-2.2, 4.3 · TC-4.3-03, TC-4.3-04 | 3 + 2 = **5** | PM-5 | yes |
+| **PM-7** | **Turning-flight prediction:** a constant-turn-rate model alongside the straight-line one, so a track already in a turn is predicted along its arc; re-measured on PM-3's held-out flights, then PM-2 re-checked (Product Owner, 2026-11-29: PM-3 option 2, after option 1) | FR-2.1 · PM-3 evidence | 3 + 2 = **5** | PM-2, PM-3 | yes |
 | **SP-4** | **Spike: core state store and region-to-region replication.** RPO 0 needs a write acknowledged in both regions. Options: NATS JetStream clustered streams (already ADR-002), an embedded Raft library, or a replicated database. Measures commit latency against the 50 ms degraded rule | 4.3 · TC-4.3-02, TC-4.3-07 | 2 + 1 = **3** | — | yes |
 | **CORE-1** | **Core state with no lost writes:** three consensus nodes per region; every acknowledged track and audit write survives the loss of the active core; quorum loss stops writes safely with a P1 | 4.3 · TC-4.3-02, TC-4.3-07 | 5 + 3 = **8** | SP-4 | after SP-4 |
 | **CORE-2** | **Degraded-core rule:** a node lost > 5 s or write-commit latency > 50 ms for 10 s marks the core DEGRADED (Caution); exact boundaries tested | 4.3 · TC-4.3-05 | 3 + 2 = **5** | CORE-1 | after SP-4 |
@@ -57,9 +58,9 @@ Three new sub-features under Feature 3 (#12):
 | **CORE-5** | **Controlled failback:** the primary resyncs before taking traffic; operator approves; logged | 4.3 · TC-4.3-08 | 3 + 2 = **5** | CORE-3 | after SP-4 |
 | **CORR-1** | **One system track per aircraft across edges:** where edge coverage overlaps, the core joins their tracks into one; duplicates and swaps counted | 2.2, FR-1.2 | 5 + 3 = **8** | SC-2 | yes |
 | **CORE-6** | **NO COVERAGE on dual edge loss:** when no neighbour takes a lost site's feeds in time, the core marks the sector NO COVERAGE on every console within 1 s, shows its last tracks as stale, Warning/Critical alert, P1 | 4.5 | 3 + 2 = **5** | SC-2, C-3 | yes |
-| | **Feature 3 total** | | **73** | | |
+| | **Feature 3 total** (with PM-7) | | **78** | | |
 | **G-6** | NIST AI RMF and DoD Responsible AI mapping (#57) | G-1 | 1 + 2 = **3** | G-5 | yes |
-| | **All proposed** | | **76** | | |
+| | **All proposed** | | **81** | | |
 
 Neighbour re-homing itself (4.5, edge side) stays with Feature 2.
 
@@ -80,7 +81,7 @@ Neighbour re-homing itself (4.5, edge side) stays with Feature 2.
 
 Sprint 8 runs **Dec 13 – Dec 26**. CORR-1, CORE-6 and G-6 (16 points) move to Sprint 9.
 
-**Sprint 9 (Dec 27 – Jan 9), 10 working days assumed:** CORR-1, CORE-6, G-6 (16), then CORE-1, CORE-2, CORE-3 (21) once SP-4 answers = **37 points**. CORE-4 and CORE-5 (10) go to Sprint 10.
+**Sprint 9 (Dec 27 – Jan 9), 10 working days assumed:** PM-7 (5), CORR-1, CORE-6, G-6 (16), then CORE-1, CORE-2 (13) once SP-4 answers = **34 points**. CORE-3, CORE-4, CORE-5 (18) go to Sprint 10.
 
 ## Backlog health after this refinement
 
@@ -88,9 +89,9 @@ Sprint 8 runs **Dec 13 – Dec 26**. CORR-1, CORE-6 and G-6 (16 points) move to 
 |---|---|---|
 | Sprint 7 (committed) | 48 | yes |
 | Sprint 8 (proposed) | 29 | **yes** (SP-3 decisions answered 2026-11-29) |
-| Sprint 9 candidates ready now (CORR-1, CORE-6, G-6) | 16 | yes |
+| Sprint 9 candidates ready now (PM-7, CORR-1, CORE-6, G-6) | 21 | yes |
 | Sprint 9 Feature 3 candidates (CORE-1 … CORE-5) | 31 | after SP-4 |
-| **Refined and ready** | **93** (48 + 29 + 16) | meets the ~85-point (two-sprint) rule |
+| **Refined and ready** | **98** (48 + 29 + 21) | meets the ~85-point (two-sprint) rule |
 
 ## Delivery forecast
 

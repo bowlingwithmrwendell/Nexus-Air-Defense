@@ -502,7 +502,7 @@ class ServicesTarget(Target):
             ready = all(self._core(c).call("failover_status")["ready"] for c in self.CORES)
             # Core A is the primary, but if it is slow to start, core B takes the lease after
             # its 10 s grace: either way, one core active and the other standing by.
-            if sorted(roles.values()) == ["ACTIVE", "STANDBY"] and ready:
+            if sorted(str(r) for r in roles.values()) == ["ACTIVE", "STANDBY"] and ready:
                 break
             if time.monotonic() > deadline:
                 raise ServiceError(f"core pair did not settle: {roles}")

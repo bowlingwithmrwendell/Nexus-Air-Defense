@@ -1,0 +1,416 @@
+//! CORE-1 against a real three-server JetStream cluster (local, plain listeners: these tests are
+//! about Raft and confirmation; mutual TLS is covered by E-3). Synthetic records only (G-4).
+//!
+//! TC-4.3-02 Zero data loss: every acknowledged write exists after the active node is lost.
+//! TC-4.3-07 Quorum loss: writes stop safely, a P1 is raised, nothing diverges.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nexus_bus::async_nats::{self, ServerAddr};
+use nexus_core_state::{config, Store, WriteError, REPLICAS, STREAM};
+use serde_json::Value;
+
+fn server_binary() -> Option<PathBuf> {
+    let bin = std::env::var_os("NATS_SERVER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nats-server"));
+    let ok = Command::new(&bin)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        return Some(bin);
+    }
+    if std::env::var_os("CI").is_some() {
+        panic!("CI must run the CORE-1 tests: nats-server not found");
+    }
+    eprintln!("skipping CORE-1 cluster test locally: nats-server not installed");
+    None
+}
+
+struct Cluster {
+    bin: PathBuf,
+    dir: PathBuf,
+    names: Vec<String>,
+    ports: Vec<u16>,
+    confs: Vec<PathBuf>,
+    nodes: Vec<Option<Child>>,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        for n in self.nodes.iter_mut().flatten() {
+            let _ = n.kill();
+            let _ = n.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Cluster {
+    fn start(bin: PathBuf) -> Cluster {
+        let tag = nexus_test_net::unique_name("core1");
+        let dir = std::env::temp_dir().join(format!("nad-core1-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ports: Vec<u16> = (0..3).map(|_| nexus_test_net::free_port()).collect();
+        let routes: Vec<u16> = (0..3).map(|_| nexus_test_net::free_port()).collect();
+        let names: Vec<String> = (0..3).map(|i| format!("{tag}-n{i}")).collect();
+        let mut confs = Vec::new();
+        for i in 0..3 {
+            let others: Vec<String> = (0..3)
+                .filter(|j| *j != i)
+                .map(|j| format!("\"nats-route://127.0.0.1:{}\"", routes[j]))
+                .collect();
+            let conf = format!(
+                "server_name: {}\nlisten: 127.0.0.1:{}\njetstream {{ store_dir: \"{}\" }}\n\
+                 cluster {{ name: {tag}, listen: 127.0.0.1:{}, routes: [{}] }}\n",
+                names[i],
+                ports[i],
+                dir.join(format!("js{i}")).display(),
+                routes[i],
+                others.join(", ")
+            );
+            let p = dir.join(format!("n{i}.conf"));
+            std::fs::write(&p, conf).unwrap();
+            confs.push(p);
+        }
+        let mut c = Cluster {
+            bin,
+            dir,
+            names,
+            ports,
+            confs,
+            nodes: vec![None, None, None],
+        };
+        for i in 0..3 {
+            c.up(i);
+        }
+        c
+    }
+
+    fn up(&mut self, i: usize) {
+        let mut child = Command::new(&self.bin)
+            .arg("-c")
+            .arg(&self.confs[i])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start nats-server");
+        if let Err(e) = nexus_test_net::wait_nats(
+            &mut child,
+            self.ports[i],
+            &self.names[i],
+            Duration::from_secs(10),
+        ) {
+            let _ = child.kill();
+            panic!("nats-server {i} did not start: {e:?}");
+        }
+        self.nodes[i] = Some(child);
+    }
+
+    fn down(&mut self, i: usize) {
+        if let Some(mut n) = self.nodes[i].take() {
+            let _ = n.kill();
+            let _ = n.wait();
+        }
+    }
+
+    fn index_of(&self, name: &str) -> usize {
+        self.names
+            .iter()
+            .position(|n| n == name)
+            .expect("known server")
+    }
+
+    async fn client(&self) -> async_nats::Client {
+        let addrs: Vec<ServerAddr> = self
+            .ports
+            .iter()
+            .map(|p| format!("127.0.0.1:{p}").parse().unwrap())
+            .collect();
+        async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect(addrs)
+            .await
+            .unwrap()
+    }
+}
+
+type Alarms = Arc<Mutex<Vec<Value>>>;
+
+/// Opens the store once the cluster has elected its JetStream leader (a few seconds).
+async fn open(c: &Cluster) -> (Store, Alarms) {
+    let alarms: Alarms = Arc::new(Mutex::new(Vec::new()));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let a = alarms.clone();
+        match Store::open(c.client().await, move |e| a.lock().unwrap().push(e)).await {
+            Ok(s) => return (s, alarms),
+            Err(e) if Instant::now() < deadline => {
+                let _ = e;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => panic!("store did not open: {e}"),
+        }
+    }
+}
+
+fn ids(records: &[nexus_core_state::Record]) -> Vec<String> {
+    records.iter().filter_map(|r| r.id.clone()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stream_has_three_replicas_on_file_storage() {
+    let Some(bin) = server_binary() else { return };
+    let c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await;
+    let cfg = config();
+    assert_eq!((cfg.name.as_str(), cfg.num_replicas), (STREAM, REPLICAS));
+    assert_eq!(
+        cfg.storage,
+        async_nats::jetstream::stream::StorageType::File
+    );
+    let (leader, replicas) = s.cluster().await.unwrap();
+    assert!(leader.is_some());
+    assert_eq!(replicas, 3);
+    assert!(matches!(
+        s.write("track", "bad key", "x", b"{}".to_vec()).await,
+        Err(WriteError::BadName(_))
+    ));
+}
+
+/// TC-4.3-02: write continuously, lose the stream's leader mid-write, keep writing.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_acknowledged_write_survives_losing_the_active_node() {
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await;
+    let mut acked = Vec::new();
+    let mut after_loss = 0;
+    let mut stall = Duration::ZERO;
+    for i in 0..300u32 {
+        if i == 100 {
+            let (leader, _) = s.cluster().await.unwrap();
+            let k = c.index_of(&leader.unwrap());
+            c.down(k);
+        }
+        let id = format!("w{i:04}");
+        let body = format!("{{\"track\":\"T{i}\",\"lat\":32.9}}").into_bytes();
+        // As the core does: an unconfirmed write is retried with the same id until confirmed.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let started = Instant::now();
+        loop {
+            match s
+                .write("track", &format!("T{i:04}"), &id, body.clone())
+                .await
+            {
+                Ok(_) => {
+                    stall = stall.max(started.elapsed());
+                    acked.push(id);
+                    if i >= 100 {
+                        after_loss += 1;
+                    }
+                    break;
+                }
+                Err(_) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(200)).await
+                }
+                Err(e) => panic!("write {i} not confirmed within 20 s: {e:?}"),
+            }
+        }
+    }
+    assert_eq!(
+        after_loss, 200,
+        "every write after the loss confirmed, after retries"
+    );
+    eprintln!("CORE1_STALL_MS {}", stall.as_millis());
+    assert!(
+        stall < Duration::from_secs(10),
+        "one write waited {} ms",
+        stall.as_millis()
+    );
+    let stored = ids(&s.read_all().await.unwrap());
+    let unique: BTreeSet<&String> = stored.iter().collect();
+    assert_eq!(unique.len(), stored.len(), "no write stored twice");
+    let missing: Vec<&String> = acked.iter().filter(|a| !unique.contains(a)).collect();
+    assert!(missing.is_empty(), "acknowledged but lost: {missing:?}");
+}
+
+/// TC-4.3-07: lose two of three replicas. Nothing is reported written, one P1, nothing
+/// diverges; with one back, writes resume and retries are stored once.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_majority_writes_stop_safely_and_resume_when_it_returns() {
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, alarms) = open(&c).await;
+    let mut acked: Vec<String> = Vec::new();
+    for i in 0..20u32 {
+        let id = format!("a{i}");
+        s.write("audit", "core", &id, b"{}".to_vec()).await.unwrap();
+        acked.push(id);
+    }
+    // Two servers down: only one left, which cannot be a majority.
+    c.down(0);
+    c.down(1);
+    let mut attempted = Vec::new();
+    for i in 0..3u32 {
+        let id = format!("b{i}");
+        let t0 = Instant::now();
+        let r = s.write("audit", "core", &id, b"{}".to_vec()).await;
+        assert!(matches!(r, Err(WriteError::NotConfirmed(_))), "{r:?}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(4),
+            "a failed write does not hang"
+        );
+        attempted.push(id);
+    }
+    assert!(!s.has_quorum());
+    let p1: Vec<Value> = alarms
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| a["code"] == "CORE_STATE_NO_QUORUM")
+        .cloned()
+        .collect();
+    assert_eq!(p1.len(), 1, "one P1, not one per write");
+    assert_eq!(p1[0]["priority"], "P1");
+
+    // One server back: a majority again. Retry the unconfirmed writes with the same ids.
+    c.up(0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut retried = 0;
+    while retried < attempted.len() {
+        let id = attempted[retried].clone();
+        match s.write("audit", "core", &id, b"{}".to_vec()).await {
+            Ok(_) => {
+                acked.push(id);
+                retried += 1;
+            }
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(500)).await
+            }
+            Err(e) => panic!("writes did not resume: {e:?}"),
+        }
+    }
+    assert!(s.has_quorum());
+    let restored = alarms
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| a["code"] == "CORE_STATE_QUORUM_RESTORED")
+        .count();
+    assert_eq!(restored, 1);
+    let stored = ids(&s.read_all().await.unwrap());
+    let mut count: HashMap<&String, u32> = HashMap::new();
+    for id in &stored {
+        *count.entry(id).or_default() += 1;
+    }
+    assert!(
+        count.values().all(|n| *n == 1),
+        "nothing stored twice: {count:?}"
+    );
+    let known: BTreeSet<&String> = acked.iter().chain(attempted.iter()).collect();
+    assert!(
+        stored.iter().all(|id| known.contains(id)),
+        "nothing unexpected stored"
+    );
+    assert!(
+        acked.iter().all(|id| count.contains_key(id)),
+        "every acknowledged write stored"
+    );
+}
+
+/// Planned maintenance: the leader hands over first, then its server stops. Writes keep
+/// being confirmed well inside the 5 s RTO, and nothing is lost or stored twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planned_hand_over_keeps_writes_inside_the_rto() {
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await;
+    for i in 0..20u32 {
+        s.write("track", "T", &format!("p{i}"), b"{}".to_vec())
+            .await
+            .unwrap();
+    }
+    let (old, _) = s.cluster().await.unwrap();
+    let old = old.unwrap();
+    let t0 = Instant::now();
+    s.step_down().await.unwrap();
+    let mut stall = Duration::ZERO;
+    let mut acked = 20;
+    for i in 20..120u32 {
+        if i == 40 {
+            let k = c.index_of(&old);
+            c.down(k);
+        }
+        let id = format!("p{i}");
+        let started = Instant::now();
+        loop {
+            match s.write("track", "T", &id, b"{}".to_vec()).await {
+                Ok(_) => break,
+                Err(_) if started.elapsed() < Duration::from_secs(20) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                Err(e) => panic!("write {i}: {e:?}"),
+            }
+        }
+        stall = stall.max(started.elapsed());
+        acked += 1;
+    }
+    let (new, _) = s.cluster().await.unwrap();
+    assert_ne!(new.as_deref(), Some(old.as_str()), "leadership moved");
+    eprintln!(
+        "PLANNED_STALL_MS {} (hand-over started {} ms before)",
+        stall.as_millis(),
+        t0.elapsed().as_millis()
+    );
+    assert!(
+        stall < Duration::from_secs(5),
+        "a planned hand-over kept one write waiting {} ms",
+        stall.as_millis()
+    );
+    let stored = ids(&s.read_all().await.unwrap());
+    let unique: BTreeSet<&String> = stored.iter().collect();
+    assert_eq!((unique.len(), stored.len()), (acked, acked));
+}
+
+/// How long writes wait across a leader loss, with the client on a server that stays up (so
+/// only the Raft election counts). Measurement only.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn stall_with_the_client_on_a_surviving_server() {
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await;
+    let (leader, _) = s.cluster().await.unwrap();
+    let k = c.index_of(&leader.unwrap());
+    let keep = (k + 1) % 3;
+    let client = async_nats::ConnectOptions::new()
+        .connect(format!("127.0.0.1:{}", c.ports[keep]))
+        .await
+        .unwrap();
+    let mut s2 = Store::open(client, |_| {}).await.unwrap();
+    s2.write("t", "k", "warm", b"{}".to_vec()).await.unwrap();
+    c.down(k);
+    let t0 = Instant::now();
+    let mut i = 0;
+    loop {
+        i += 1;
+        if s2
+            .write("t", "k", &format!("x{i}"), b"{}".to_vec())
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eprintln!("ELECTION_STALL_MS {}", t0.elapsed().as_millis());
+}

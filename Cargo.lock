@@ -931,6 +931,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-core-state"
+version = "0.1.0"
+dependencies = [
+ "nexus-bus",
+ "nexus-test-net",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "nexus-edge"
 version = "0.1.0"
 dependencies = [

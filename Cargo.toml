@@ -29,6 +29,7 @@ members = [
     "crates/uplink",
     "crates/node-mode",
     "crates/model-governance",
+    "crates/core-state",
     "services/edge",
     "services/core",
     "services/signin-gateway",

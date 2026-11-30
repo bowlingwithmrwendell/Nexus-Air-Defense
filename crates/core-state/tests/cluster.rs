@@ -515,3 +515,105 @@ async fn losing_a_node_for_more_than_5_s_marks_the_core_degraded() {
     );
     assert_eq!(codes.iter().filter(|c| **c == "CORE_STATUS").count(), 2);
 }
+
+/// CORE-3 (ADR-017): two cores racing for the ACTIVE lease from the same revision: exactly
+/// one is confirmed, every time. An orderly release lets the other take it.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_cores_racing_for_the_lease_never_both_win() {
+    use nexus_core_state::lease::{Claim, Lease};
+    let Some(bin) = server_binary() else { return };
+    let c = Cluster::start(bin);
+    let _ = open(&c).await; // waits for the cluster's JetStream leader
+    let a = Lease::open(c.client().await).await.unwrap();
+    let b = Lease::open(c.client().await).await.unwrap();
+    for round in 0..20 {
+        // Both saw the same state (nobody holding it) and both claim from it.
+        let (_, seen) = a.holder().await.unwrap();
+        let (ra, rb) = tokio::join!(a.claim("CORE-A", seen), b.claim("CORE-B", seen));
+        let (ra, rb) = (ra.unwrap(), rb.unwrap());
+        let wins = [&ra, &rb]
+            .iter()
+            .filter(|r| matches!(r, Claim::Confirmed { .. }))
+            .count();
+        assert_eq!(wins, 1, "round {round}: {ra:?} {rb:?}");
+        let (holder, _) = a.holder().await.unwrap();
+        let winner = if matches!(ra, Claim::Confirmed { .. }) {
+            "CORE-A"
+        } else {
+            "CORE-B"
+        };
+        assert_eq!(holder.as_deref(), Some(winner));
+        let loser_saw = if winner == "CORE-A" { &rb } else { &ra };
+        assert_eq!(loser_saw, &Claim::HeldBy(winner.into()));
+        // Orderly handover: the winner releases; nobody holds it; the next round races again.
+        let w = if winner == "CORE-A" { &a } else { &b };
+        w.release(winner).await.unwrap();
+        assert_eq!(a.holder().await.unwrap().0, None);
+    }
+    // A claim from an old revision cannot take the lease from a holder it never saw.
+    let (_, stale) = a.holder().await.unwrap();
+    assert!(matches!(
+        a.claim("CORE-A", stale).await.unwrap(),
+        Claim::Confirmed { .. }
+    ));
+    assert_eq!(
+        b.claim("CORE-B", stale).await.unwrap(),
+        Claim::HeldBy("CORE-A".into())
+    );
+    // Releasing a lease you do not hold changes nothing.
+    b.release("CORE-B").await.unwrap();
+    assert_eq!(b.holder().await.unwrap().0.as_deref(), Some("CORE-A"));
+}
+
+/// A claim made while the store is electing a new leader stays unresolved (never a false
+/// "confirmed") and is confirmed once the election ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_claim_during_a_store_election_waits_then_confirms() {
+    use nexus_core_state::lease::{Claim, Lease, LeaseError};
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await;
+    let a = Lease::open(c.client().await).await.unwrap();
+    let (_, none) = a.holder().await.unwrap();
+    assert!(matches!(
+        a.claim("CORE-A", none).await.unwrap(),
+        Claim::Confirmed { .. }
+    ));
+    // The standby opens its handle at start-up, as a real core does, and keeps the last
+    // revision it saw while the active core was alive.
+    let b = Lease::open_existing(c.client().await).await.unwrap();
+    let (_, seen) = b.holder().await.unwrap();
+    let _ = s.cluster().await.unwrap();
+    // Lose the server leading the lease bucket's stream (KV_CORE_LEASE).
+    let info = nexus_bus::async_nats::jetstream::new(c.client().await)
+        .get_stream("KV_CORE_LEASE")
+        .await
+        .unwrap()
+        .info()
+        .await
+        .unwrap()
+        .clone();
+    let lead = info.cluster.unwrap().leader.unwrap();
+    c.down(c.index_of(&lead));
+    let t0 = Instant::now();
+    let mut unresolved = 0;
+    let claim = loop {
+        match b.claim("CORE-B", seen).await {
+            Ok(cl) => break cl,
+            Err(LeaseError::Unresolved(_)) => {
+                unresolved += 1;
+                assert!(
+                    t0.elapsed() < Duration::from_secs(20),
+                    "claim never resolved"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+    eprintln!(
+        "CORE3_LEASE_CLAIM_MS {} after {unresolved} unresolved tries",
+        t0.elapsed().as_millis()
+    );
+    assert!(matches!(claim, Claim::Confirmed { .. }), "{claim:?}");
+    assert_eq!(b.holder().await.unwrap().0.as_deref(), Some("CORE-B"));
+}

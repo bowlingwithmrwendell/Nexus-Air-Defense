@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 # E-3 (#62): the official NATS client (Apache-2.0), rustls with the ring backend; JetStream for
 # streams and mirrors. No plain-text or password connection is offered by this crate.
-async-nats = { version = "0.53", default-features = false, features = ["ring", "jetstream", "server_2_10", "server_2_11", "server_2_12"] }
+async-nats = { version = "0.53", default-features = false, features = ["ring", "jetstream", "kv", "server_2_10", "server_2_11", "server_2_12"] }
 
 [dev-dependencies]
 # Ports never handed out twice; NATS start check by server name (test-only, std only).

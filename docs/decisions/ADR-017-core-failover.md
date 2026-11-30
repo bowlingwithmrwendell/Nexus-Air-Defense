@@ -32,9 +32,11 @@ Two regional cores (primary and secondary) share the state store of ADR-016: one
 3. **A serving-but-not-yet-active core is honest.** Consoles show "Failover in progress — writes paused" (Caution) until the lease is confirmed. Acknowledgements arrive only after commit, so nothing is ever shown as written that is not.
 4. **Sessions survive.** Operator sessions are state-store records (written once at sign-in). The secondary validates a presented session against its copy, so no re-login. Edge tunnels reconnect to the secondary with their existing certificates (`connect_cluster` lists both cores).
 5. **Renewal and fencing.** The active core renews the lease every 100 ms by compare-and-set on its own revision. A failed renewal means the lease was taken: it stops writing and serving at once. Renewals also keep the lease's stream busy, so a lost store server is seen immediately (an idle stream noticed one only after about 10 s).
-6. **Silence counts only from a serving peer.** A heartbeat from a core that is itself standing by does not reset the 500 ms timer, so two standing-by cores never wait on each other. A core handing over keeps serving until it sees the other core serving (or 1 s), then releases the lease.
-7. **Triggers.** A full outage (no heartbeat), or the primary's own degraded rule (CORE-2: node lost > 5 s, or commits > 50 ms for 10 s), checked **every 50 ms**, so failover starts within 100 ms of the boundary (TC-4.3-05). A degraded primary hands over in an orderly way: it steps the store's leadership away if it holds it (ADR-016: ~53 ms) and releases the lease.
-8. **RTO as measured.** TC-4.3-01's `core_failover_complete` is logged when the secondary is serving consoles with sessions intact. The lease confirmation time is logged separately (`core_writes_resumed`) and must come before any write is acknowledged.
+   - **Lease reads go through the stream's leader**, never a follower that may lag. After a refused claim, the claimant re-reads for up to 500 ms until the write that beat it appears (the leader checks against writes it has accepted before they are visible to reads; seen once in 20 runs of the race test).
+6. **Start-up grace.** A standby that has just started waits up to 10 s for a serving peer before treating silence as loss, so it does not race a primary that is still starting. Hearing a serving peer ends the grace; if no core ever serves, the standby takes over after 10 s.
+7. **Silence counts only from a serving peer.** A heartbeat from a core that is itself standing by does not reset the 500 ms timer, so two standing-by cores never wait on each other. A core handing over keeps serving until it sees the other core serving (or 1 s), then releases the lease.
+8. **Triggers.** A full outage (no heartbeat), or the primary's own degraded rule (CORE-2: node lost > 5 s, or commits > 50 ms for 10 s), checked **every 50 ms**, so failover starts within 100 ms of the boundary (TC-4.3-05). A degraded primary hands over in an orderly way: it steps the store's leadership away if it holds it (ADR-016: ~53 ms) and releases the lease.
+9. **RTO as measured.** TC-4.3-01's `core_failover_complete` is logged when the secondary is serving consoles with sessions intact. The lease confirmation time is logged separately (`core_writes_resumed`) and must come before any write is acknowledged.
 
 ## Measured
 
@@ -44,7 +46,7 @@ Local three-server store, `crates/core-state/tests/cluster.rs`, two real core no
 - **Degraded active core** (a store server lost for good, core A up): failover started **5.05–5.35 s** after the loss, cause `CORE_DEGRADED NODE_LOST`; orderly handover, core B active and writing. Never before 5 s; up to ~350 ms after it, from the 100 ms renewal plus the check.
 - **Quorum loss through the core**: nothing acknowledged, every attempt `write_rejected NO_QUORUM`, one P1, writes kept for retry.
 - **Fencing**: the lease taken from the active core by force: it stopped writing **38–45 ms** later, and acknowledged nothing after.
-- **Abandoned lease**: a holder that renews but sends no heartbeats keeps the lease for as long as it renews (4 s in the test); once renewals stop, the standby takes it **212–316 ms** later.
+- **Abandoned lease**: a holder that renews but sends no heartbeats keeps the lease for as long as it renews (4 s in the test); once renewals stop, the standby takes it **0.2–0.7 s** later.
 
 Services harness (`test-harness`, real `nexus-core` processes, `--target=services`): TC-4.3-01, TC-4.3-02 and TC-4.3-07 pass unchanged. TC-4.3-03/04 (predictive, CORE-4), TC-4.3-05 (needs commit-latency injection) and TC-4.3-08 (failback, CORE-5) are named skips.
 

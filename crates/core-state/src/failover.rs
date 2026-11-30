@@ -18,6 +18,10 @@ pub const HEARTBEAT_EVERY_MS: u64 = 100;
 /// A core handing over releases the lease once it sees the other core serving, or after
 /// this long if it does not.
 pub const HANDOVER_WAIT_MS: u64 = 1_000;
+/// A standby that has just started waits this long for a serving peer before it treats
+/// silence as loss, so it does not race the primary that is still starting. Hearing a
+/// serving peer ends the grace at once; if no core ever serves, it takes over after this.
+pub const STARTUP_GRACE_MS: u64 = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -94,7 +98,11 @@ impl Failover {
     pub fn new(active: bool, now_ms: u64) -> Self {
         Self {
             role: if active { Role::Active } else { Role::Standby },
-            quiet_since_ms: now_ms,
+            quiet_since_ms: if active {
+                now_ms
+            } else {
+                now_ms + STARTUP_GRACE_MS - HEARTBEAT_SILENCE_MS
+            },
             handover_ms: 0,
         }
     }
@@ -240,7 +248,8 @@ mod tests {
     #[test]
     fn losing_the_lease_race_stands_the_core_down() {
         let mut f = Failover::new(false, 0);
-        f.on(Event::Tick { at_ms: 600 });
+        hb(&mut f, 0);
+        assert_eq!(f.on(Event::Tick { at_ms: 600 }).len(), 2);
         assert_eq!(
             f.on(Event::LeaseHeldByOther { at_ms: 700 }),
             vec![StopServing]
@@ -301,7 +310,8 @@ mod tests {
     #[test]
     fn a_peer_that_is_only_standing_by_does_not_count_as_serving() {
         let mut b = Failover::new(false, 0);
-        for t in (0..=500).step_by(100) {
+        hb(&mut b, 0); // a serving peer once, then only standing-by heartbeats
+        for t in (100..=500).step_by(100) {
             b.on(Event::Heartbeat {
                 at_ms: t,
                 role: Role::Standby,
@@ -316,10 +326,22 @@ mod tests {
     }
 
     #[test]
-    fn a_standby_that_never_heard_the_primary_counts_from_its_start() {
+    fn a_standby_that_never_hears_a_serving_core_takes_over_after_the_10_s_grace() {
         let mut f = Failover::new(false, 10_000);
-        assert!(f.on(Event::Tick { at_ms: 10_500 }).is_empty());
-        assert_eq!(f.on(Event::Tick { at_ms: 10_501 }).len(), 2);
+        assert!(f.on(Event::Tick { at_ms: 20_000 }).is_empty());
+        assert_eq!(f.on(Event::Tick { at_ms: 20_001 }).len(), 2);
+    }
+
+    #[test]
+    fn hearing_a_serving_core_ends_the_start_up_grace() {
+        let mut f = Failover::new(false, 0);
+        hb(&mut f, 200);
+        assert!(f.on(Event::Tick { at_ms: 700 }).is_empty());
+        assert_eq!(
+            f.on(Event::Tick { at_ms: 701 }).len(),
+            2,
+            "normal 500 ms rule"
+        );
     }
 
     #[test]

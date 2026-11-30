@@ -33,6 +33,8 @@ pub enum LeaseError {
 pub struct Lease {
     kv: kv::Store,
     js: jetstream::Context,
+    /// The lease's own stream, for reads through its leader.
+    stream: jetstream::stream::Stream,
 }
 
 impl Lease {
@@ -48,7 +50,11 @@ impl Lease {
             })
             .await
             .map_err(|e| format!("CORE_LEASE_OPEN: {e}"))?;
-        Ok(Lease { kv, js })
+        let stream = js
+            .get_stream(format!("KV_{BUCKET}"))
+            .await
+            .map_err(|e| format!("CORE_LEASE_OPEN: {e}"))?;
+        Ok(Lease { kv, js, stream })
     }
 
     /// Binds to the existing bucket without creating it (needs no stream-create rights and
@@ -59,7 +65,11 @@ impl Lease {
             .get_key_value(BUCKET)
             .await
             .map_err(|e| format!("CORE_LEASE_OPEN: {e}"))?;
-        Ok(Lease { kv, js })
+        let stream = js
+            .get_stream(format!("KV_{BUCKET}"))
+            .await
+            .map_err(|e| format!("CORE_LEASE_OPEN: {e}"))?;
+        Ok(Lease { kv, js, stream })
     }
 
     async fn timed<T, E: std::fmt::Display>(
@@ -73,16 +83,35 @@ impl Lease {
     }
 
     /// The current holder and its revision (`None`: nobody, or released).
+    ///
+    /// Read through the stream's leader, never a follower: key-value reads may otherwise be
+    /// answered by any replica, which can lag (a test saw a claim's loser read "nobody
+    /// holds it" just after the winner's write).
     pub async fn holder(&self) -> Result<(Option<String>, u64), LeaseError> {
-        let e = Self::timed(self.kv.entry(KEY)).await?;
-        Ok(match e {
-            Some(e) if !e.value.is_empty() && e.operation == kv::Operation::Put => (
-                Some(String::from_utf8_lossy(&e.value).into_owned()),
-                e.revision,
-            ),
-            Some(e) => (None, e.revision),
-            None => (None, 0),
-        })
+        use jetstream::stream::LastRawMessageErrorKind as K;
+        let read = async {
+            match self
+                .stream
+                .get_last_raw_message_by_subject(&format!("$KV.{BUCKET}.{KEY}"))
+                .await
+            {
+                Ok(m) => {
+                    let removed = m
+                        .headers
+                        .get("KV-Operation")
+                        .is_some_and(|v| v.as_str() == "DEL" || v.as_str() == "PURGE");
+                    let who = String::from_utf8_lossy(&m.payload).into_owned();
+                    Ok(if removed || who.is_empty() {
+                        (None, m.sequence)
+                    } else {
+                        (Some(who), m.sequence)
+                    })
+                }
+                Err(e) if e.kind() == K::NoMessageFound => Ok((None, 0)),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        Self::timed(read).await
     }
 
     /// Claims the lease for `me`, taking it over only from the state this core last saw:
@@ -105,13 +134,24 @@ impl Lease {
             Err(LeaseError::Unresolved(why))
                 if why.contains("wrong last") || why.contains("already exists") =>
             {
-                match self.holder().await? {
-                    (Some(h), revision) if h == me => Ok(Claim::Confirmed { revision }),
-                    (Some(h), _) => Ok(Claim::HeldBy(h)),
-                    (None, _) => Err(LeaseError::Unresolved(
-                        "the lease changed since it was read; read it again".into(),
-                    )),
+                // Refused because the lease moved on. The leader checks against writes it
+                // has accepted but may not yet show to reads, so look again for a moment
+                // until the write that beat this one appears.
+                for _ in 0..10 {
+                    match self.holder().await? {
+                        (Some(h), revision) if h == me => return Ok(Claim::Confirmed { revision }),
+                        (Some(h), _) => return Ok(Claim::HeldBy(h)),
+                        (None, rev) if rev != seen_revision => {
+                            return Err(LeaseError::Unresolved(
+                                "the lease changed since it was read; read it again".into(),
+                            ))
+                        }
+                        (None, _) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    }
                 }
+                Err(LeaseError::Unresolved(
+                    "the lease changed since it was read; read it again".into(),
+                ))
             }
             Err(e) => Err(e),
         }

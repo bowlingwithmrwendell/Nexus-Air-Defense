@@ -1008,7 +1008,8 @@ async fn a_standby_takes_only_a_lease_that_is_no_longer_renewed() {
         panic!("could not set up the holder")
     };
     let b = start_node(&c, "CORE-B", "CORE-A", false, 1, origin_now());
-    let renewing_until = Instant::now() + Duration::from_secs(4);
+    // Longer than B's 10 s start-up grace, so B both tries and stands down while renewed.
+    let renewing_until = Instant::now() + Duration::from_secs(13);
     let mut b_was_active_while_renewed = false;
     while Instant::now() < renewing_until {
         revision = holder

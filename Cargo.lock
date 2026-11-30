@@ -936,6 +936,8 @@ version = "0.1.0"
 dependencies = [
  "nexus-bus",
  "nexus-test-net",
+ "nexus-test-pki",
+ "serde",
  "serde_json",
  "tokio",
 ]

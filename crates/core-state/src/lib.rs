@@ -26,6 +26,7 @@ use nexus_bus::async_nats::{self, jetstream, HeaderMap};
 use serde_json::{json, Value};
 
 pub mod degraded;
+pub mod sites;
 
 /// The stream that holds the core's state.
 pub const STREAM: &str = "CORE_STATE";
@@ -294,6 +295,19 @@ impl Store {
     /// The core's status under the degraded rule.
     pub fn status(&self) -> degraded::Status {
         self.rule.status()
+    }
+
+    /// The stream's Raft leader and the other replicas, by server name (CORE-7 checks
+    /// that they sit on three different sites).
+    pub async fn members(&mut self) -> Result<(Option<String>, Vec<String>), String> {
+        let info = self.stream.info().await.map_err(|e| e.to_string())?;
+        Ok(match &info.cluster {
+            Some(c) => (
+                c.leader.clone(),
+                c.replicas.iter().map(|p| p.name.clone()).collect(),
+            ),
+            None => (None, Vec::new()),
+        })
     }
 
     /// The stream's current Raft leader and replica count, by server name.

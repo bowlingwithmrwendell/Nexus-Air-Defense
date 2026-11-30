@@ -328,7 +328,7 @@ async fn without_a_majority_writes_stop_safely_and_resume_when_it_returns() {
 }
 
 /// Planned maintenance: the leader hands over first, then its server stops. Writes keep
-/// being confirmed well inside the 5 s RTO, and nothing is lost or stored twice.
+/// being confirmed well inside the 5 s RTO (under 3.5 s), and nothing is lost or stored twice.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_planned_hand_over_keeps_writes_inside_the_rto() {
     let Some(bin) = server_binary() else { return };
@@ -371,8 +371,12 @@ async fn a_planned_hand_over_keeps_writes_inside_the_rto() {
         stall.as_millis(),
         t0.elapsed().as_millis()
     );
+    // Usually about 53 ms. If the stopped server is the one this client is connected to,
+    // one in-flight write can wait out the 2 s write timeout and be retried (seen 1 run in
+    // 20: 2056 ms). An election (no hand-over) takes at least 4 s, so 3.5 s tells the two
+    // apart every time while staying inside the 5 s RTO.
     assert!(
-        stall < Duration::from_secs(5),
+        stall < Duration::from_millis(3_500),
         "a planned hand-over kept one write waiting {} ms",
         stall.as_millis()
     );

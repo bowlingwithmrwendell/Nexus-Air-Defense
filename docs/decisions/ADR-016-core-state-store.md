@@ -18,9 +18,9 @@ Blueprint 4.3 asks for zero data loss when the active core is lost. SP-4 measure
 
 ## Measured (local three-server cluster)
 
-- TC-4.3-02: 300 writes, the stream's leader killed after 100: every acknowledged write present afterwards, none stored twice; all 200 writes after the loss confirmed after retries. **The longest wait for one write was 4.0–7.7 s** across runs.
+- TC-4.3-02: 300 writes, the stream's leader killed after 100: every acknowledged write present afterwards, none stored twice; all 200 writes after the loss confirmed after retries. **The longest wait for one write was 4.0–8.1 s** across 40 runs.
 - The same loss with the client on a server that stays up (so only the Raft election counts): **5.4–7.5 s** (5 runs: 5.9, 5.4, 7.5, 6.9, 5.5 s). The wait is the election itself: NATS sends Raft heartbeats every second and a follower starts an election only after a randomised 4–9 s timeout, which the server does not let us configure.
-- Planned hand-over (`Store::step_down` before the leader's server stops): **longest wait about 53 ms** (5 of 5 runs), nothing lost or stored twice.
+- Planned hand-over (`Store::step_down` before the leader's server stops): **longest wait about 53 ms** in 38 of 40 runs; twice about 2.06 s, when the stopped server was the client's own and one in-flight write waited out the 2 s timeout before its retry. Nothing lost or stored twice. CORE-3 should put a server into NATS lame-duck mode before stopping it, so clients move to another server first.
 - TC-4.3-07: two of three servers down: each write `NotConfirmed` within the timeout, exactly one P1; one server back: retried writes confirmed once each, one recovery event, nothing unexpected stored.
 - SP-4: commit time about 0.8 ms in one region, about 14 ms across three regions 12/35 ms apart.
 

@@ -19,18 +19,17 @@ fn circle(tr: &Tracker, ce: f64, cn: f64, r: f64) -> Vec<Value> {
         .collect()
 }
 
+/// A circular volume: `at` is (east, north, radius) NM, `limits` (floor, ceiling) ft MSL.
 fn volume(
     tr: &Tracker,
     id: &str,
     class: &str,
-    ce: f64,
-    cn: f64,
-    r: f64,
-    floor: i64,
-    ceiling: i64,
+    at: (f64, f64, f64),
+    limits: (i64, i64),
     exclusion: bool,
     hole: Option<f64>,
 ) -> Value {
+    let ((ce, cn, r), (floor, ceiling)) = (at, limits);
     let mut rings = vec![json!({"hole": false, "points": circle(tr, ce, cn, r)})];
     if let Some(h) = hole {
         rings.push(json!({"hole": true, "points": circle(tr, ce, cn, h)}));
@@ -104,9 +103,23 @@ fn points_inside_rings_and_holes() {
 #[test]
 fn only_volumes_near_the_site_are_watched() {
     let tr = Tracker::new(SITE.0, SITE.1, EDGE);
-    let near = volume(&tr, "SIM-B-01", "B", 20.0, 0.0, 5.0, 0, 10_000, false, None);
+    let near = volume(
+        &tr,
+        "SIM-B-01",
+        "B",
+        (20.0, 0.0, 5.0),
+        (0, 10_000),
+        false,
+        None,
+    );
     let far = volume(
-        &tr, "SIM-B-02", "B", 400.0, 0.0, 5.0, 0, 10_000, false, None,
+        &tr,
+        "SIM-B-02",
+        "B",
+        (400.0, 0.0, 5.0),
+        (0, 10_000),
+        false,
+        None,
     );
     let zs = zones(&[near, far], &tr);
     assert_eq!(zs.len(), 1);
@@ -120,7 +133,13 @@ fn a_track_heading_into_class_b_raises_one_caution_with_its_lead_time() {
     // Zone edge 20 NM east; the track starts at 0 and flies east at 300 kt: enters at ~240 s.
     let zs = zones(
         &[volume(
-            &tr, "SIM-B-01", "B", 25.0, 0.0, 5.0, 0, 10_000, false, None,
+            &tr,
+            "SIM-B-01",
+            "B",
+            (25.0, 0.0, 5.0),
+            (0, 10_000),
+            false,
+            None,
         )],
         &tr,
     );
@@ -163,7 +182,13 @@ fn no_alert_flying_away_above_the_ceiling_or_already_inside() {
     let mut tr = Tracker::new(SITE.0, SITE.1, EDGE);
     let zs = zones(
         &[volume(
-            &tr, "SIM-B-01", "B", 25.0, 0.0, 5.0, 0, 10_000, false, None,
+            &tr,
+            "SIM-B-01",
+            "B",
+            (25.0, 0.0, 5.0),
+            (0, 10_000),
+            false,
+            None,
         )],
         &tr,
     );
@@ -193,7 +218,13 @@ fn unknown_altitude_is_never_assumed_clear() {
     let mut tr = Tracker::new(SITE.0, SITE.1, EDGE);
     let zs = zones(
         &[volume(
-            &tr, "SIM-B-01", "B", 25.0, 0.0, 5.0, 0, 10_000, false, None,
+            &tr,
+            "SIM-B-01",
+            "B",
+            (25.0, 0.0, 5.0),
+            (0, 10_000),
+            false,
+            None,
         )],
         &tr,
     );
@@ -208,8 +239,24 @@ fn heading_only_into_a_cut_out_is_not_an_incursion() {
     // exclusion and stays in it.
     let zs = zones(
         &[
-            volume(&tr, "SIM-C-01", "C", 0.0, 0.0, 20.0, 0, 10_000, false, None),
-            volume(&tr, "SIM-C-02", "C", 0.0, 0.0, 12.0, 0, 10_000, true, None),
+            volume(
+                &tr,
+                "SIM-C-01",
+                "C",
+                (0.0, 0.0, 20.0),
+                (0, 10_000),
+                false,
+                None,
+            ),
+            volume(
+                &tr,
+                "SIM-C-02",
+                "C",
+                (0.0, 0.0, 12.0),
+                (0, 10_000),
+                true,
+                None,
+            ),
         ],
         &tr,
     );
@@ -223,7 +270,13 @@ fn an_alert_comes_back_only_after_the_track_has_been_clear_for_30_s() {
     let mut tr = Tracker::new(SITE.0, SITE.1, EDGE);
     let zs = zones(
         &[volume(
-            &tr, "SIM-B-01", "B", 25.0, 0.0, 5.0, 0, 10_000, false, None,
+            &tr,
+            "SIM-B-01",
+            "B",
+            (25.0, 0.0, 5.0),
+            (0, 10_000),
+            false,
+            None,
         )],
         &tr,
     );
@@ -259,4 +312,110 @@ fn an_alert_comes_back_only_after_the_track_has_been_clear_for_30_s() {
     w.check(&tr, &[], now);
     let now = step(&mut tr, 76 + CLEAR_MS / 1000 + 4);
     assert_eq!(w.check(&tr, &zs, now).1.len(), 1);
+}
+
+#[test]
+fn flying_up_a_corridor_cut_through_the_airspace_is_not_an_incursion() {
+    let mut tr = Tracker::new(SITE.0, SITE.1, EDGE);
+    // Class C circle of 10 NM around the site; an exclusion corridor 8 NM wide cut north–south
+    // straight through it (like a VFR corridor). The track flies up the middle of the corridor.
+    let rect = |tr: &Tracker| -> Vec<Value> {
+        [
+            (-4.0, -20.0),
+            (4.0, -20.0),
+            (4.0, 20.0),
+            (-4.0, 20.0),
+            (-4.0, -20.0),
+        ]
+        .iter()
+        .map(|(e, n)| {
+            let (lat, lon) = tr.lat_lon(*e, *n);
+            json!([lon, lat])
+        })
+        .collect()
+    };
+    let mut corridor = volume(
+        &tr,
+        "SIM-C-02",
+        "C",
+        (0.0, 0.0, 1.0),
+        (0, 10_000),
+        true,
+        None,
+    );
+    corridor["rings"] = json!([{"hole": false, "points": rect(&tr)}]);
+    let zs = zones(
+        &[
+            volume(
+                &tr,
+                "SIM-C-01",
+                "C",
+                (0.0, 0.0, 10.0),
+                (0, 10_000),
+                false,
+                None,
+            ),
+            corridor,
+        ],
+        &tr,
+    );
+    let v = 150.0 / 3600.0;
+    let mut t = 0;
+    while t <= 60 {
+        tr.update(&report(
+            0.0,
+            -16.0 + v * t as f64,
+            t * 1000,
+            Some(3_000.0),
+            &tr,
+        ));
+        t += 4;
+    }
+    let (now, _) = Watch::default().check(&tr, &zs, 60_000);
+    assert!(now.is_empty(), "up the corridor: {now:?}");
+    // The same flight 6 NM east of the corridor is heading into the class C: an incursion.
+    let mut tr2 = Tracker::new(SITE.0, SITE.1, EDGE);
+    let mut t = 0;
+    while t <= 60 {
+        tr2.update(&report(
+            6.0,
+            -14.0 + v * t as f64,
+            t * 1000,
+            Some(3_000.0),
+            &tr2,
+        ));
+        t += 4;
+    }
+    let zs2 = zones(
+        &[
+            volume(
+                &tr2,
+                "SIM-C-01",
+                "C",
+                (0.0, 0.0, 10.0),
+                (0, 10_000),
+                false,
+                None,
+            ),
+            {
+                let mut c = volume(
+                    &tr2,
+                    "SIM-C-02",
+                    "C",
+                    (0.0, 0.0, 1.0),
+                    (0, 10_000),
+                    true,
+                    None,
+                );
+                c["rings"] = json!([{"hole": false, "points": rect(&tr2)}]);
+                c
+            },
+        ],
+        &tr2,
+    );
+    assert_eq!(
+        Watch::default().check(&tr2, &zs2, 60_000).0.len(),
+        1,
+        "outside the corridor"
+    );
 }

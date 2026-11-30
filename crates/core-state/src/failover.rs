@@ -135,9 +135,11 @@ impl Failover {
                 self.role = Role::Active;
                 vec![AcceptWrites]
             }
-            (Role::Serving, Event::LeaseHeldByOther { .. }) => {
-                // The other core is alive and active after all: stand down.
+            (Role::Serving | Role::Active | Role::HandingOver, Event::LeaseHeldByOther { .. }) => {
+                // The other core holds the lease (it was alive and active after all, or it
+                // took over while this core was cut off): stop serving and writing at once.
                 self.role = Role::Standby;
+                self.last_heard_ms = None;
                 vec![StopServing]
             }
             (Role::Active, Event::SelfDegraded { .. }) => {
@@ -244,6 +246,17 @@ mod tests {
             vec![AcceptWrites]
         );
         assert_eq!((a.role(), b.role()), (Role::Standby, Role::Active));
+    }
+
+    #[test]
+    fn an_active_core_that_finds_the_lease_taken_stops_writing_at_once() {
+        let mut f = Failover::new(true, 0);
+        assert_eq!(
+            f.on(Event::LeaseHeldByOther { at_ms: 900 }),
+            vec![StopServing]
+        );
+        assert_eq!(f.role(), Role::Standby);
+        assert!(!f.role().writes() && !f.role().serves());
     }
 
     #[test]

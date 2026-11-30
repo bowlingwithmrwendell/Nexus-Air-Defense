@@ -617,3 +617,116 @@ async fn a_lease_claim_during_a_store_election_waits_then_confirms() {
     assert!(matches!(claim, Claim::Confirmed { .. }), "{claim:?}");
     assert_eq!(b.holder().await.unwrap().0.as_deref(), Some("CORE-B"));
 }
+
+/// CORE-3 TC-4.3-01 / TC-4.3-02 with two real core nodes: core A (primary) and its site's
+/// store server are lost together. Core B serves within the RTO, the operator's session is
+/// still valid there (no re-login), writes resume once B holds the lease, and every
+/// acknowledged write is in the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_site_outage_moves_service_and_sessions_and_loses_no_write() {
+    use nexus_core_state::failover::Role;
+    use nexus_core_state::node::{Node, NodeConfig};
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await; // cluster up, stream created
+    let origin = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        * 1000.0;
+    // Each core prefers its own site's server, and can use the others.
+    let urls = |first: usize| -> Vec<ServerAddr> {
+        (0..3)
+            .map(|k| (first + k) % 3)
+            .map(|k| format!("127.0.0.1:{}", c.ports[k]).parse().unwrap())
+            .collect()
+    };
+    let node = |id: &str, peer: &str, primary: bool, addrs: Vec<ServerAddr>| {
+        Node::start(
+            NodeConfig {
+                core_id: id.into(),
+                peer_id: peer.into(),
+                primary,
+                clock_origin_unix_ms: origin,
+            },
+            move || async move {
+                async_nats::ConnectOptions::new()
+                    .retain_servers_order()
+                    .connect(addrs)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+        )
+    };
+    let mut a = node("CORE-A", "CORE-B", true, urls(0));
+    let b = node("CORE-B", "CORE-A", false, urls(1));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !(a.role() == Some(Role::Active) && b.role() == Some(Role::Standby)) {
+        assert!(Instant::now() < deadline, "{:?} {:?}", a.role(), b.role());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a.open_session("tok123", "op-7").unwrap();
+    let mut n = 0u32;
+    let mut write = |node: &Node, k: u32| {
+        for _ in 0..k {
+            n += 1;
+            node.write("track", "T1", &format!("w{n:05}"), b"{}".to_vec())
+                .unwrap();
+        }
+    };
+    for _ in 0..50 {
+        write(&a, 5);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The site goes dark: core A and its store server together. Writes A had not yet
+    // confirmed are lost with it, but none of them was acknowledged.
+    let a_acked = a.acked();
+    let t_out = a.now_ms();
+    a.stop();
+    c.down(0);
+    // Edges now send to core B.
+    let mut served = None;
+    let mut resumed = None;
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while resumed.is_none() || b.pending() > 0 {
+        write(&b, 2);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        for e in b.drain_events() {
+            if e["kind"] == "core_failover_complete" && served.is_none() {
+                served = Some(e["t_ms"].as_u64().unwrap() - t_out);
+                assert!(b.session_valid("tok123"), "session not known on core B");
+            }
+            if e["kind"] == "core_writes_resumed" {
+                resumed = Some(e["t_ms"].as_u64().unwrap() - t_out);
+            }
+            events.push(e);
+        }
+        if resumed.is_some() {
+            // Stop feeding so the buffer drains.
+            if b.pending() == 0 {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "B never resumed writes: {events:?}"
+        );
+    }
+    let served = served.expect("B never served");
+    eprintln!(
+        "CORE3_SERVING_MS {served} CORE3_WRITES_RESUMED_MS {}",
+        resumed.unwrap()
+    );
+    assert!(served <= 5_000, "RTO at the operator's screen {served} ms");
+    assert!(b.session_valid("tok123"), "no re-login");
+    // Every acknowledged write, from either core, is in the store; none twice.
+    let mut acked = a_acked;
+    acked.extend(b.acked());
+    let stored = ids(&s.read_all().await.unwrap());
+    let unique: BTreeSet<&String> = stored.iter().collect();
+    assert_eq!(unique.len(), stored.len(), "nothing stored twice");
+    let lost: Vec<&String> = acked.iter().filter(|x| !unique.contains(x)).collect();
+    assert!(lost.is_empty(), "acknowledged but lost: {lost:?}");
+    assert!(acked.len() > 250, "writes flowed: {}", acked.len());
+}

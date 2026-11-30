@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 pub mod degraded;
 pub mod failover;
 pub mod lease;
+pub mod node;
 pub mod sites;
 
 /// The stream that holds the core's state.

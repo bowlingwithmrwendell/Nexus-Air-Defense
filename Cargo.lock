@@ -934,6 +934,7 @@ dependencies = [
 name = "nexus-core-state"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "nexus-bus",
  "nexus-test-net",
  "nexus-test-pki",

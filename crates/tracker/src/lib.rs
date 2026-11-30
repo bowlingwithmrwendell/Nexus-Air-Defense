@@ -144,6 +144,11 @@ pub struct Track {
     pub altitude_geo_ft: Option<f64>,
     pub vertical_rate_fpm: f64,
     alt_at: Option<(f64, u64)>,
+    /// PM-7: estimated turn rate, degrees per second (positive = turning right), smoothed over
+    /// reports; 0 until the track has a velocity. Used only for prediction (FR-2.1).
+    pub turn_rate_dps: f64,
+    /// PM-7: the velocity heading (degrees) and time of the last turn-rate sample.
+    turn_ref: Option<(f64, u64)>,
     /// Sensors that updated this track, with when.
     pub sources: BTreeMap<SensorId, u64>,
     pub stale: bool,
@@ -317,6 +322,36 @@ fn correct(m: &Model, si: &[[f64; 2]; 2], v: &[f64; 2]) -> Model {
     }
     Model { x, p: pn }
 }
+
+/// PM-7: heading change of the filtered velocity since the last sample, as a smoothed rate.
+/// Sampled at most once per [`TURN_SAMPLE_MS`]; below [`TURN_MIN_KT`] the heading means little,
+/// so the rate decays towards 0.
+fn turn_sample(t: &mut Track, now_ms: u64) {
+    let speed_kt = (t.x[2] * t.x[2] + t.x[3] * t.x[3]).sqrt() * 3600.0;
+    let hdg = t.x[2].atan2(t.x[3]).to_degrees();
+    if speed_kt < TURN_MIN_KT || t.hits < 3 {
+        t.turn_rate_dps *= 0.5;
+        t.turn_ref = None;
+        return;
+    }
+    match t.turn_ref {
+        Some((h0, t0)) if now_ms.saturating_sub(t0) >= TURN_SAMPLE_MS => {
+            let dt = (now_ms - t0) as f64 / 1000.0;
+            let d = (hdg - h0 + 540.0).rem_euclid(360.0) - 180.0;
+            t.turn_rate_dps = TURN_SMOOTHING * (d / dt) + (1.0 - TURN_SMOOTHING) * t.turn_rate_dps;
+            t.turn_ref = Some((hdg, now_ms));
+        }
+        Some(_) => {}
+        None => t.turn_ref = Some((hdg, now_ms)),
+    }
+}
+
+/// PM-7: turn-rate samples are at least this far apart.
+pub const TURN_SAMPLE_MS: u64 = 3_000;
+/// PM-7: weight of the newest turn-rate sample.
+pub const TURN_SMOOTHING: f64 = 0.5;
+/// PM-7: below this speed no turn rate is estimated.
+pub const TURN_MIN_KT: f64 = 50.0;
 
 /// The IMM prediction of a track to `now_ms` (never backwards): each model mixed by the
 /// switching probabilities, then predicted with its own noise. Returns the predicted models,
@@ -599,6 +634,7 @@ impl Tracker {
                 let comb = combine(&t.models, t.mode);
                 t.x = comb.x;
                 t.p = comb.p;
+                turn_sample(t, m.received_ms);
                 t.last_ms = t.last_ms.max(m.received_ms);
                 t.hits += 1;
                 t.stale = false;
@@ -650,6 +686,8 @@ impl Tracker {
                     altitude_geo_ft: None,
                     vertical_rate_fpm: 0.0,
                     alt_at: None,
+                    turn_rate_dps: 0.0,
+                    turn_ref: None,
                     sources: BTreeMap::new(),
                     stale: false,
                     radar_fix: (m.kind == SensorKind::Radar).then_some((e, n, m.received_ms, r)),

@@ -32,6 +32,7 @@ pub enum LeaseError {
 
 pub struct Lease {
     kv: kv::Store,
+    js: jetstream::Context,
 }
 
 impl Lease {
@@ -47,7 +48,7 @@ impl Lease {
             })
             .await
             .map_err(|e| format!("CORE_LEASE_OPEN: {e}"))?;
-        Ok(Lease { kv })
+        Ok(Lease { kv, js })
     }
 
     /// Binds to the existing bucket without creating it (needs no stream-create rights and
@@ -58,7 +59,7 @@ impl Lease {
             .get_key_value(BUCKET)
             .await
             .map_err(|e| format!("CORE_LEASE_OPEN: {e}"))?;
-        Ok(Lease { kv })
+        Ok(Lease { kv, js })
     }
 
     async fn timed<T, E: std::fmt::Display>(
@@ -114,6 +115,61 @@ impl Lease {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Renews the lease held at `revision`, waiting at most `within`: keeps the lease's
+    /// stream busy (so a lost store server shows at once, CORE-2) and fences the holder.
+    /// `Ok(Ok(rev))`: still ours at `rev`. `Ok(Err(holder))`: someone else holds it now,
+    /// stop writing. `Err`: no majority answer in time; try again.
+    pub async fn renew(
+        &self,
+        me: &str,
+        revision: u64,
+        within: Duration,
+    ) -> Result<Result<u64, Option<String>>, LeaseError> {
+        let r = tokio::time::timeout(
+            within,
+            self.kv
+                .update(KEY, me.to_owned().into_bytes().into(), revision),
+        )
+        .await;
+        match r {
+            Ok(Ok(rev)) => Ok(Ok(rev)),
+            Ok(Err(e)) if e.to_string().contains("wrong last") => {
+                let (h, rev) = self.holder().await?;
+                if h.as_deref() == Some(me) {
+                    Ok(Ok(rev))
+                } else {
+                    Ok(Err(h))
+                }
+            }
+            Ok(Err(e)) => Err(LeaseError::Unresolved(e.to_string())),
+            Err(_) => Err(LeaseError::Unresolved(
+                "renewal not confirmed in time".into(),
+            )),
+        }
+    }
+
+    /// Consensus nodes of the lease's stream present and current (as `Store::observe`
+    /// counts them); 0 if the stream cannot answer within `within`.
+    pub async fn nodes_up(&self, within: Duration) -> usize {
+        let ask = async {
+            let mut st = self.js.get_stream(format!("KV_{BUCKET}")).await.ok()?;
+            st.info().await.ok().map(|i| i.cluster.clone())
+        };
+        let cluster = match tokio::time::timeout(within, ask).await {
+            Ok(Some(c)) => c,
+            _ => return 0,
+        };
+        let Some(c) = cluster else { return 1 };
+        if c.leader.is_none() {
+            return 0;
+        }
+        1 + c
+            .replicas
+            .iter()
+            .filter(|p| p.current && !p.offline)
+            .count()
     }
 
     /// Releases the lease if `me` holds it (an orderly handover). Releasing a lease held

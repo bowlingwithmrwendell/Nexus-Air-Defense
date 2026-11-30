@@ -269,7 +269,8 @@ where
     if cfg.primary {
         loop {
             match lease.holder().await {
-                Ok((Some(h), _)) if h == cfg.core_id => {
+                Ok((Some(h), rev)) if h == cfg.core_id => {
+                    seen = rev;
                     active = true;
                     break;
                 }
@@ -278,7 +279,8 @@ where
                     break;
                 }
                 Ok((None, rev)) => match lease.claim(&cfg.core_id, rev).await {
-                    Ok(Claim::Confirmed { .. }) => {
+                    Ok(Claim::Confirmed { revision }) => {
+                        seen = revision;
                         active = true;
                         break;
                     }
@@ -298,6 +300,12 @@ where
     let mut claiming = false;
     let mut releasing = false;
     let mut last_lease_check = 0u64;
+    // The lease stream's node count, refreshed with each renewal and kept between them.
+    let mut lease_nodes: Option<usize> = None;
+    // While claiming from the other core: its last lease revision and since when, and
+    // since when its revision has been moving.
+    let mut stale: Option<(u64, u64)> = None;
+    let mut advancing_since: Option<u64> = None;
     let mut last_seen_read = 0u64;
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -334,8 +342,40 @@ where
                 Ok(Claim::Confirmed { revision }) => {
                     seen = revision;
                     claiming = false;
+                    stale = None;
+                    advancing_since = None;
                     let acts = fo.on(Event::LeaseConfirmed { at_ms: t() });
                     apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
+                }
+                Ok(Claim::HeldBy(h)) if h == cfg.peer_id => {
+                    // The other core still holds it. Take it only once its revision has
+                    // stopped moving for 300 ms (it no longer renews: lost, or handing
+                    // over); if it keeps renewing for 1 s, it is alive and active: stand down.
+                    if let Ok(Ok((_, rev))) =
+                        tokio::time::timeout(Duration::from_millis(150), lease.holder()).await
+                    {
+                        let now = t();
+                        match stale {
+                            Some((r, since)) if r == rev => {
+                                if now.saturating_sub(since) >= 300 {
+                                    seen = rev;
+                                }
+                            }
+                            Some(_) => {
+                                let first = *advancing_since.get_or_insert(now);
+                                if now.saturating_sub(first) >= 1_000 {
+                                    claiming = false;
+                                    stale = None;
+                                    advancing_since = None;
+                                    let acts = fo.on(Event::LeaseHeldByOther { at_ms: now });
+                                    apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
+                                    continue;
+                                }
+                                stale = Some((rev, now));
+                            }
+                            None => stale = Some((rev, now)),
+                        }
+                    }
                 }
                 Ok(Claim::HeldBy(_)) => {
                     claiming = false;
@@ -362,20 +402,32 @@ where
         }
 
         if fo.role() == Role::Active {
-            // Fencing: stop at once if the lease is no longer ours.
+            // Renew every 100 ms: fencing (a failed compare-and-set means the lease was taken:
+            // stop writing at once) and a busy lease stream, so a lost store server is seen
+            // straight away by the degraded rule.
             if now.saturating_sub(last_lease_check) >= 100 {
                 last_lease_check = now;
-                if let Ok(Ok((h, _))) =
-                    tokio::time::timeout(Duration::from_millis(150), lease.holder()).await
+                match lease
+                    .renew(&cfg.core_id, seen, Duration::from_millis(150))
+                    .await
                 {
-                    if h.as_deref() != Some(cfg.core_id.as_str()) {
+                    Ok(Ok(rev)) => seen = rev,
+                    Ok(Err(_)) => {
                         let acts = fo.on(Event::LeaseHeldByOther { at_ms: t() });
                         apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
                     }
+                    Err(_) => {}
                 }
+                lease_nodes = Some(lease.nodes_up(Duration::from_millis(150)).await);
+            } else if lease_nodes.is_none() {
+                lease_nodes = Some(lease.nodes_up(Duration::from_millis(150)).await);
             }
             // CORE-2: the degraded rule, checked every tick (TC-4.3-05: within 100 ms).
-            if let Some(c) = store.check_health(t(), &cfg.core_id).await {
+            let check_at = t();
+            let c = store
+                .check_health_with(check_at, &cfg.core_id, lease_nodes)
+                .await;
+            if let Some(c) = c {
                 if c.to == crate::degraded::Status::Degraded && fo.role() == Role::Active {
                     emit(
                         json!({"kind": "core_failover_started", "t_ms": t(), "core": cfg.core_id,

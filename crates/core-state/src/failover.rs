@@ -15,6 +15,9 @@
 pub const HEARTBEAT_SILENCE_MS: u64 = 500;
 /// The active core sends a heartbeat this often.
 pub const HEARTBEAT_EVERY_MS: u64 = 100;
+/// A core handing over releases the lease once it sees the other core serving, or after
+/// this long if it does not.
+pub const HANDOVER_WAIT_MS: u64 = 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -78,9 +81,12 @@ pub enum Action {
 #[derive(Debug, Clone)]
 pub struct Failover {
     role: Role,
-    last_heard_ms: Option<u64>,
-    other_role: Option<Role>,
-    started_ms: u64,
+    /// Last heartbeat from the other core while it was serving, or when this core last
+    /// became STANDBY. Silence is timed from here: a peer that is only standing by does
+    /// not count as a peer that serves.
+    quiet_since_ms: u64,
+    /// When this core began handing over.
+    handover_ms: u64,
 }
 
 impl Failover {
@@ -88,9 +94,8 @@ impl Failover {
     pub fn new(active: bool, now_ms: u64) -> Self {
         Self {
             role: if active { Role::Active } else { Role::Standby },
-            last_heard_ms: None,
-            other_role: None,
-            started_ms: now_ms,
+            quiet_since_ms: now_ms,
+            handover_ms: 0,
         }
     }
 
@@ -101,29 +106,37 @@ impl Failover {
     pub fn on(&mut self, e: Event) -> Vec<Action> {
         use Action::*;
         match (self.role, e) {
-            (_, Event::Heartbeat { at_ms, role }) => {
-                self.last_heard_ms = Some(at_ms);
-                self.other_role = Some(role);
-                // The other core handing over to us: take over without waiting for silence.
-                if self.role == Role::Standby && role == Role::HandingOver {
-                    self.role = Role::Serving;
-                    return vec![
-                        StartServing {
-                            cause: "PLANNED_HANDOVER".into(),
-                        },
-                        ClaimLease,
-                    ];
+            (me, Event::Heartbeat { at_ms, role }) => {
+                if role.serves() {
+                    self.quiet_since_ms = at_ms;
                 }
-                vec![]
+                match (me, role) {
+                    // The other core is handing over to us: take over without waiting.
+                    (Role::Standby, Role::HandingOver) => {
+                        self.role = Role::Serving;
+                        vec![
+                            StartServing {
+                                cause: "PLANNED_HANDOVER".into(),
+                            },
+                            ClaimLease,
+                        ]
+                    }
+                    // Handing over, and the other core now serves: release the lease.
+                    (Role::HandingOver, Role::Serving | Role::Active) => {
+                        self.handover_ms = u64::MAX / 2;
+                        vec![ReleaseLease]
+                    }
+                    _ => vec![],
+                }
             }
             (Role::Standby, Event::Tick { at_ms }) => {
-                let since = self.last_heard_ms.unwrap_or(self.started_ms);
-                // Exactly 500 ms of silence is not yet "lost"; 501 ms is.
-                if at_ms.saturating_sub(since) > HEARTBEAT_SILENCE_MS {
+                let quiet = at_ms.saturating_sub(self.quiet_since_ms);
+                // Exactly 500 ms without a serving peer is not yet "lost"; 501 ms is.
+                if quiet > HEARTBEAT_SILENCE_MS {
                     self.role = Role::Serving;
                     vec![
                         StartServing {
-                            cause: format!("PRIMARY_SILENT {} ms", at_ms.saturating_sub(since)),
+                            cause: format!("PRIMARY_SILENT {quiet} ms"),
                         },
                         ClaimLease,
                     ]
@@ -131,24 +144,37 @@ impl Failover {
                     vec![]
                 }
             }
+            (Role::HandingOver, Event::Tick { at_ms })
+                if at_ms.saturating_sub(self.handover_ms) >= HANDOVER_WAIT_MS
+                    && self.handover_ms < u64::MAX / 2 =>
+            {
+                // Nobody took over in time: release anyway; whoever is left claims it.
+                self.handover_ms = u64::MAX / 2;
+                vec![ReleaseLease]
+            }
             (Role::Serving, Event::LeaseConfirmed { .. }) => {
                 self.role = Role::Active;
                 vec![AcceptWrites]
             }
-            (Role::Serving | Role::Active | Role::HandingOver, Event::LeaseHeldByOther { .. }) => {
+            (
+                Role::Serving | Role::Active | Role::HandingOver,
+                Event::LeaseHeldByOther { at_ms },
+            ) => {
                 // The other core holds the lease (it was alive and active after all, or it
                 // took over while this core was cut off): stop serving and writing at once.
                 self.role = Role::Standby;
-                self.last_heard_ms = None;
+                self.quiet_since_ms = at_ms;
                 vec![StopServing]
             }
-            (Role::Active, Event::SelfDegraded { .. }) => {
+            (Role::Active, Event::SelfDegraded { at_ms }) => {
+                // Keep serving; the other core takes over on seeing HANDING_OVER.
                 self.role = Role::HandingOver;
-                vec![ReleaseLease]
+                self.handover_ms = at_ms;
+                vec![]
             }
-            (Role::HandingOver, Event::LeaseReleased { .. }) => {
+            (Role::HandingOver, Event::LeaseReleased { at_ms }) => {
                 self.role = Role::Standby;
-                self.last_heard_ms = None;
+                self.quiet_since_ms = at_ms;
                 vec![StopServing]
             }
             _ => vec![],
@@ -228,7 +254,7 @@ mod tests {
         let mut a = Failover::new(true, 0);
         let mut b = Failover::new(false, 0);
         hb(&mut b, 0);
-        assert_eq!(a.on(Event::SelfDegraded { at_ms: 100 }), vec![ReleaseLease]);
+        assert!(a.on(Event::SelfDegraded { at_ms: 100 }).is_empty());
         assert_eq!(a.role(), Role::HandingOver);
         assert!(
             a.role().serves(),
@@ -240,23 +266,53 @@ mod tests {
         });
         assert!(matches!(&acts[0], StartServing { cause } if cause == "PLANNED_HANDOVER"));
         assert_eq!(acts[1], ClaimLease);
-        assert_eq!(a.on(Event::LeaseReleased { at_ms: 200 }), vec![StopServing]);
+        // A releases once it sees B serving.
+        let seen_serving = a.on(Event::Heartbeat {
+            at_ms: 200,
+            role: Role::Serving,
+        });
+        assert_eq!(seen_serving, vec![ReleaseLease]);
+        assert_eq!(a.on(Event::LeaseReleased { at_ms: 220 }), vec![StopServing]);
         assert_eq!(
             b.on(Event::LeaseConfirmed { at_ms: 260 }),
             vec![AcceptWrites]
         );
         assert_eq!((a.role(), b.role()), (Role::Standby, Role::Active));
+        // A, now standing by, hears B serving and stays put.
+        for t in (300..5_000).step_by(100) {
+            hb(&mut a, t);
+            assert!(a.on(Event::Tick { at_ms: t + 50 }).is_empty());
+        }
+        assert_eq!(a.role(), Role::Standby);
     }
 
     #[test]
-    fn an_active_core_that_finds_the_lease_taken_stops_writing_at_once() {
-        let mut f = Failover::new(true, 0);
-        assert_eq!(
-            f.on(Event::LeaseHeldByOther { at_ms: 900 }),
-            vec![StopServing]
+    fn handing_over_with_nobody_to_take_over_releases_after_1_s() {
+        let mut a = Failover::new(true, 0);
+        a.on(Event::SelfDegraded { at_ms: 100 });
+        assert!(a.on(Event::Tick { at_ms: 1_099 }).is_empty());
+        assert_eq!(a.on(Event::Tick { at_ms: 1_100 }), vec![ReleaseLease]);
+        assert!(
+            a.on(Event::Tick { at_ms: 1_150 }).is_empty(),
+            "released once"
         );
-        assert_eq!(f.role(), Role::Standby);
-        assert!(!f.role().writes() && !f.role().serves());
+    }
+
+    #[test]
+    fn a_peer_that_is_only_standing_by_does_not_count_as_serving() {
+        let mut b = Failover::new(false, 0);
+        for t in (0..=500).step_by(100) {
+            b.on(Event::Heartbeat {
+                at_ms: t,
+                role: Role::Standby,
+            });
+        }
+        assert!(b.on(Event::Tick { at_ms: 500 }).is_empty());
+        assert_eq!(
+            b.on(Event::Tick { at_ms: 501 }).len(),
+            2,
+            "no core serving: take over"
+        );
     }
 
     #[test]

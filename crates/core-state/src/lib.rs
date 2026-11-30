@@ -39,6 +39,9 @@ pub const SUBJECT_PREFIX: &str = "core.state";
 pub const REPLICAS: usize = 3;
 /// How long a write waits for the majority's confirmation before it counts as not written.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a health observation waits for the stream's answer (CORE-2/CORE-3: checked
+/// every 50 ms, so a stream without a leader must not slow the checks down).
+pub const OBSERVE_TIMEOUT: Duration = Duration::from_millis(200);
 /// How long one read in [`Store::read_all`] is retried across a leader change.
 pub const READ_RETRY_FOR: Duration = Duration::from_secs(5);
 /// A write id seen again within this window is stored once.
@@ -252,10 +255,9 @@ impl Store {
 
     /// One observation for the degraded rule (CORE-2): consensus nodes present and current,
     /// and the slowest commit since the last call. If the stream cannot be asked within
-    /// 1 s (no leader), no node is counted as present.
+    /// OBSERVE_TIMEOUT (no leader), no node is counted as present.
     pub async fn observe(&mut self, at_ms: u64) -> degraded::Observation {
-        let nodes_up = match tokio::time::timeout(Duration::from_secs(1), self.stream.info()).await
-        {
+        let nodes_up = match tokio::time::timeout(OBSERVE_TIMEOUT, self.stream.info()).await {
             Ok(Ok(info)) => match &info.cluster {
                 Some(c) if c.leader.is_some() => {
                     1 + c
@@ -281,7 +283,24 @@ impl Store {
     /// `CORE_STATUS` event and, going DEGRADED, the Caution to the alarm sink. Call about
     /// every second.
     pub async fn check_health(&mut self, at_ms: u64, core_id: &str) -> Option<degraded::Change> {
-        let o = self.observe(at_ms).await;
+        self.check_health_with(at_ms, core_id, None).await
+    }
+
+    /// As [`Store::check_health`], counting a node missing if `other_nodes_up` (another
+    /// stream on the same servers, such as the lease, CORE-3) says so. An idle stream
+    /// notices a lost follower only after about 10 s; a stream written every 100 ms
+    /// notices at once.
+    pub async fn check_health_with(
+        &mut self,
+        at_ms: u64,
+        core_id: &str,
+        other_nodes_up: Option<usize>,
+    ) -> Option<degraded::Change> {
+        let mut o = self.observe(at_ms).await;
+        if let Some(n) = other_nodes_up {
+            o.nodes_up = o.nodes_up.min(n);
+            self.last_nodes_up = o.nodes_up;
+        }
         let c = self.rule.observe(o)?;
         (self.alarm)(c.event(core_id));
         if let Some(a) = c.alert(core_id) {

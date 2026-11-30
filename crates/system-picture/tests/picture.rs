@@ -530,3 +530,16 @@ fn keeps_up_with_75000_updates_a_second() {
         "{per_s:.0} updates a second, need twice 75,000"
     );
 }
+
+#[test]
+fn two_reports_from_one_edge_are_never_the_same_aircraft() {
+    let a = report("EDGE-A", "1", 0, 0.0, 0.0, 300.0, 90.0, Some(9_000.0), None);
+    let mut b = a.clone();
+    b.track_id = "EDGE-A-T2".into();
+    assert!(!nexus_system_picture::compatible(&a, &b));
+    b.edge = "EDGE-B".into();
+    assert!(
+        nexus_system_picture::compatible(&a, &b),
+        "identical reports from two edges"
+    );
+}

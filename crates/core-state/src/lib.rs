@@ -105,6 +105,7 @@ pub struct Store {
     /// Slowest commit since the last `observe` (CORE-2), in ms.
     slowest_ms: Option<f64>,
     rule: degraded::DegradedRule,
+    last_nodes_up: usize,
 }
 
 impl Store {
@@ -125,6 +126,7 @@ impl Store {
             alarm: Box::new(alarm),
             slowest_ms: None,
             rule: degraded::DegradedRule::new(),
+            last_nodes_up: REPLICAS,
         })
     }
 
@@ -263,6 +265,7 @@ impl Store {
             },
             _ => 0,
         };
+        self.last_nodes_up = nodes_up;
         degraded::Observation {
             at_ms,
             nodes_up,
@@ -281,6 +284,11 @@ impl Store {
             (self.alarm)(a);
         }
         Some(c)
+    }
+
+    /// Nodes present at the last observation.
+    pub fn last_nodes_up(&self) -> usize {
+        self.last_nodes_up
     }
 
     /// The core's status under the degraded rule.

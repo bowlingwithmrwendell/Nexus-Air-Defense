@@ -354,6 +354,7 @@ where
     // since when its revision has been moving.
     let mut stale: Option<(u64, u64)> = None;
     let mut advancing_since: Option<u64> = None;
+    let mut last_grace_check = 0u64;
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -378,6 +379,20 @@ where
         sh.lock().unwrap().role = Some(fo.role());
         let now = t();
 
+        // Start-up grace ends as soon as the other core is seen holding the lease.
+        if fo.role() == Role::Standby
+            && fo.in_startup_grace(now)
+            && now.saturating_sub(last_grace_check) >= 100
+        {
+            last_grace_check = now;
+            if let Ok(Ok((Some(h), _))) =
+                tokio::time::timeout(Duration::from_millis(150), lease.holder()).await
+            {
+                if h != cfg.core_id {
+                    fo.end_startup_grace(now);
+                }
+            }
+        }
         let acts = fo.on(Event::Tick { at_ms: now });
         apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
 

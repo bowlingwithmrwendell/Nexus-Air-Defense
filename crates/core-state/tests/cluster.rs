@@ -1039,3 +1039,35 @@ async fn a_standby_takes_only_a_lease_that_is_no_longer_renewed() {
     eprintln!("CORE3_STALE_TAKEOVER_MS {}", t0.elapsed().as_millis());
     assert_eq!(holder.holder().await.unwrap().0.as_deref(), Some("CORE-B"));
 }
+
+/// CORE-3: the active core's site is lost moments after the pair starts, possibly before the
+/// standby has heard a single heartbeat. The standby still serves well within the RTO
+/// (the start-up grace ends once it sees the other core holding the lease).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_lost_just_after_start_still_fails_over_within_the_rto() {
+    use nexus_core_state::failover::Role;
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let _ = open(&c).await;
+    let origin = origin_now();
+    let mut a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    let b = start_node(&c, "CORE-B", "CORE-A", false, 1, origin);
+    wait_roles(&a, &b, Role::Active, Role::Standby, Duration::from_secs(20)).await;
+    let t_out = a.now_ms();
+    a.stop();
+    c.down(0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let served = loop {
+        if let Some(e) = b
+            .drain_events()
+            .into_iter()
+            .find(|e| e["kind"] == "core_failover_complete")
+        {
+            break e["t_ms"].as_u64().unwrap() - t_out;
+        }
+        assert!(Instant::now() < deadline, "B never served");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    eprintln!("CORE3_EARLY_OUTAGE_SERVING_MS {served}");
+    assert!(served <= 5_000, "serving {served} ms after the outage");
+}

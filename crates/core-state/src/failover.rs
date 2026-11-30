@@ -111,6 +111,19 @@ impl Failover {
         self.role
     }
 
+    /// Ends the start-up grace: the standby has seen the other core holding the lease, so
+    /// that core has started, and silence from now on means loss after the usual 500 ms.
+    pub fn end_startup_grace(&mut self, at_ms: u64) {
+        if self.quiet_since_ms > at_ms {
+            self.quiet_since_ms = at_ms;
+        }
+    }
+
+    /// True while the start-up grace is still running at `at_ms`.
+    pub fn in_startup_grace(&self, at_ms: u64) -> bool {
+        self.quiet_since_ms > at_ms
+    }
+
     pub fn on(&mut self, e: Event) -> Vec<Action> {
         use Action::*;
         match (self.role, e) {
@@ -330,6 +343,20 @@ mod tests {
         let mut f = Failover::new(false, 10_000);
         assert!(f.on(Event::Tick { at_ms: 20_000 }).is_empty());
         assert_eq!(f.on(Event::Tick { at_ms: 20_001 }).len(), 2);
+    }
+
+    #[test]
+    fn seeing_the_other_core_hold_the_lease_ends_the_start_up_grace() {
+        let mut f = Failover::new(false, 0);
+        assert!(f.in_startup_grace(100));
+        f.end_startup_grace(100);
+        assert!(!f.in_startup_grace(100));
+        assert!(f.on(Event::Tick { at_ms: 600 }).is_empty());
+        assert_eq!(
+            f.on(Event::Tick { at_ms: 601 }).len(),
+            2,
+            "lost 501 ms after"
+        );
     }
 
     #[test]

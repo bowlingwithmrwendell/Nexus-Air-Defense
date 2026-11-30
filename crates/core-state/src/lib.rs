@@ -35,6 +35,8 @@ pub const SUBJECT_PREFIX: &str = "core.state";
 pub const REPLICAS: usize = 3;
 /// How long a write waits for the majority's confirmation before it counts as not written.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long one read in [`Store::read_all`] is retried across a leader change.
+pub const READ_RETRY_FOR: Duration = Duration::from_secs(5);
 /// A write id seen again within this window is stored once.
 pub const DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
 
@@ -195,6 +197,8 @@ impl Store {
     }
 
     /// Every stored record, oldest first (for checks and recovery; not for the hot path).
+    /// Right after a leader change the stream can answer "temporarily unavailable" (503);
+    /// each read is retried for up to [`READ_RETRY_FOR`] before giving up.
     pub async fn read_all(&mut self) -> Result<Vec<Record>, String> {
         let info = self.stream.info().await.map_err(|e| e.to_string())?;
         let (first, last) = (info.state.first_sequence, info.state.last_sequence);
@@ -203,15 +207,22 @@ impl Store {
             return Ok(out);
         }
         for seq in first..=last {
-            match self.stream.get_raw_message(seq).await {
-                Ok(m) => out.push(Record {
-                    seq,
-                    subject: m.subject.to_string(),
-                    id: m.headers.get("Nats-Msg-Id").map(|v| v.as_str().to_string()),
-                    payload: m.payload.to_vec(),
-                }),
-                Err(e) => return Err(format!("read {seq}: {e}")),
-            }
+            let started = Instant::now();
+            let m = loop {
+                match self.stream.get_raw_message(seq).await {
+                    Ok(m) => break m,
+                    Err(_) if started.elapsed() < READ_RETRY_FOR => {
+                        tokio::time::sleep(Duration::from_millis(100)).await
+                    }
+                    Err(e) => return Err(format!("read {seq}: {e}")),
+                }
+            };
+            out.push(Record {
+                seq,
+                subject: m.subject.to_string(),
+                id: m.headers.get("Nats-Msg-Id").map(|v| v.as_str().to_string()),
+                payload: m.payload.to_vec(),
+            });
         }
         Ok(out)
     }

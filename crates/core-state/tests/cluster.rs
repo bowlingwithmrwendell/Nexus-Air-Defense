@@ -925,3 +925,55 @@ async fn probe_peer_info_when_idle() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
+
+/// CORE-3 fencing: if the lease is taken from the active core (here by force, as a core
+/// that wrongly judged it lost would), the active core stops writing within a renewal.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_active_core_whose_lease_is_taken_stops_writing_at_once() {
+    use nexus_core_state::failover::Role;
+    use nexus_core_state::lease::{Claim, Lease};
+    let Some(bin) = server_binary() else { return };
+    let c = Cluster::start(bin);
+    let _ = open(&c).await;
+    let origin = origin_now();
+    let a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while a.role() != Some(Role::Active) {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let intruder = Lease::open_existing(c.client().await).await.unwrap();
+    // The active core renews every 100 ms, so read and claim until the claim lands.
+    let mut t0 = Instant::now();
+    for _ in 0..20 {
+        let (_, rev) = intruder.holder().await.unwrap();
+        t0 = Instant::now();
+        if matches!(
+            intruder.claim("CORE-X", rev).await.unwrap(),
+            Claim::Confirmed { .. }
+        ) {
+            break;
+        }
+    }
+    assert_eq!(
+        intruder.holder().await.unwrap().0.as_deref(),
+        Some("CORE-X")
+    );
+    while a.role() == Some(Role::Active) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "still writing without the lease"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    eprintln!("CORE3_FENCED_MS {}", t0.elapsed().as_millis());
+    assert_eq!(a.role(), Some(Role::Standby));
+    let before = a.acked().len();
+    a.write("audit", "core", "fenced", b"{}".to_vec()).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        a.acked().len(),
+        before,
+        "a fenced core acknowledged a write"
+    );
+}

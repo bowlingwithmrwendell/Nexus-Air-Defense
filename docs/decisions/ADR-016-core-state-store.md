@@ -27,7 +27,7 @@ Blueprint 4.3 asks for zero data loss when the active core is lost. SP-4 measure
 ## Consequences
 
 - The core's writers (audit log, system picture, sessions) must retry `NotConfirmed` writes with the same id. CORE-3 wires the store into the shipped core with failover.
-- **Risk for CORE-3 — an unplanned loss of the leader's server can exceed the RTO ≤ 5 s.** Writes are never lost (RPO 0 holds), but they pause for the 4–9 s election. Options for CORE-3, for the Product Owner to choose:
+- **Risk for CORE-3 — an unplanned loss of the leader's server pauses state writes past 5 s.** Writes are never lost (RPO 0 holds), but they pause for the 4–9 s election. **Decided (Product Owner, 2026-11-30): option 2 — "No outages is always the way to proceed."** RTO ≤ 5 s is measured at the operator's screen: the core keeps the picture live from memory and buffers state writes, retrying them with the same ids, while the election runs. CORE-3's tests measure the operator's view, plus no lost acknowledged write. The options were:
   1. Accept RTO ≤ 10 s for an unplanned loss and ≤ 5 s for a planned one (maintenance always calls `step_down` first). The core buffers writes during the pause and retries them with the same ids.
   2. Keep RTO ≤ 5 s by having the core keep showing the picture from memory during the pause, so operators see no outage; only state writes wait. RTO then measures the operator's view, not the store.
   3. Look for a store with a shorter, configurable election timeout (new spike; reopens SP-4).
@@ -39,4 +39,4 @@ Blueprint 4.3 asks for zero data loss when the active core is lost. SP-4 measure
 - [x] JetStream R3 as the state store (SP-4, 2026-11-29)
 - [x] Three sites; nearest other site within ~30 ms (SP-4, 2026-11-29)
 - [ ] The 2 s write timeout and the "retry with the same id" rule for every writer
-- [ ] Unplanned-loss RTO: option 1, 2 or 3 above (needed before CORE-3)
+- [x] Unplanned-loss RTO: option 2, no outage at the operator's screen (2026-11-30)

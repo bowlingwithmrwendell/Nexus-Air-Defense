@@ -51,16 +51,17 @@ Three new sub-features under Feature 3 (#12):
 | **PM-6** | **Health inference at the core:** `predicted_failure_probability_1h` filled, `FailoverGate` wired, explanation on the console | FR-2.2, 4.3 · TC-4.3-03, TC-4.3-04 | 3 + 2 = **5** | PM-5 | yes |
 | **PM-7** | **Turning-flight prediction:** a constant-turn-rate model alongside the straight-line one, so a track already in a turn is predicted along its arc; re-measured on PM-3's held-out flights, then PM-2 re-checked (Product Owner, 2026-11-29: PM-3 option 2, after option 1) | FR-2.1 · PM-3 evidence | 3 + 2 = **5** | PM-2, PM-3 | yes |
 | **SP-4** | **Spike: core state store and region-to-region replication.** RPO 0 needs a write acknowledged in both regions. Options: NATS JetStream clustered streams (already ADR-002), an embedded Raft library, or a replicated database. Measures commit latency against the 50 ms degraded rule | 4.3 · TC-4.3-02, TC-4.3-07 | 2 + 1 = **3** | — | yes |
-| **CORE-1** | **Core state with no lost writes:** three consensus nodes per region; every acknowledged track and audit write survives the loss of the active core; quorum loss stops writes safely with a P1 | 4.3 · TC-4.3-02, TC-4.3-07 | 5 + 3 = **8** | SP-4 | after SP-4 |
-| **CORE-2** | **Degraded-core rule:** a node lost > 5 s or write-commit latency > 50 ms for 10 s marks the core DEGRADED (Caution); exact boundaries tested | 4.3 · TC-4.3-05 | 3 + 2 = **5** | CORE-1 | after SP-4 |
-| **CORE-3** | **Failover to the secondary core in ≤ 5 s:** operator sessions and edge tunnels move; no re-login, no lost acknowledgment | 4.3 · TC-4.3-01, TC-4.3-06 | 5 + 3 = **8** | CORE-1, CORE-2 | after SP-4 |
-| **CORE-4** | **Corroborated predictive failover:** score > 0.85 for 3 evaluations over ≥ 30 s plus DEGRADED or an alarm metric; a score alone gives a Caution with a single-action "Fail over now" | 4.3 · TC-4.3-03, TC-4.3-04 | 3 + 2 = **5** | PM-6, CORE-3 | after SP-4 |
-| **CORE-5** | **Controlled failback:** the primary resyncs before taking traffic; operator approves; logged | 4.3 · TC-4.3-08 | 3 + 2 = **5** | CORE-3 | after SP-4 |
+| **CORE-1** | **Core state with no lost writes:** three consensus nodes per region; every acknowledged track and audit write survives the loss of the active core; quorum loss stops writes safely with a P1 | 4.3 · TC-4.3-02, TC-4.3-07 | 5 + 3 = **8** | SP-4 | yes (SP-4 decided 2026-11-29) |
+| **CORE-2** | **Degraded-core rule:** a node lost > 5 s or write-commit latency > 50 ms for 10 s marks the core DEGRADED (Caution); exact boundaries tested | 4.3 · TC-4.3-05 | 3 + 2 = **5** | CORE-1 | yes (SP-4 decided 2026-11-29) |
+| **CORE-3** | **Failover to the secondary core in ≤ 5 s:** operator sessions and edge tunnels move; no re-login, no lost acknowledgment | 4.3 · TC-4.3-01, TC-4.3-06 | 5 + 3 = **8** | CORE-1, CORE-2 | yes (SP-4 decided 2026-11-29) |
+| **CORE-4** | **Corroborated predictive failover:** score > 0.85 for 3 evaluations over ≥ 30 s plus DEGRADED or an alarm metric; a score alone gives a Caution with a single-action "Fail over now" | 4.3 · TC-4.3-03, TC-4.3-04 | 3 + 2 = **5** | PM-6, CORE-3 | yes (SP-4 decided 2026-11-29) |
+| **CORE-5** | **Controlled failback:** the primary resyncs before taking traffic; operator approves; logged | 4.3 · TC-4.3-08 | 3 + 2 = **5** | CORE-3 | yes (SP-4 decided 2026-11-29) |
+| **CORE-7** | **Third site:** a vote-and-copy replica site with no operators (config, mTLS, monitoring); TC-4.3-07 with each site lost in turn (SP-4 decision 4) | 4.3 · TC-4.3-07 | 3 + 2 = **5** | CORE-1 | yes |
 | **CORR-1** | **One system track per aircraft across edges:** where edge coverage overlaps, the core joins their tracks into one; duplicates and swaps counted | 2.2, FR-1.2 | 5 + 3 = **8** | SC-2 | yes |
 | **CORE-6** | **NO COVERAGE on dual edge loss:** when no neighbour takes a lost site's feeds in time, the core marks the sector NO COVERAGE on every console within 1 s, shows its last tracks as stale, Warning/Critical alert, P1 | 4.5 | 3 + 2 = **5** | SC-2, C-3 | yes |
-| | **Feature 3 total** (with PM-7) | | **78** | | |
+| | **Feature 3 total** (with PM-7, CORE-7) | | **83** | | |
 | **G-6** | NIST AI RMF and DoD Responsible AI mapping (#57) | G-1 | 1 + 2 = **3** | G-5 | yes |
-| | **All proposed** | | **81** | | |
+| | **All proposed** | | **86** | | |
 
 Neighbour re-homing itself (4.5, edge side) stays with Feature 2.
 
@@ -90,7 +91,7 @@ Sprint 8 runs **Dec 13 – Dec 26**. CORR-1, CORE-6 and G-6 (16 points) move to 
 | Sprint 7 (committed) | 48 | yes |
 | Sprint 8 (proposed) | 29 | **yes** (SP-3 decisions answered 2026-11-29) |
 | Sprint 9 candidates ready now (PM-7, CORR-1, CORE-6, G-6) | 21 | yes |
-| Sprint 9 Feature 3 candidates (CORE-1 … CORE-5) | 31 | after SP-4 |
+| Sprint 9–10 Feature 3 candidates (CORE-1 … CORE-5, CORE-7) | 36 | yes (SP-4 decided 2026-11-29) |
 | **Refined and ready** | **98** (48 + 29 + 21) | meets the ~85-point (two-sprint) rule |
 
 ## Delivery forecast
@@ -108,7 +109,7 @@ Not in this forecast: Features 2 and 4 still have open sub-features (#199, #200,
 ## Open questions for the Product Owner
 
 1. **SP-3 decisions (#328) — answered 2026-11-29:** method A for trajectories, logistic regression for health, and the section 3 measures as the acceptance bar are all approved. Training tool: Python with scikit-learn first, offline; the product reads the signed weights in Rust; Rust with `linfa` later only if wanted. All six PM stories are ready.
-2. **Region-to-region RPO 0:** blueprint 4.3 says "synchronous Raft consensus across core state stores". Across regions, that adds the link's round trip to every write. SP-4 will measure it. Is a write that waits for the second region acceptable, or should RPO 0 apply within a region only?
+2. ~~Region-to-region RPO 0~~ **Answered by SP-4 (approved 2026-11-29):** three sites; JetStream R3; nearest site within ~30 ms; CORE-7 added. Original question: blueprint 4.3 says "synchronous Raft consensus across core state stores". Across regions, that adds the link's round trip to every write. SP-4 will measure it. Is a write that waits for the second region acceptable, or should RPO 0 apply within a region only?
 3. ~~Christmas capacity~~ **Answered:** 7 working days; Sprint 8 resized to 29 points.
 4. ~~E-4 and E-5 splits~~ **Answered:** E-4 only (5 + 3).
 

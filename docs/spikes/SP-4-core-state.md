@@ -1,6 +1,6 @@
 # SP-4 — Core state store and region-to-region replication
 
-**Story:** SP-4 (proposed in the Sprint 8 refinement, 3 points) · **Status:** draft for the Product Owner · **Date:** 2026-11-29
+**Story:** SP-4 (proposed in the Sprint 8 refinement, 3 points) · **Status:** decided (Product Owner, 2026-11-29: all four decisions approved) · **Date:** 2026-11-29
 **Blueprint:** 4.3 (RTO ≤ 5 s, RPO = 0 "via synchronous Raft consensus across core state stores"; degraded when write-commit latency > 50 ms for 10 s) · **Tests it unblocks:** TC-4.3-01, -02, -05, -07
 **Measured with:** `docs/spikes/sp4/commit_latency.py` (three local NATS servers, region delays added by a proxy on every route; synthetic payloads only, G-4)
 
@@ -74,7 +74,7 @@ A rule of thumb from AWS: about 1 ms of round trip for every 100 km.
 | CORE-3 Failover ≤ 5 s (8) | Unchanged |
 | New: **CORE-7 Third site** (3 + 2 = 5) | A vote-and-copy replica site with no operators: config, mTLS, monitoring; TC-4.3-07 with each site lost in turn |
 
-## Decisions for the Product Owner
+## Decisions for the Product Owner — approved 2026-11-29
 
 1. **JetStream R3** as the core state store.
 2. **Three sites** for zero loss across regions (two operating regions and a small third site), instead of two.

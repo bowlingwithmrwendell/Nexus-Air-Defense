@@ -796,7 +796,7 @@ async fn a_degraded_active_core_hands_over_to_the_other_core() {
     use nexus_core_state::failover::Role;
     let Some(bin) = server_binary() else { return };
     let mut c = Cluster::start(bin);
-    let _ = open(&c).await;
+    let (mut st, _) = open(&c).await;
     let origin = origin_now();
     // Both cores on the two servers that stay up; the third is the one lost.
     let a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
@@ -807,6 +807,20 @@ async fn a_degraded_active_core_hands_over_to_the_other_core() {
             .unwrap();
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
+    // The lost server must be a follower of the state stream: if it led it, the election
+    // would reveal the loss by itself and hide whether the lease stream's count is used.
+    let lost = c.names[2].clone();
+    for _ in 0..10 {
+        if st.cluster().await.unwrap().0.as_deref() != Some(lost.as_str()) {
+            break;
+        }
+        let _ = st.step_down().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_ne!(
+        st.cluster().await.unwrap().0.as_deref(),
+        Some(lost.as_str())
+    );
     let t_loss = a.now_ms();
     c.down(2);
     let mut started = None;

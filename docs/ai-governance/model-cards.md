@@ -97,7 +97,7 @@ The three inputs that pushed the score up most are named with their values. The 
   | 180 s | 0.98 NM | 24.1 NM | 70% | 3.7 NM |
   | 300 s | 7.8 NM | 42.4 NM | 61% | 7.1 NM |
 
-  By profile, inside the ellipse at 30 / 120 / 300 s: straight 100 / 100 / 100%, speed change 99 / 98 / 98%, approach 94 / 79 / 40%, turn 87 / 68 / 27%, S-turns 27 / 29 / 61%. **The ellipse is honest for straight flight and speed changes, and too small during and after turns:** a constant-velocity method cannot see a turn coming. Widening it until 95% of turns fit (manoeuvre noise ×64) makes a straight flight's 300 s ellipse 37 NM, too wide to warn of anything. Product Owner decision pending (PM-3 PR).
+  By profile, inside the ellipse at 30 / 120 / 300 s: straight 100 / 100 / 100%, speed change 99 / 98 / 98%, approach 94 / 79 / 40%, turn 87 / 68 / 27%, S-turns 27 / 29 / 61%. **The ellipse is honest for straight flight and speed changes, and too small during and after turns:** a constant-velocity method cannot see a turn coming. Widening it until 95% of turns fit (manoeuvre noise ×64) makes a straight flight's 300 s ellipse 37 NM, too wide to warn of anything. **Product Owner, 2026-11-29: option 1 now (alert only on 30–120 s, PM-2), then option 2 (a turning-flight model, PM-7).**
 
 ## Product Owner review
 

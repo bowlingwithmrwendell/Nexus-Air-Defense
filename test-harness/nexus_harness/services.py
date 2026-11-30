@@ -500,14 +500,17 @@ class ServicesTarget(Target):
         while True:
             roles = {c: self._core_role(c) for c in self.CORES}
             ready = all(self._core(c).call("failover_status")["ready"] for c in self.CORES)
-            if roles == {"CORE-A": "ACTIVE", "CORE-B": "STANDBY"} and ready:
+            # Core A is the primary, but if it is slow to start, core B takes the lease after
+            # its 10 s grace: either way, one core active and the other standing by.
+            if sorted(roles.values()) == ["ACTIVE", "STANDBY"] and ready:
                 break
             if time.monotonic() > deadline:
                 raise ServiceError(f"core pair did not settle: {roles}")
             time.sleep(0.05)
         self._core_pair = True
         # One operator signed in before anything fails (TC-4.3-01: no re-login after).
-        self._core("CORE-A").call("session_open", token=self.SESSION, operator="op-harness")
+        active = next(c for c, r in roles.items() if r == "ACTIVE")
+        self._core(active).call("session_open", token=self.SESSION, operator="op-harness")
         deadline = time.monotonic() + 10.0
         while not all(self._core(c).call("session_valid", token=self.SESSION)["valid"]
                       for c in self.CORES):

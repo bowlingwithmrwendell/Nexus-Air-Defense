@@ -452,3 +452,47 @@ fn operational_and_training_never_connect_over_the_bus() {
     op.destroy(&st).unwrap();
     tr.destroy(&st).unwrap();
 }
+
+/// CORR-1: the same aircraft from two edges whose coverage overlaps is one system track; a
+/// second aircraft is another.
+#[test]
+fn two_edges_reporting_one_aircraft_give_one_system_track() {
+    let Some((_l, bin)) = ready() else { return };
+    let bus = Bus::start(&bin);
+    let st = store();
+    let (a, ka) = (edge(1), key_id());
+    let (b, kb) = (edge(2), key_id());
+    let keys_a = LinkKeys::generate(&st, &a, &ka).unwrap();
+    let keys_b = LinkKeys::generate(&st, &b, &kb).unwrap();
+    let core = start_core(&bus.cfg("core"), &format!("{a}:{ka},{b}:{kb}"));
+    let with_cov = |mut v: Value, lat: f64| {
+        v["sensor_fusion"] = json!({"source_count": 1, "confidence_score": 0.9,
+            "covariance_matrix_3x3": [30000.0, 0.0, 0.0, 0.0, 30000.0, 0.0, 0.0, 0.0, 900.0]});
+        v["kinematics"]["latitude_deg"] = json!(lat);
+        v
+    };
+    let t = now_ms();
+    let mut sa = Sender::connect(&bus.cfg("edge"), &a).unwrap();
+    let mut sb = Sender::connect(&bus.cfg("edge"), &b).unwrap();
+    sa.send_track(&st, &keys_a, with_cov(track(&a, t, 1), 32.9))
+        .unwrap();
+    let first = core.next("track_accepted");
+    sb.send_track(&st, &keys_b, with_cov(track(&b, t, 7), 32.9))
+        .unwrap();
+    let second = core.next("track_accepted");
+    sb.send_track(&st, &keys_b, with_cov(track(&b, t, 8), 33.4))
+        .unwrap();
+    let third = core.next("track_accepted");
+    assert!(first["system_track"].is_string(), "{first}");
+    assert_eq!(
+        first["system_track"], second["system_track"],
+        "same aircraft, two edges"
+    );
+    assert_ne!(
+        first["system_track"], third["system_track"],
+        "30 NM away: another aircraft"
+    );
+    drop(core);
+    keys_a.destroy(&st).unwrap();
+    keys_b.destroy(&st).unwrap();
+}

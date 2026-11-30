@@ -17,6 +17,8 @@ nexus-harness-control = { workspace = true, optional = true }
 nexus-keystore = { path = "../../crates/keystore" }
 nexus-track-link = { path = "../../crates/track-link" }
 nexus-uplink = { path = "../../crates/uplink" }
+# CORR-1: one system track per aircraft across edges.
+nexus-system-picture = { path = "../../crates/system-picture" }
 serde_json.workspace = true
 # N-10 harness builds: check health messages from the edges.
 nexus-node-health = { path = "../../crates/node-health", optional = true }

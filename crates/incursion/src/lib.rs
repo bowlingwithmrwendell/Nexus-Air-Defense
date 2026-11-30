@@ -320,7 +320,7 @@ impl Watch {
 /// The C-3 alert event for a new incursion vector.
 pub fn alert_event(i: &Incursion, edge_id: &str, now_ms: u64) -> Value {
     json!({"kind": "alert", "t_ms": now_ms, "level": "CAUTION",
-           "message": i.message(edge_id), "source": "incursion",
+           "message": i.message(edge_id), "origin": "incursion",
            "track_id": i.track_id, "airspace": i.airspace, "within_s": i.within_s,
            "probability": (i.probability * 100.0).round() / 100.0})
 }

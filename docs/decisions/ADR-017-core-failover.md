@@ -1,6 +1,6 @@
 # ADR-017 — Core failover with no outage at the operator's screen
 
-**Story:** CORE-3 · **Status:** Proposed · **Date:** 2026-11-30
+**Story:** CORE-3 · **Status:** Proposed (built; for Product Owner review) · **Date:** 2026-11-30
 **Blueprint:** 4.3 (RTO ≤ 5 s, RPO 0) · **Builds on:** ADR-016 (state store; Product Owner decision 2026-11-30: option 2, "No outages is always the way to proceed") · **Tests:** `test-harness/tests/test_4_3_core_failover.py` (TC-4.3-01, -02, -05, -06)
 
 ## Context
@@ -30,10 +30,22 @@ Two regional cores (primary and secondary) share the state store of ADR-016: one
    - **The claim is a compare-and-set from the revision the standby last saw** while the old holder was alive (`Lease::claim(me, seen_revision)`). If the lease has changed since, the claim fails and names the holder. A core therefore never takes the lease from a holder it has not seen fail, and two cores claiming from the same revision cannot both win. (A first version re-read the revision at claim time; the race test caught both cores being told "confirmed".)
 3. **A serving-but-not-yet-active core is honest.** Consoles show "Failover in progress — writes paused" (Caution) until the lease is confirmed. Acknowledgements arrive only after commit, so nothing is ever shown as written that is not.
 4. **Sessions survive.** Operator sessions are state-store records (written once at sign-in). The secondary validates a presented session against its copy, so no re-login. Edge tunnels reconnect to the secondary with their existing certificates (`connect_cluster` lists both cores).
-5. **Triggers.** A full outage (no heartbeat), or the primary's own degraded rule (CORE-2: node lost > 5 s, or commits > 50 ms for 10 s), checked **every 50 ms**, so failover starts within 100 ms of the boundary (TC-4.3-05). A degraded primary hands over in an orderly way: it steps the store's leadership away if it holds it (ADR-016: ~53 ms) and releases the lease.
-6. **RTO as measured.** TC-4.3-01's `core_failover_complete` is logged when the secondary is serving consoles with sessions intact. The lease confirmation time is logged separately (`core_writes_resumed`) and must come before any write is acknowledged.
+5. **Renewal and fencing.** The active core renews the lease every 100 ms by compare-and-set on its own revision. A failed renewal means the lease was taken: it stops writing and serving at once. Renewals also keep the lease's stream busy, so a lost store server is seen immediately (an idle stream noticed one only after about 10 s). A standby takes over a lease only once its revision has stopped advancing for 300 ms (its holder no longer renews); if it keeps advancing for 1 s, the holder is alive and the standby stands down.
+6. **Silence counts only from a serving peer.** A heartbeat from a core that is itself standing by does not reset the 500 ms timer, so two standing-by cores never wait on each other. A core handing over keeps serving until it sees the other core serving (or 1 s), then releases the lease.
+7. **Triggers.** A full outage (no heartbeat), or the primary's own degraded rule (CORE-2: node lost > 5 s, or commits > 50 ms for 10 s), checked **every 50 ms**, so failover starts within 100 ms of the boundary (TC-4.3-05). A degraded primary hands over in an orderly way: it steps the store's leadership away if it holds it (ADR-016: ~53 ms) and releases the lease.
+8. **RTO as measured.** TC-4.3-01's `core_failover_complete` is logged when the secondary is serving consoles with sessions intact. The lease confirmation time is logged separately (`core_writes_resumed`) and must come before any write is acknowledged.
 
-## Measured (local three-server store, `crates/core-state/tests/cluster.rs`)
+## Measured
+
+Local three-server store, `crates/core-state/tests/cluster.rs`, two real core nodes:
+
+- **Full site outage** (core A and its store server lost together): core B serving consoles **501–562 ms** later, with the operator's session valid (no re-login); writes resumed when the lease confirmed, 0.5–6.6 s; no acknowledged write lost or stored twice.
+- **Degraded active core** (a store server lost for good, core A up): failover started **5.05–5.35 s** after the loss, cause `CORE_DEGRADED NODE_LOST`; orderly handover, core B active and writing. Never before 5 s; up to ~350 ms after it, from the 100 ms renewal plus the check.
+- **Quorum loss through the core**: nothing acknowledged, every attempt `write_rejected NO_QUORUM`, one P1, writes kept for retry.
+
+Services harness (`test-harness`, real `nexus-core` processes, `--target=services`): TC-4.3-01, TC-4.3-02 and TC-4.3-07 pass unchanged. TC-4.3-03/04 (predictive, CORE-4), TC-4.3-05 (needs commit-latency injection) and TC-4.3-08 (failback, CORE-5) are named skips.
+
+Lease (same file):
 
 - Two cores racing for the lease from the same revision, 20 rounds: exactly one confirmed each round; the other told who holds it.
 - The server leading the lease's stream lost: a claim stays unresolved (never falsely confirmed) and is confirmed **4.5–7.9 s** later (5 runs), the NATS election of ADR-016. This is why serving starts at 500 ms of silence and does not wait for the lease.

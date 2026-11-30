@@ -60,6 +60,9 @@ struct Shared {
     sessions: HashSet<String>,
     /// Heartbeats from the other core not yet fed to the role machine.
     peer_beats: Vec<(u64, Role)>,
+    /// A request to read every stored id back (checks), and its answer.
+    read_requested: bool,
+    stored: Option<Result<Vec<String>, String>>,
     stop: bool,
 }
 
@@ -153,6 +156,36 @@ impl Node {
         std::mem::take(&mut self.shared.lock().unwrap().events)
     }
 
+    /// Every write id in the store, oldest first, read through this core (for checks such
+    /// as TC-4.3-02). Waits up to `within`.
+    pub fn stored_ids(&self, within: Duration) -> Result<Vec<String>, String> {
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.stored = None;
+            s.read_requested = true;
+        }
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            if let Some(r) = self.shared.lock().unwrap().stored.take() {
+                return r;
+            }
+            if std::time::Instant::now() > deadline {
+                return Err("store read not answered in time".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// True if an event of `kind` names one of `ids` (without taking the events).
+    pub fn has_event_for(&self, kind: &str, ids: &HashSet<String>) -> bool {
+        self.shared
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e["kind"] == kind && e["id"].as_str().is_some_and(|i| ids.contains(i)))
+    }
+
     /// Opens an operator session: a state write every core sees.
     pub fn open_session(&self, token: &str, operator: &str) -> Result<(), String> {
         let body = json!({"operator": operator}).to_string().into_bytes();
@@ -196,13 +229,28 @@ where
             e["t_ms"] = json!(now_ms(origin));
             if e["kind"] == "alert" {
                 // The harness reads alerts by priority (TC-4.3-07).
-                e["source"] = json!("core-state");
+                e["origin"] = json!("core-state");
             }
             sh.lock().unwrap().events.push(e)
         }
     };
-    let mut store = Store::open(client.clone(), alarm).await?;
-    let lease = Lease::open(client.clone()).await?;
+    // At start-up the store's servers may still be electing their JetStream leader: keep
+    // trying for up to 30 s before giving up.
+    let started = std::time::Instant::now();
+    let alarm = Arc::new(Mutex::new(alarm));
+    let (mut store, lease) = loop {
+        let a = alarm.clone();
+        let opened = async {
+            let st = Store::open(client.clone(), move |e| (a.lock().unwrap())(e)).await?;
+            let l = Lease::open(client.clone()).await?;
+            Ok::<_, String>((st, l))
+        };
+        match opened.await {
+            Ok(v) => break v,
+            Err(e) if started.elapsed() > Duration::from_secs(30) => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+        }
+    };
     let mut hb = client
         .subscribe(HEARTBEAT_SUBJECT)
         .await
@@ -314,6 +362,14 @@ where
         tick.tick().await;
         if sh.lock().unwrap().stop {
             return Ok(());
+        }
+        let read = std::mem::take(&mut sh.lock().unwrap().read_requested);
+        if read {
+            let r = store
+                .read_all()
+                .await
+                .map(|recs| recs.into_iter().filter_map(|r| r.id).collect());
+            sh.lock().unwrap().stored = Some(r);
         }
         let beats = std::mem::take(&mut sh.lock().unwrap().peer_beats);
         for (at_ms, role) in beats {
@@ -487,7 +543,7 @@ fn apply(
                 );
                 emit(
                     json!({"kind": "alert", "t_ms": t(), "level": "CAUTION", "priority": "P3",
-                            "code": "CORE_FAILOVER_WRITES_PAUSED", "source": cfg.core_id,
+                            "code": "CORE_FAILOVER_WRITES_PAUSED", "origin": cfg.core_id,
                             "message": format!("Failover in progress: {} is serving; writes paused until it holds the lease", cfg.core_id)}),
                 );
             }

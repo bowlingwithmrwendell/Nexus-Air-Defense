@@ -389,7 +389,7 @@ impl Tracker {
     }
 
     /// East/north (NM) of a point relative to the site.
-    fn local(&self, lat: f64, lon: f64) -> (f64, f64) {
+    pub fn local(&self, lat: f64, lon: f64) -> (f64, f64) {
         let (r, b) = geo::range_bearing(self.site_lat, self.site_lon, lat, lon);
         let b = b.to_radians();
         (r * b.sin(), r * b.cos())

@@ -977,3 +977,50 @@ async fn an_active_core_whose_lease_is_taken_stops_writing_at_once() {
         "a fenced core acknowledged a write"
     );
 }
+
+/// CORE-3: a standby never takes a lease that is still being renewed, even when it hears
+/// no heartbeat (a cut heartbeat path); it takes it once renewals stop for 300 ms.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_takes_only_a_lease_that_is_no_longer_renewed() {
+    use nexus_core_state::failover::Role;
+    use nexus_core_state::lease::{Claim, Lease};
+    let Some(bin) = server_binary() else { return };
+    let c = Cluster::start(bin);
+    let _ = open(&c).await;
+    // "CORE-A" holds and renews the lease, but sends no heartbeats.
+    let holder = Lease::open(c.client().await).await.unwrap();
+    let (_, r0) = holder.holder().await.unwrap();
+    let Claim::Confirmed { mut revision } = holder.claim("CORE-A", r0).await.unwrap() else {
+        panic!("could not set up the holder")
+    };
+    let b = start_node(&c, "CORE-B", "CORE-A", false, 1, origin_now());
+    let renewing_until = Instant::now() + Duration::from_secs(4);
+    let mut b_was_active_while_renewed = false;
+    while Instant::now() < renewing_until {
+        revision = holder
+            .renew("CORE-A", revision, Duration::from_millis(500))
+            .await
+            .unwrap()
+            .unwrap();
+        if b.role() == Some(Role::Active) {
+            b_was_active_while_renewed = true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !b_was_active_while_renewed,
+        "B took a lease that was being renewed"
+    );
+    assert_eq!(holder.holder().await.unwrap().0.as_deref(), Some("CORE-A"));
+    // Renewals stop (CORE-A is gone): B takes it.
+    let t0 = Instant::now();
+    while b.role() != Some(Role::Active) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "B never took the abandoned lease"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    eprintln!("CORE3_STALE_TAKEOVER_MS {}", t0.elapsed().as_millis());
+    assert_eq!(holder.holder().await.unwrap().0.as_deref(), Some("CORE-B"));
+}

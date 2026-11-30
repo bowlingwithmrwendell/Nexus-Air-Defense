@@ -22,7 +22,7 @@ use nexus_bus::async_nats;
 use serde_json::{json, Value};
 
 use crate::failover::{Action, Event, Failover, Role};
-use crate::lease::{Claim, Lease, LeaseError};
+use crate::lease::{Claim, Lease};
 use crate::Store;
 
 /// Heartbeat subject on core NATS.
@@ -354,7 +354,6 @@ where
     // since when its revision has been moving.
     let mut stale: Option<(u64, u64)> = None;
     let mut advancing_since: Option<u64> = None;
-    let mut last_seen_read = 0u64;
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -379,23 +378,49 @@ where
         sh.lock().unwrap().role = Some(fo.role());
         let now = t();
 
-        // While standing by, remember the lease revision as last seen with its holder alive.
-        if fo.role() == Role::Standby && now.saturating_sub(last_seen_read) >= 250 {
-            last_seen_read = now;
-            // Short wait: a standby must never be held up here (silence is timed every tick).
-            if let Ok(Ok((_, rev))) =
-                tokio::time::timeout(Duration::from_millis(150), lease.holder()).await
-            {
-                seen = rev;
-            }
-        }
-
         let acts = fo.on(Event::Tick { at_ms: now });
         apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
 
         if claiming {
-            match lease.claim(&cfg.core_id, seen).await {
-                Ok(Claim::Confirmed { revision }) => {
+            // Never claim a held lease straight away: a revision read a moment ago may
+            // simply predate the holder's next renewal. Watch it first. Unchanged for 300 ms:
+            // nobody renews it (holder lost, or handing over): claim it. Still advancing after
+            // 1 s: the holder is alive and active: stand down. A free lease is claimed at
+            // once; the compare-and-set settles two cores racing for it.
+            let now = t();
+            let read = tokio::time::timeout(Duration::from_millis(150), lease.holder()).await;
+            let claim_from = match read {
+                Ok(Ok((Some(h), rev))) if h == cfg.core_id => {
+                    seen = rev;
+                    Some(Ok(Claim::Confirmed { revision: rev }))
+                }
+                Ok(Ok((None, rev))) => Some(lease.claim(&cfg.core_id, rev).await),
+                Ok(Ok((Some(_), rev))) => match stale {
+                    Some((r, since)) if r == rev => {
+                        if now.saturating_sub(since) >= 300 {
+                            Some(lease.claim(&cfg.core_id, rev).await)
+                        } else {
+                            None
+                        }
+                    }
+                    Some(_) => {
+                        let first = *advancing_since.get_or_insert(now);
+                        stale = Some((rev, now));
+                        if now.saturating_sub(first) >= 1_000 {
+                            Some(Ok(Claim::HeldBy("renewing".into())))
+                        } else {
+                            None
+                        }
+                    }
+                    None => {
+                        stale = Some((rev, now));
+                        None
+                    }
+                },
+                _ => None, // no answer (an election): look again next tick
+            };
+            match claim_from {
+                Some(Ok(Claim::Confirmed { revision })) => {
                     seen = revision;
                     claiming = false;
                     stale = None;
@@ -403,48 +428,14 @@ where
                     let acts = fo.on(Event::LeaseConfirmed { at_ms: t() });
                     apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
                 }
-                Ok(Claim::HeldBy(h)) if h == cfg.peer_id => {
-                    // The other core still holds it. Take it only once its revision has
-                    // stopped moving for 300 ms (it no longer renews: lost, or handing
-                    // over); if it keeps renewing for 1 s, it is alive and active: stand down.
-                    if let Ok(Ok((_, rev))) =
-                        tokio::time::timeout(Duration::from_millis(150), lease.holder()).await
-                    {
-                        let now = t();
-                        match stale {
-                            Some((r, since)) if r == rev => {
-                                if now.saturating_sub(since) >= 300 {
-                                    seen = rev;
-                                }
-                            }
-                            Some(_) => {
-                                let first = *advancing_since.get_or_insert(now);
-                                if now.saturating_sub(first) >= 1_000 {
-                                    claiming = false;
-                                    stale = None;
-                                    advancing_since = None;
-                                    let acts = fo.on(Event::LeaseHeldByOther { at_ms: now });
-                                    apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
-                                    continue;
-                                }
-                                stale = Some((rev, now));
-                            }
-                            None => stale = Some((rev, now)),
-                        }
-                    }
-                }
-                Ok(Claim::HeldBy(_)) => {
+                Some(Ok(Claim::HeldBy(_))) => {
                     claiming = false;
+                    stale = None;
+                    advancing_since = None;
                     let acts = fo.on(Event::LeaseHeldByOther { at_ms: t() });
                     apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
                 }
-                Err(LeaseError::Unresolved(why)) if why.contains("read it again") => {
-                    // Released meanwhile (an orderly handover): claim from the new revision.
-                    if let Ok((None, rev)) = lease.holder().await {
-                        seen = rev;
-                    }
-                }
-                Err(_) => {} // no majority yet (an election): try again next tick
+                _ => {}
             }
         }
 

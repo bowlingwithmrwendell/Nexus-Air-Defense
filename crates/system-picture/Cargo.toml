@@ -1,0 +1,10 @@
+[package]
+name = "nexus-system-picture"
+description = "CORR-1 (blueprint 2.2, FR-1.2): one system track per aircraft at the core, joining the tracks of edges whose coverage overlaps."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true

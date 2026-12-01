@@ -923,6 +923,7 @@ dependencies = [
  "nexus-node-mode",
  "nexus-schemas",
  "nexus-security",
+ "nexus-system-picture",
  "nexus-test-net",
  "nexus-test-pki",
  "nexus-track-link",
@@ -1170,6 +1171,13 @@ name = "nexus-standby"
 version = "0.1.0"
 dependencies = [
  "ring",
+]
+
+[[package]]
+name = "nexus-system-picture"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

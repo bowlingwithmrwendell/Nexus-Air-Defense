@@ -107,7 +107,8 @@ def test_predictor_false_positive(make_target, cfg, ev):
     old = t.active_core
     t0 = t.now
     t.inject_predicted_score(0.9)                    # the core is healthy
-    t.wait(90_000, step=50)                          # far past the 30 s sustain window
+    for _ in range(2):                               # 90 s in two waits (the services
+        t.wait(45_000, step=50)                      # target allows 60 s per wait)                          # far past the 30 s sustain window
     started = t.log.first("core_failover_started", after=t0)
     caution = t.log.first("alert", after=t0, where=lambda e: e.data["priority"] == "CAUTION")
     held = [a for a in t.audit_log() if a["action"] == "CORE_FAILOVER_DECISION"

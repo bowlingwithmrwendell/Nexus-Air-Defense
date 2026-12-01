@@ -378,6 +378,7 @@ pub fn run() -> Result<(), String> {
 
     let mut sender: Option<Sender> = None;
     let (mut sent, mut buffered, mut replayed) = (0u64, 0u64, 0u64);
+    let (mut sent_tracks, mut buffered_tracks) = (0u64, 0u64);
     let mut last_counts = Instant::now();
     loop {
         std::thread::sleep(send_every);
@@ -395,14 +396,20 @@ pub fn run() -> Result<(), String> {
                 .filter_map(|id| p.tracker.telemetry(id, now, &uuid_v7(), &utc_now(), ""))
                 .collect()
         };
-        // Seal now, whatever happens next: the same envelope is sent or buffered.
-        let envelopes: Vec<Vec<u8>> = {
+        // SC-2: all of this update's tracks in one batch envelope (one seal in the key store).
+        // Sealed now, whatever happens next: the same envelope is sent or buffered.
+        let n_tracks = tracks.len() as u64;
+        let envelopes: Vec<Vec<u8>> = if tracks.is_empty() {
+            Vec::new()
+        } else {
             let g = store.lock().unwrap_or_else(|e| e.into_inner());
-            tracks
-                .into_iter()
-                .filter_map(|t| nexus_track_link::seal(&g, &keys, t).ok())
-                .map(|e| e.to_string().into_bytes())
-                .collect()
+            match nexus_track_link::seal_batch(&g, &keys, &uuid_v7(), tracks) {
+                Ok(e) => vec![e.to_string().into_bytes()],
+                Err(e) => {
+                    line(json!({"event": "seal_failed", "error": e.to_string()}));
+                    Vec::new()
+                }
+            }
         };
         if sender.is_none() {
             match Sender::connect(&bus, &edge_id) {
@@ -442,7 +449,12 @@ pub fn run() -> Result<(), String> {
                     match s.replay(envelopes.clone()) {
                         Ok(n) => {
                             sent += n;
-                            continue_counts(&mut last_counts, &picture, sent, buffered, replayed);
+                            sent_tracks += n_tracks;
+                            continue_counts(
+                                &mut last_counts,
+                                &picture,
+                                [sent, buffered, replayed, sent_tracks, buffered_tracks],
+                            );
                             continue;
                         }
                         Err(e) => line(json!({"event": "link_down", "error": e.to_string()})),
@@ -457,6 +469,7 @@ pub fn run() -> Result<(), String> {
             match ring.append(now, env) {
                 Ok(dropped) => {
                     buffered += 1;
+                    buffered_tracks += n_tracks;
                     for d in dropped {
                         line(json!({"event": "buffer_dropped", "records": d.records}));
                     }
@@ -464,17 +477,17 @@ pub fn run() -> Result<(), String> {
                 Err(e) => line(json!({"event": "buffer_error", "error": e.to_string()})),
             }
         }
-        continue_counts(&mut last_counts, &picture, sent, buffered, replayed);
+        continue_counts(
+            &mut last_counts,
+            &picture,
+            [sent, buffered, replayed, sent_tracks, buffered_tracks],
+        );
     }
 }
 
-fn continue_counts(
-    last: &mut Instant,
-    picture: &Arc<Mutex<Picture>>,
-    sent: u64,
-    buffered: u64,
-    replayed: u64,
-) {
+/// `[sent, buffered, replayed]` count envelopes (one per update since SC-2);
+/// `sent_tracks` and `buffered_tracks` count the tracks inside them.
+fn continue_counts(last: &mut Instant, picture: &Arc<Mutex<Picture>>, n: [u64; 5]) {
     if last.elapsed() < counts_every() {
         return;
     }
@@ -483,8 +496,8 @@ fn continue_counts(
     line(
         json!({"event": "edge_counts", "datagrams": p.datagrams, "refused": p.refused,
                 "measurements": p.measurements, "simulated_refused": p.sim_refused,
-                "tracks": p.tracker.len(), "sent": sent, "buffered": buffered,
-                "replayed": replayed}),
+                "tracks": p.tracker.len(), "sent": n[0], "buffered": n[1],
+                "replayed": n[2], "sent_tracks": n[3], "buffered_tracks": n[4]}),
     );
 }
 

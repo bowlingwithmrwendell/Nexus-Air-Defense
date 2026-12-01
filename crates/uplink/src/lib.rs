@@ -21,6 +21,7 @@
 //! * **Order on rejoin.** [`Sender::replay`] publishes on one connection in the order given and
 //!   reports how many were confirmed, so the caller deletes only what reached the bus.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,7 +36,7 @@ use futures_util::StreamExt;
 use nexus_bus::{async_nats, TlsFiles};
 use nexus_keystore::KeyStore;
 use nexus_track_link::{LinkKeys, Receiver, Refusal};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// How long a send may wait for the server's confirmation before the link counts as down.
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(2);
@@ -178,6 +179,23 @@ impl Sender {
         self.replay([bytes]).map(|_| ())
     }
 
+    /// SC-2: seals all of one update's tracks into one batch envelope and publishes it. Returns
+    /// the envelope's bytes as sent, so the caller can buffer exactly that if the send fails.
+    pub fn send_batch(
+        &mut self,
+        store: &KeyStore,
+        keys: &LinkKeys,
+        batch_id: &str,
+        tracks: Vec<Value>,
+    ) -> Result<Vec<u8>, (UplinkError, Option<Vec<u8>>)> {
+        let env = nexus_track_link::seal_batch(store, keys, batch_id, tracks)
+            .map_err(|e| (UplinkError::Seal(e.to_string()), None))?;
+        let bytes = env.to_string().into_bytes();
+        self.replay([bytes.clone()])
+            .map(|_| bytes.clone())
+            .map_err(|e| (e, Some(bytes)))
+    }
+
     /// Publishes envelopes already sealed (the N-5 buffer on rejoin, N-6) in the order given,
     /// on this one connection, and waits for the server to confirm them (at most
     /// [`SEND_TIMEOUT`]). `Ok(n)`: all `n` reached the server. `Err`: treat none as delivered and
@@ -220,35 +238,90 @@ impl Sender {
 }
 
 /// Counts the core keeps for the intake (no payloads).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct IntakeCounts {
+    /// Envelopes taken off the bus.
     pub received: u64,
+    /// Envelopes accepted (a batch counts once).
     pub accepted: u64,
     pub refused: u64,
+    /// Tracks accepted, single or inside batches.
+    pub tracks: u64,
+    /// Envelopes waiting for a worker now.
+    pub backlog: usize,
+    /// Most envelopes ever waiting at once.
+    pub backlog_max: usize,
+    /// Lag of the envelopes opened since the last `counts()`: from the edge stamping them
+    /// (event or batch time) to the core accepting them, in ms. `None` before any.
+    pub lag_ms_p50: Option<u64>,
+    pub lag_ms_p99: Option<u64>,
+    pub lag_ms_max: Option<u64>,
+    /// True while the intake is behind (see [`BEHIND_MS`]).
+    pub behind: bool,
 }
 
-/// The core's side: subscribes to every edge's tracks and opens each one (N-4 checks plus the
-/// subject check), on its own thread.
+/// SC-2: the intake is **behind** when envelopes wait longer than this before they are opened,
+/// for [`BEHIND_FOR_MS`] or more. It is reported (a Caution), and reported again when it catches
+/// up; never silent.
+pub const BEHIND_MS: u64 = 1_000;
+pub const BEHIND_FOR_MS: u64 = 3_000;
+
+/// What the workers share: counts, lags since the last read, and the "behind" state.
+#[derive(Default)]
+struct Shared {
+    counts: IntakeCounts,
+    lags: Vec<u64>,
+    over_since: Option<u64>,
+    refused_by: BTreeMap<&'static str, u64>,
+}
+
+fn epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// The core's side: subscribes to every edge's tracks and opens each envelope (N-4 checks plus
+/// the subject check), single messages and SC-2 batches alike. Envelopes are handed to worker
+/// threads by edge, so one edge's messages stay in order on one worker (and its replay state)
+/// while different edges are opened in parallel.
 pub struct Intake {
     stop: Arc<AtomicBool>,
-    counts: Arc<Mutex<IntakeCounts>>,
-    thread: Option<JoinHandle<Receiver>>,
+    shared: Arc<Mutex<Shared>>,
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+/// Which worker takes an edge's envelopes (stable for the life of the intake).
+fn worker_for(subject: &str, workers: usize) -> usize {
+    // FNV-1a: stable, no dependency, good enough to spread ten edge names.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in subject.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h % workers as u64) as usize
 }
 
 impl Intake {
-    /// Connects, subscribes (confirmed with the server before this returns) and starts the
-    /// loop. `on_track` gets each accepted track; `on_audit` gets each refusal's
-    /// `security.audit.v1` event.
-    pub fn start<T, A>(
+    /// Connects, subscribes (confirmed with the server before this returns) and starts
+    /// `workers` threads (at least 1). `on_track` gets each accepted track; `on_audit` gets each
+    /// refusal's `security.audit.v1` event; `on_status` gets `intake_behind` and
+    /// `intake_caught_up` events.
+    pub fn start<T, A, S>(
         cfg: &BusConfig,
         store: SharedStore,
         receiver: Receiver,
-        mut on_track: T,
-        mut on_audit: A,
+        workers: usize,
+        on_track: T,
+        on_audit: A,
+        on_status: S,
     ) -> Result<Self, UplinkError>
     where
         T: FnMut(Value) + Send + 'static,
         A: FnMut(Value) + Send + 'static,
+        S: FnMut(Value) + Send + 'static,
     {
         checked(cfg)?;
         let rt = runtime()?;
@@ -266,13 +339,121 @@ impl Intake {
                 .map_err(|e| UplinkError::Subscribe(e.to_string()))?;
             Ok::<_, UplinkError>((client, sub))
         })?;
+        let workers = workers.max(1);
         let stop = Arc::new(AtomicBool::new(false));
-        let counts = Arc::new(Mutex::new(IntakeCounts::default()));
-        let (stop2, counts2) = (stop.clone(), counts.clone());
-        let thread = std::thread::Builder::new()
-            .name("core-intake".into())
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let on_track = Arc::new(Mutex::new(on_track));
+        let on_audit = Arc::new(Mutex::new(on_audit));
+        let on_status = Arc::new(Mutex::new(on_status));
+        let mut senders = Vec::with_capacity(workers);
+        let mut threads = Vec::with_capacity(workers + 1);
+        for w in 0..workers {
+            let (tx, rx) = std::sync::mpsc::channel::<(String, Vec<u8>, u64)>();
+            senders.push(tx);
+            let mut receiver = receiver.clone();
+            let (store, shared, queued, stop) =
+                (store.clone(), shared.clone(), queued.clone(), stop.clone());
+            let (on_track, on_audit, on_status) =
+                (on_track.clone(), on_audit.clone(), on_status.clone());
+            let t = std::thread::Builder::new()
+                .name(format!("core-intake-{w}"))
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Ok((subject, payload, _arrived)) =
+                            rx.recv_timeout(Duration::from_millis(50))
+                        else {
+                            continue;
+                        };
+                        queued.fetch_sub(1, Ordering::Relaxed);
+                        let now = epoch_ms();
+                        let batch = payload
+                            .windows(BATCH_MARK.len())
+                            .take(256)
+                            .any(|w| w == BATCH_MARK);
+                        let mut audit = None;
+                        let opened: Result<Vec<Value>, _> = {
+                            let g = store.lock().unwrap_or_else(|p| p.into_inner());
+                            if batch {
+                                receiver.open_batch_from(&g, &subject, &payload, now, &mut |e| {
+                                    audit = Some(e)
+                                })
+                            } else {
+                                receiver
+                                    .open_from(&g, &subject, &payload, now, &mut |e| {
+                                        audit = Some(e)
+                                    })
+                                    .map(|t| vec![t])
+                            }
+                        };
+                        let lag = opened.as_ref().ok().and_then(|ts| {
+                            ts.iter()
+                                .filter_map(|t| t["event_id"].as_str())
+                                .filter_map(nexus_track_link::uuid_v7_ms)
+                                .min()
+                                .map(|ms| now.saturating_sub(ms))
+                        });
+                        let mut status = None;
+                        {
+                            let mut sh = shared.lock().unwrap_or_else(|p| p.into_inner());
+                            sh.counts.received += 1;
+                            match &opened {
+                                Ok(ts) => {
+                                    sh.counts.accepted += 1;
+                                    sh.counts.tracks += ts.len() as u64;
+                                }
+                                Err(why) => {
+                                    sh.counts.refused += 1;
+                                    *sh.refused_by.entry(why.code()).or_default() += 1;
+                                }
+                            }
+                            if let Some(l) = lag {
+                                sh.lags.push(l);
+                                if l > BEHIND_MS {
+                                    let since = *sh.over_since.get_or_insert(now);
+                                    if !sh.counts.behind && now - since >= BEHIND_FOR_MS {
+                                        sh.counts.behind = true;
+                                        status = Some(json!({"event": "intake_behind",
+                                            "level": "CAUTION", "lag_ms": l,
+                                            "backlog": queued.load(Ordering::Relaxed),
+                                            "message": format!("Core intake is behind: track \
+                                                messages are {:.1} s old when opened", l as f64 / 1000.0)}));
+                                    }
+                                } else {
+                                    sh.over_since = None;
+                                    if sh.counts.behind {
+                                        sh.counts.behind = false;
+                                        status = Some(json!({"event": "intake_caught_up",
+                                            "lag_ms": l}));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(st) = status {
+                            (on_status.lock().unwrap_or_else(|p| p.into_inner()))(st);
+                        }
+                        match opened {
+                            Ok(ts) => {
+                                let mut f = on_track.lock().unwrap_or_else(|p| p.into_inner());
+                                for t in ts {
+                                    f(t);
+                                }
+                            }
+                            Err(_) => (on_audit.lock().unwrap_or_else(|p| p.into_inner()))(
+                                audit.unwrap_or(Value::Null),
+                            ),
+                        }
+                    }
+                })
+                .map_err(|e| UplinkError::Subscribe(e.to_string()))?;
+            threads.push(t);
+        }
+        // The bus side: takes each message off the subscription and hands it to its edge's
+        // worker at once, so a slow open never holds the subscription up unseen.
+        let (stop2, shared2, queued2) = (stop.clone(), shared.clone(), queued.clone());
+        let t = std::thread::Builder::new()
+            .name("core-intake-bus".into())
             .spawn(move || {
-                let mut receiver = receiver;
                 rt.block_on(async {
                     let _keep = client;
                     while !stop2.load(Ordering::Relaxed) {
@@ -283,71 +464,74 @@ impl Intake {
                             Ok(None) => break,
                             Err(_) => continue,
                         };
-                        let now = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64;
-                        let mut audit = None;
-                        let guard = store.lock().unwrap_or_else(|p| p.into_inner());
-                        let r = receiver.open_from(
-                            &guard,
-                            msg.subject.as_str(),
-                            &msg.payload,
-                            now,
-                            &mut |e| audit = Some(e),
-                        );
-                        drop(guard);
+                        let subject = msg.subject.to_string();
+                        let w = worker_for(&subject, workers);
+                        let q = queued2.fetch_add(1, Ordering::Relaxed) + 1;
                         {
-                            let mut c = counts2.lock().unwrap_or_else(|p| p.into_inner());
-                            c.received += 1;
-                            match r {
-                                Ok(_) => c.accepted += 1,
-                                Err(_) => c.refused += 1,
-                            }
+                            let mut sh = shared2.lock().unwrap_or_else(|p| p.into_inner());
+                            sh.counts.backlog_max = sh.counts.backlog_max.max(q);
                         }
-                        match r {
-                            Ok(track) => on_track(track),
-                            Err(_) => on_audit(audit.unwrap_or(Value::Null)),
-                        }
+                        let _ = senders[w].send((subject, msg.payload.to_vec(), epoch_ms()));
                     }
                 });
-                receiver
             })
             .map_err(|e| UplinkError::Subscribe(e.to_string()))?;
+        threads.push(t);
         Ok(Self {
             stop,
-            counts,
-            thread: Some(thread),
+            shared,
+            queued,
+            threads,
         })
     }
 
-    /// Counts so far.
+    /// Counts so far, with the lag of what was opened since the last call.
     pub fn counts(&self) -> IntakeCounts {
-        self.counts
+        let mut sh = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        let mut lags = std::mem::take(&mut sh.lags);
+        lags.sort_unstable();
+        let pick =
+            |q: f64| (!lags.is_empty()).then(|| lags[((lags.len() - 1) as f64 * q) as usize]);
+        let mut c = sh.counts.clone();
+        c.backlog = self.queued.load(Ordering::Relaxed);
+        c.lag_ms_p50 = pick(0.5);
+        c.lag_ms_p99 = pick(0.99);
+        c.lag_ms_max = lags.last().copied();
+        c
+    }
+
+    /// Refusals so far, by reason code.
+    pub fn refused_by(&self) -> BTreeMap<&'static str, u64> {
+        self.shared
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .refused_by
             .clone()
     }
 
-    /// Stops the loop and hands back the receiver (with its per-reason counts).
-    pub fn stop(mut self) -> Receiver {
+    /// Stops the bus thread and the workers; returns the final counts.
+    pub fn stop(mut self) -> IntakeCounts {
+        self.halt();
+        self.counts()
+    }
+
+    fn halt(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.thread
-            .take()
-            .expect("running")
-            .join()
-            .expect("intake thread")
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
     }
 }
 
 impl Drop for Intake {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.halt();
     }
 }
+
+/// How a batch envelope starts (`{"edge_id":…,"envelope":"nad.track-batch.v1"`… in canonical
+/// order the envelope name comes early): used only to pick the check, which then verifies it.
+const BATCH_MARK: &[u8] = b"nad.track-batch.v1";
 
 /// Every refusal code, for reports.
 pub const REFUSALS: [Refusal; 10] = [

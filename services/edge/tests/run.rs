@@ -206,12 +206,14 @@ fn core(bus: &Bus, st: &Arc<Mutex<KeyStore>>, edge: &str, key_id: &str, mode: Mo
         &bus.cfg("core"),
         st.clone(),
         receiver,
+        2,
         move |t| {
             let _ = tt.send(t);
         },
         move |a| {
             let _ = at.send(a);
         },
+        |_| {},
     )
     .unwrap();
     CoreSide {
@@ -414,7 +416,12 @@ fn the_shipped_edge_tracks_live_feeds_and_the_core_opens_its_sealed_tracks() {
         .collect();
     assert_eq!(ids.len(), AIRCRAFT, "one track per aircraft: {ids:?}");
     assert!(got.iter().all(|t| t["edge_node_id"] == e.as_str()));
-    assert!(got.iter().all(|t| t["signature_hmac"].is_string()));
+    // SC-2: tracks travel in signed batches; the batch's HMAC (checked by the core) covers them.
+    assert!(got.iter().all(|t| t["signature_hmac"].is_null()));
+    assert!(
+        core.intake.counts().accepted < got.len() as u64,
+        "batched, not one envelope per track"
+    );
     assert!(core.audits.try_recv().is_err(), "nothing refused");
 
     // A datagram from an unbound source and simulated traffic: refused and counted.
@@ -463,7 +470,8 @@ fn cut_from_the_bus_the_edge_buffers_and_replays_in_order_on_rejoin() {
     edge_proc.next("link_down", Duration::from_secs(5));
     std::thread::sleep(Duration::from_millis(1_200));
     let while_down = latest_counts(&edge_proc);
-    let buffered = while_down["buffered"].as_u64().unwrap();
+    // SC-2: one batch envelope per update; each holds every track of that update.
+    let buffered = while_down["buffered_tracks"].as_u64().unwrap();
     assert!(buffered >= AIRCRAFT as u64 * 5, "{while_down}");
 
     // The bus is back: a core listens first, then the edge rejoins and replays.
@@ -476,8 +484,9 @@ fn cut_from_the_bus_the_edge_buffers_and_replays_in_order_on_rejoin() {
     let after = drain(&core2.tracks, Duration::from_millis(800));
     let counts = latest_counts(&edge_proc);
 
-    // Every buffered message arrived once, oldest first, before anything new.
+    // Every buffered batch arrived once, oldest first, before anything new.
     assert_eq!(replayed, counts["buffered"].as_u64().unwrap(), "{counts}");
+    let replayed = counts["buffered_tracks"].as_u64().unwrap();
     assert!(after.len() as u64 > replayed);
     let event_ms = |t: &Value| {
         u64::from_str_radix(&t["event_id"].as_str().unwrap().replace('-', "")[..12], 16).unwrap()

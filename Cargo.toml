@@ -31,6 +31,7 @@ members = [
     "crates/model-governance",
     "crates/trajectory-eval",
     "crates/incursion",
+    "crates/health-sim",
     "services/edge",
     "services/core",
     "services/signin-gateway",

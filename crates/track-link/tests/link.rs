@@ -645,3 +645,137 @@ async fn wait_for_interest(
 }
 
 const PROBE: &[u8] = b"interest-probe";
+
+// ---- SC-2 (#313): one batch envelope per edge update ------------------------------------------
+
+use nexus_track_link::{seal_batch, BATCH_ENVELOPE};
+
+fn batch_of(store: &KeyStore, keys: &LinkKeys, e: &str, t: u64, from: u64, n: u64) -> Vec<u8> {
+    let tracks = (from..from + n).map(|i| track(e, t, i)).collect();
+    seal_batch(store, keys, &uuid_v7(t, 900_000 + from), tracks)
+        .unwrap()
+        .to_string()
+        .into_bytes()
+}
+
+#[test]
+fn a_batch_of_750_tracks_opens_with_one_seal_and_every_track_intact() {
+    let Some((_l, store)) = store() else { return };
+    let (e, k) = (edge(30), key_id());
+    let keys = LinkKeys::generate(&store, &e, &k).unwrap();
+    let t = now_ms();
+    let env = batch_of(&store, &keys, &e, t, 1, 750);
+    let mut core = Receiver::default();
+    core.trust(LinkKeys::load(&store, &e, &k).unwrap());
+    let mut audits = Audits(vec![]);
+    let tracks = core
+        .open_batch_from(&store, &subject(&e), &env, t, &mut audits.sink())
+        .unwrap();
+    assert_eq!(tracks.len(), 750);
+    for (i, got) in tracks.iter().enumerate() {
+        assert_eq!(got, &track(&e, t, i as u64 + 1), "track {i} unchanged");
+    }
+    assert_eq!((core.accepted(), core.tracks_accepted()), (1, 750));
+    assert!(audits.0.is_empty());
+    keys.destroy(&store).unwrap();
+}
+
+#[test]
+fn bad_batches_are_refused_whole_and_audited_once() {
+    let Some((_l, store)) = store() else { return };
+    let (e, k) = (edge(31), key_id());
+    let (other, ok) = (edge(32), key_id());
+    let keys = LinkKeys::generate(&store, &e, &k).unwrap();
+    let other_keys = LinkKeys::generate(&store, &other, &ok).unwrap();
+    let t = now_ms();
+    let mut core = Receiver::default();
+    core.trust(LinkKeys::load(&store, &e, &k).unwrap());
+    core.trust(LinkKeys::load(&store, &other, &ok).unwrap());
+    let good = batch_of(&store, &keys, &e, t, 1, 10);
+    let mut tampered = sealed_bytes(&good);
+    tampered[40] ^= 1;
+    let tampered = serde_json::to_vec(&json!({"envelope": BATCH_ENVELOPE, "edge_id": e,
+        "key_id": k, "sealed": B64.encode(tampered)}))
+    .unwrap();
+    // A single-track payload relabelled as a batch: the tag binds the envelope kind.
+    let single = seal(&store, &keys, track(&e, t, 50)).unwrap();
+    let mut relabelled = single.clone();
+    relabelled["envelope"] = json!(BATCH_ENVELOPE);
+    // The same tracks again in a new batch (new batch id): their event ids were seen.
+    let again = seal_batch(
+        &store,
+        &keys,
+        &uuid_v7(t, 999_999),
+        (1..=10).map(|i| track(&e, t, i)).collect(),
+    )
+    .unwrap()
+    .to_string()
+    .into_bytes();
+    let old = batch_of(&store, &keys, &e, t - 80 * 3_600_000, 100, 3);
+    let other_on_mine = batch_of(&store, &other_keys, &other, t, 200, 3);
+    let mut audits = Audits(vec![]);
+    let mut open = |env: &[u8], subj: &str| {
+        core.open_batch_from(&store, subj, env, t, &mut audits.sink())
+            .map(|v| v.len())
+    };
+    assert_eq!(open(&good, &subject(&e)), Ok(10));
+    assert_eq!(open(&tampered, &subject(&e)), Err(Refusal::BadTag));
+    assert_eq!(
+        open(&relabelled.to_string().into_bytes(), &subject(&e)),
+        Err(Refusal::BadTag)
+    );
+    assert_eq!(
+        open(&good, &subject(&e)),
+        Err(Refusal::Replayed),
+        "same batch twice"
+    );
+    assert_eq!(
+        open(&again, &subject(&e)),
+        Err(Refusal::Replayed),
+        "same tracks, new batch"
+    );
+    assert_eq!(open(&old, &subject(&e)), Err(Refusal::TooOld));
+    assert_eq!(
+        open(&other_on_mine, &subject(&e)),
+        Err(Refusal::EdgeMismatch)
+    );
+    assert_eq!(audits.0.len(), 6, "one audit per refused batch");
+    assert!(audits.0.iter().all(|a| a["decision"] == "DENY"));
+    // A single envelope is not a batch, and a batch is not a single envelope.
+    assert_eq!(
+        core.open_batch_from(
+            &store,
+            &subject(&e),
+            &single.to_string().into_bytes(),
+            t,
+            &mut |_| {}
+        ),
+        Err(Refusal::MalformedEnvelope)
+    );
+    let fresh = batch_of(&store, &keys, &e, t, 300, 2);
+    assert_eq!(
+        core.open(&store, &fresh, t, &mut |_| {}),
+        Err(Refusal::MalformedEnvelope)
+    );
+    keys.destroy(&store).unwrap();
+    other_keys.destroy(&store).unwrap();
+}
+
+#[test]
+fn a_batch_can_only_carry_the_sending_edges_tracks() {
+    let Some((_l, store)) = store() else { return };
+    let (e, k) = (edge(33), key_id());
+    let keys = LinkKeys::generate(&store, &e, &k).unwrap();
+    let t = now_ms();
+    let foreign = track(&edge(34), t, 1);
+    assert!(matches!(
+        seal_batch(
+            &store,
+            &keys,
+            &uuid_v7(t, 1),
+            vec![track(&e, t, 2), foreign]
+        ),
+        Err(SealError::NotOurTrack(_))
+    ));
+    keys.destroy(&store).unwrap();
+}

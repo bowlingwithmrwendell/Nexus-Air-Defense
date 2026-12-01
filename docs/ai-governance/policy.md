@@ -58,5 +58,6 @@ Added for G-4 (#55). This section is what "no secrets or real data in a prompt" 
 ## Related
 
 - [AI risk register](risk-register.md) (G-2)
+- [AI compliance map](compliance-map.md) (G-6): NIST AI RMF and DoD AI ethical principles
 - `Phase-3-Backlog.MD` — Definition of Ready and Definition of Done
 - `.github/ISSUE_TEMPLATE/story.md` — story template

@@ -916,6 +916,7 @@ name = "nexus-core"
 version = "0.1.0"
 dependencies = [
  "nexus-bus",
+ "nexus-core-state",
  "nexus-harness-control",
  "nexus-health-forecast",
  "nexus-keystore",
@@ -930,6 +931,19 @@ dependencies = [
  "nexus-uplink",
  "p256",
  "serde_json",
+]
+
+[[package]]
+name = "nexus-core-state"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "nexus-bus",
+ "nexus-test-net",
+ "nexus-test-pki",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

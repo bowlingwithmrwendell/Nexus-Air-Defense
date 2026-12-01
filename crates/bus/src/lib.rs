@@ -45,3 +45,24 @@ pub async fn connect(
         .connect(url)
         .await
 }
+
+/// Like [`connect`], for a cluster: the client may use any of `urls` and moves to another
+/// when its server is lost (CORE-7: the core's servers across sites). Mutual TLS only.
+pub async fn connect_cluster(
+    urls: &[String],
+    tls: &TlsFiles,
+) -> Result<async_nats::Client, async_nats::ConnectError> {
+    let addrs = urls
+        .iter()
+        .map(|u| u.parse::<async_nats::ServerAddr>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            async_nats::ConnectError::with_source(async_nats::ConnectErrorKind::ServerParse, e)
+        })?;
+    async_nats::ConnectOptions::new()
+        .require_tls(true)
+        .add_root_certificates(tls.ca.clone())
+        .add_client_certificate(tls.cert.clone(), tls.key.clone())
+        .connect(addrs)
+        .await
+}

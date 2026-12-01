@@ -34,6 +34,7 @@ members = [
     "crates/system-picture",
     "crates/health-sim",
     "crates/health-forecast",
+    "crates/core-state",
     "services/edge",
     "services/core",
     "services/signin-gateway",

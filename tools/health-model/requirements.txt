@@ -1,0 +1,3 @@
+# PM-5 offline training only; never installed in the product (no inference library there).
+scikit-learn==1.5.2
+numpy==2.1.3

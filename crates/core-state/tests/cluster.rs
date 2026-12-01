@@ -35,6 +35,36 @@ fn server_binary() -> Option<PathBuf> {
     None
 }
 
+/// At most this many three-server clusters run at once. With every test starting its own,
+/// an overloaded machine can repeat a Raft election (seen once: a 14.4 s write pause, against
+/// 4-8 s otherwise), so timing results would reflect the test machine, not the store.
+const MAX_LIVE_CLUSTERS: usize = 4;
+static LIVE: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// A slot among the live clusters; freed when the cluster is dropped.
+struct Slot;
+
+impl Slot {
+    fn take() -> Slot {
+        let (m, cv) = &LIVE;
+        let mut n = m.lock().unwrap_or_else(|p| p.into_inner());
+        while *n >= MAX_LIVE_CLUSTERS {
+            n = cv.wait(n).unwrap_or_else(|p| p.into_inner());
+        }
+        *n += 1;
+        Slot
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let (m, cv) = &LIVE;
+        *m.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
+        cv.notify_one();
+    }
+}
+
 struct Cluster {
     bin: PathBuf,
     dir: PathBuf,
@@ -42,6 +72,7 @@ struct Cluster {
     ports: Vec<u16>,
     confs: Vec<PathBuf>,
     nodes: Vec<Option<Child>>,
+    _slot: Slot,
 }
 
 impl Drop for Cluster {
@@ -56,6 +87,7 @@ impl Drop for Cluster {
 
 impl Cluster {
     fn start(bin: PathBuf) -> Cluster {
+        let slot = Slot::take();
         let tag = nexus_test_net::unique_name("core1");
         let dir = std::env::temp_dir().join(format!("nad-core1-{}-{tag}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -88,6 +120,7 @@ impl Cluster {
             ports,
             confs,
             nodes: vec![None, None, None],
+            _slot: slot,
         };
         for i in 0..3 {
             c.up(i);

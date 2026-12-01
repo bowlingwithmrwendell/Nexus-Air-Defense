@@ -942,6 +942,7 @@ dependencies = [
  "nexus-containment",
  "nexus-edge-access",
  "nexus-harness-control",
+ "nexus-incursion",
  "nexus-ingest",
  "nexus-keystore",
  "nexus-link-monitor",
@@ -985,6 +986,16 @@ dependencies = [
 name = "nexus-harness-control"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "nexus-incursion"
+version = "0.1.0"
+dependencies = [
+ "nexus-ingest",
+ "nexus-tracker",
+ "nexus-trajectory-eval",
  "serde_json",
 ]
 

@@ -202,13 +202,13 @@ impl Check {
     }
 }
 
-/// Flies `seed` through a fresh tracker and checks every prediction.
-pub fn evaluate(seed: u64) -> (Profile, Vec<Check>) {
+/// Flies `seed` through a fresh tracker, calling `each(tracker, track id, t_s)` after every
+/// radar report. PM-2 uses it to score incursion alerts on the same flights.
+pub fn fly(seed: u64, mut each: impl FnMut(&Tracker, u32, u64)) -> Flight {
     let f = flight(seed);
     let mut tr = Tracker::new(SITE.0, SITE.1, EDGE);
     let mut noise = Rng::new(seed ^ 0xA5A5_5A5A);
     let mut id = None;
-    let mut checks = Vec::new();
     for t in (0..=RUN_S).step_by(SCAN_S as usize) {
         let (e, n) = f.path[t as usize];
         let r = (e * e + n * n).sqrt();
@@ -219,8 +219,18 @@ pub fn evaluate(seed: u64) -> (Profile, Vec<Check>) {
         let (me, mn) = (e + gr * e / r + gc * n / r, n + gr * n / r - gc * e / r);
         let out = tr.update(&radar(&tr, me, mn, t * 1000));
         let tid = *id.get_or_insert(out.track_id());
+        each(&tr, tid, t);
+    }
+    f
+}
+
+/// Flies `seed` through a fresh tracker and checks every prediction.
+pub fn evaluate(seed: u64) -> (Profile, Vec<Check>) {
+    let path = flight(seed).path;
+    let mut checks = Vec::new();
+    let f = fly(seed, |tr, tid, t| {
         if t < WARMUP_S {
-            continue;
+            return;
         }
         for h in HORIZONS_S {
             let at = t + h as u64;
@@ -230,7 +240,7 @@ pub fn evaluate(seed: u64) -> (Profile, Vec<Check>) {
             let Ok(p) = tr.predict(tid, t * 1000, h) else {
                 continue;
             };
-            let (te, tn) = f.path[at as usize];
+            let (te, tn) = path[at as usize];
             let d = [te - p.east_nm, tn - p.north_nm];
             let c = p.cov;
             let det = c[0][0] * c[1][1] - c[0][1] * c[1][0];
@@ -243,7 +253,7 @@ pub fn evaluate(seed: u64) -> (Profile, Vec<Check>) {
                 semi_major_nm: p.semi_major_nm,
             });
         }
-    }
+    });
     (f.profile, checks)
 }
 

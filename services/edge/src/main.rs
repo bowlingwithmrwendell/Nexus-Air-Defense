@@ -1144,6 +1144,8 @@ impl nexus_harness_control::Service for Svc {
                     "dropped_oldest": dropped, "interval_ms": s.health.interval_ms}),
                 )
             }
+            "incursions" => Ok(json!({"incursions": s.incursions,
+                "airspace_watched": s.incursion_zones.1.len()})),
             "aero_status" => Ok(s.aero.as_ref().map_or(serde_json::Value::Null, |g| {
                 g.status(std::time::SystemTime::now()).to_json()
             })),
@@ -1342,6 +1344,12 @@ mod link {
         pub track_update_max_us: u64,
         /// N-3: when each track last raised a flag alert (one Caution per track per 30 s).
         pub flag_alert_ms: std::collections::BTreeMap<u32, u64>,
+        /// PM-2: incursion vectors. The watch, the airspace of the held bundle (by its digest),
+        /// the vectors found at the last check, and when that was.
+        pub incursion: nexus_incursion::Watch,
+        pub incursion_zones: (Option<String>, Vec<nexus_incursion::Zone>),
+        pub incursions: Vec<serde_json::Value>,
+        pub incursion_ms: Option<u64>,
         /// C-2: when the last air picture went to the display feed.
         pub picture_ms: Option<u64>,
         /// LF-1: which source each sensor is bound to, and what was refused.
@@ -1529,6 +1537,10 @@ mod link {
                 tracker: nexus_tracker::Tracker::new(SITE.0, SITE.1, EDGE_NODE_ID),
                 track_update_max_us: 0,
                 flag_alert_ms: std::collections::BTreeMap::new(),
+                incursion: nexus_incursion::Watch::default(),
+                incursion_zones: (None, Vec::new()),
+                incursions: Vec::new(),
+                incursion_ms: None,
                 picture_ms: None,
                 feeds: nexus_ingest::feed::Feeds::default(),
                 feed_us: Vec::new(),
@@ -1734,6 +1746,39 @@ mod link {
     }
 
     /// N-2: tracks that went stale or were dropped, as events (never silent).
+    /// PM-2: once a second, every track's predicted ellipse against the held bundle's class
+    /// B/C/D airspace; a new incursion vector is a Caution on the C-3 board.
+    pub fn incursion_tick(s: &mut Shared, now: u64) {
+        if s.incursion_ms.is_some_and(|t| now.saturating_sub(t) < 1000) {
+            return;
+        }
+        s.incursion_ms = Some(now);
+        let held = s
+            .aero
+            .as_ref()
+            .and_then(|g| g.held().map(|h| h.bundle_sha256.clone()));
+        if held != s.incursion_zones.0 {
+            let zs = s
+                .aero
+                .as_ref()
+                .map(|g| nexus_incursion::zones(g.airspace(), &s.tracker))
+                .unwrap_or_default();
+            s.incursion_zones = (held, zs);
+        }
+        let (current, new) = s.incursion.check(&s.tracker, &s.incursion_zones.1, now);
+        s.incursions = current
+            .iter()
+            .map(|i| {
+                json!({"track_id": i.track_id, "airspace": i.airspace,
+                            "within_s": i.within_s, "probability": i.probability})
+            })
+            .collect();
+        for i in new {
+            s.events
+                .push(nexus_incursion::alert_event(&i, EDGE_NODE_ID, now));
+        }
+    }
+
     pub fn track_tick(s: &mut Shared, now: u64) {
         for e in s.tracker.tick(now) {
             let ev = match e {
@@ -2408,6 +2453,7 @@ mod link {
                 crate::cluster::replicate(&mut s, nexus_standby::Op::Tick { now_ms }, now_ms);
                 ingest_tick(&mut s, now_ms);
                 track_tick(&mut s, now_ms);
+                incursion_tick(&mut s, now_ms);
             }
             health_tick(&mut s, now_ms);
             overload_tick(&mut s, now_ms);

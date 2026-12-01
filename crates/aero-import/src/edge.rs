@@ -143,6 +143,8 @@ pub struct AeroGuard {
     /// R-6: the held bundle's fields with a position, and how many records had none.
     fields: Vec<Field>,
     fields_skipped: usize,
+    /// PM-2: the held bundle's class B/C/D airspace volumes (R-4), as the bundle has them.
+    airspace: Vec<Value>,
 }
 
 impl std::fmt::Debug for AeroGuard {
@@ -163,6 +165,7 @@ impl AeroGuard {
             held: None,
             fields: Vec::new(),
             fields_skipped: 0,
+            airspace: Vec::new(),
         })
     }
 
@@ -175,6 +178,12 @@ impl AeroGuard {
     /// and how many records were skipped for having none.
     pub fn fields(&self) -> (&[Field], usize) {
         (&self.fields, self.fields_skipped)
+    }
+
+    /// PM-2: the held bundle's airspace volumes (R-4), empty before the first good bundle or
+    /// when the bundle carries none. Already checked by the bundle check (`airspace_ok`).
+    pub fn airspace(&self) -> &[Value] {
+        &self.airspace
     }
 
     /// Checks a bundle from the core; a good one replaces the held copy, a bad one changes
@@ -209,6 +218,10 @@ impl AeroGuard {
                 let cycle = copy.cycle_effective.clone();
                 self.held = Some(copy);
                 (self.fields, self.fields_skipped) = fields(&c.body);
+                self.airspace = serde_json::from_slice::<Value>(&c.body)
+                    .ok()
+                    .and_then(|v| v.get("airspace").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
                 Applied {
                     result: Ok(cycle),
                     audit,

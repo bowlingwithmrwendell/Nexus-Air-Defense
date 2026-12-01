@@ -137,10 +137,12 @@ pub fn run() -> Result<(), String> {
         receiver,
         edges: n,
     } = prepare()?;
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get());
     let intake = Intake::start(
         &bus,
         store,
         receiver,
+        workers,
         |t| {
             line(json!({
                 "event": "track_accepted",
@@ -150,6 +152,8 @@ pub fn run() -> Result<(), String> {
             }))
         },
         |a| line(json!({"event": "track_refused", "audit": a})),
+        // SC-2: falling behind is a Caution, and catching up is logged; never silent.
+        line,
     )
     .map_err(|e| e.to_string())?;
     line(json!({"event": "intake_started", "mode": mode.as_str(), "trusted_edges": n}));
@@ -157,7 +161,10 @@ pub fn run() -> Result<(), String> {
         std::thread::sleep(COUNTS_EVERY);
         let c = intake.counts();
         line(json!({"event": "intake_counts", "received": c.received,
-                    "accepted": c.accepted, "refused": c.refused}));
+                    "accepted": c.accepted, "refused": c.refused, "tracks": c.tracks,
+                    "backlog": c.backlog, "backlog_max": c.backlog_max,
+                    "lag_ms_p50": c.lag_ms_p50, "lag_ms_p99": c.lag_ms_p99,
+                    "lag_ms_max": c.lag_ms_max, "behind": c.behind}));
     }
 }
 

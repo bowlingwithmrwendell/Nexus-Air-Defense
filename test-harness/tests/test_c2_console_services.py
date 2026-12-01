@@ -85,7 +85,11 @@ def test_tracks_arrive_at_10_hz_and_keep_coming_when_isolated(edge):
     t, pki = edge
     feed(t, range(3))
     conn = connect(t, pki)
-    first = picture(conn)
+    # The tracker takes the fed scans on its next tick and the picture is rebuilt every 50 ms,
+    # so the first frame can predate them. Wait for one that includes them (well inside 1 s).
+    deadline = time.monotonic() + 1.0
+    while len((first := picture(conn))["tracks"]) < 6 and time.monotonic() < deadline:
+        time.sleep(0.02)
     assert first["link"] == "HEALTHY"
     assert len(first["tracks"]) == 6, "one track per aircraft on the console"
     track = first["tracks"][0]

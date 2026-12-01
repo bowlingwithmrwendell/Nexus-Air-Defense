@@ -55,6 +55,20 @@ Lease (same file):
 - Two cores racing for the lease from the same revision, 20 rounds: exactly one confirmed each round; the other told who holds it.
 - The server leading the lease's stream lost: a claim stays unresolved (never falsely confirmed) and is confirmed **4.5–7.9 s** later (5 runs), the NATS election of ADR-016. This is why serving starts at 500 ms of silence and does not wait for the lease.
 
+## Predictive failover (CORE-4, TC-4.3-03/04, TC-G-07)
+
+The active core feeds its own predicted failure score (FR-2.2, PM-6) through PM-6's 4.3 gate every 10 s:
+
+| Score and signals | Decision (audited as `CORE_FAILOVER_DECISION`) | Effect |
+|---|---|---|
+| ≤ 0.85 | none | the run of high scores restarts |
+| > 0.85, not yet 3 evaluations over ≥ 30 s | DENY `AWAITING_SUSTAINED_SCORE` | none |
+| > 0.85 sustained, corroborated by DEGRADED or a metric past its alarm (CPU or memory ≥ 90%) | ALLOW `CORE_FAILOVER score=… corroborated_by=…` | `core_failover_started`, then the orderly handover above |
+| > 0.85 sustained, not corroborated | DENY `HELD_FOR_OPERATOR` | one Caution alert with the "Fail over now" action |
+| An operator presses "Fail over now" | ALLOW `OPERATOR_FAIL_OVER_NOW`, with the supervisor's name | the orderly handover |
+
+Measured on real cores: failover started 30.06 s after the first evaluation above 0.85 (4 evaluations); the other core was serving 131 ms later. An uncorroborated 0.9 for 45 s never failed over and raised exactly one Caution. The harness's TC-4.3-03, TC-4.3-04, TC-G-07 and TC-G-08 pass against real services.
+
 ## Consequences
 
 - Edges and consoles must know both cores' addresses (already true for edges via `connect_cluster`).

@@ -77,6 +77,18 @@ A score alone never fails a core over. The gate applies the blueprint's rule:
 
 The three inputs that pushed the score up most are named with their values. The model version is always named, so the operator and the security officer know which version said it.
 
+## 4. Cards
+
+### Model card: edge-trajectory-extrapolation 1.0.0
+
+- **Purpose:** FR-2.1: where each edge track will be 30, 60, 120, 180 and 300 s ahead, with a 95% ellipse (PM-1). Input to the incursion vectors of PM-2.
+- **Training data:** none. A physics model: the edge tracker's two motion models flown ahead on their current velocity (Product Owner, 2026-11-29: "start without a learned model"). Tested on synthetic radar only.
+- **Limits:** cannot see intent, so a turn or climb that has not started is outside it. Not given for a track with fewer than 3 reports or a stale track (no report for 6 s); horizons outside 30–300 s are refused. **Conservative on straight flight:** the ellipse also allows for a manoeuvre, so on 200 synthetic straight flights the truth was inside it every time at every horizon (about 0.3 NM semi-major at 30 s, 6.3 NM at 300 s). PM-3 measures it on manoeuvring traffic and may narrow `PREDICT_Q`; that is a new version.
+- **Owner:** Product Owner (to confirm)
+- **Artifact SHA-256:** `b2cbc1eb483890d485f535686aaa97323295ce20f90afd78e488ef9f22060daf` (SHA-256 of `nexus_tracker::parameters_json()`; a test fails if the running constants differ)
+- **Can trigger failover:** no
+- **Evaluation:** `crates/tracker/tests/predict.rs`: coverage of the 95% ellipse on 200 straight flights (≥ 95% required; 100% measured), median error at 300 s under 1 NM, wider ellipses in a standard-rate turn, refusals. Held-out manoeuvre evaluation comes with PM-3.
+
 ### Model card: core-health-forecast 1.0.0
 
 - **Purpose:** FR-2.2: probability that a node fails within the next hour, from its last 15 minutes of `system.health.v2` (PM-5). Its score goes to the failover gate (blueprint 4.3), which needs it above 0.85 for 3 evaluations over at least 30 s *and* an independent health signal before it recommends failover.

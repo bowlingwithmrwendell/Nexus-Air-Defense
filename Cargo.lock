@@ -1203,6 +1203,7 @@ dependencies = [
  "nexus-ingest",
  "nexus-schemas",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1215,6 +1216,7 @@ dependencies = [
  "nexus-test-net",
  "nexus-test-pki",
  "nexus-track-link",
+ "nexus-worm-log",
  "serde_json",
  "tokio",
 ]

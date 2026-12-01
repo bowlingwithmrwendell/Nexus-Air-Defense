@@ -636,6 +636,7 @@ impl nexus_harness_control::Service for Svc {
             "capacity_feed",
             "alerts",
             "live_feed",
+            "feed_health",
             "node_mode",
         ]
     }
@@ -843,6 +844,15 @@ impl nexus_harness_control::Service for Svc {
                 .unwrap_or(u64::MAX);
             let n = self.feed.lock().unwrap().frames_between(from, to);
             return Some(Ok(json!({"frames": n})));
+        }
+        // LF-2 tests: the newest console frame, exactly as the console reads it.
+        if op == "display_frame" {
+            let latest = self.feed.lock().unwrap().latest();
+            return Some(
+                latest
+                    .ok_or_else(|| "no frame yet".to_string())
+                    .and_then(|f| serde_json::from_str(&f).map_err(|e| e.to_string())),
+            );
         }
         let mut s = self.shared.lock().unwrap();
         Some(match op {
@@ -1202,6 +1212,22 @@ impl nexus_harness_control::Service for Svc {
                     Err(e) => Err(format!("source: {e}")),
                 }
             }
+            // LF-2: starts feed health (thresholds optional; defaults in nexus_ingest::health).
+            "feed_health_start" => {
+                let d = nexus_ingest::health::Thresholds::DEFAULT;
+                let t = nexus_ingest::health::Thresholds {
+                    late_ms: num("late_ms").unwrap_or(d.late_ms),
+                    thin_fraction: num("thin_fraction").unwrap_or(d.thin_fraction),
+                    baseline_ms: num("baseline_ms").map_or(d.baseline_ms, |v| v as u64),
+                    warmup_ms: num("warmup_ms").map_or(d.warmup_ms, |v| v as u64),
+                };
+                s.feed_health = Some(nexus_ingest::health::FeedHealth::new(t));
+                Ok(
+                    json!({"late_ms": t.late_ms, "thin_fraction": t.thin_fraction,
+                          "baseline_ms": t.baseline_ms, "warmup_ms": t.warmup_ms}),
+                )
+            }
+            "feed_health" => Ok(serde_json::from_str(&link::feeds_json(&s)).unwrap_or_default()),
             "feed_stats" => {
                 let (n, p50, p99, max) = crate::udp::figures(&s.feed_us);
                 Ok(json!({
@@ -1354,6 +1380,10 @@ mod link {
         pub sim_refused: std::collections::BTreeMap<String, u64>,
         /// OP-1: when each sensor last raised its Caution (one per sensor per minute).
         pub sim_alert_ms: std::collections::BTreeMap<String, u64>,
+        /// LF-2: per-sensor rate, gaps and delay; late or thin raises one Caution. Off until
+        /// `feed_health_start` (harness builds time reports on the edge clock, not UTC).
+        pub feed_health: Option<nexus_ingest::health::FeedHealth>,
+        pub feed_health_checked_s: u64,
         /// C-3: the alert service, and how far through `events` its alerts have been sent.
         pub alert_svc: Option<Arc<crate::alerts::Service>>,
         pub alert_cursor: usize,
@@ -1535,6 +1565,8 @@ mod link {
                 mode: nexus_node_mode::Mode::Training,
                 sim_refused: std::collections::BTreeMap::new(),
                 sim_alert_ms: std::collections::BTreeMap::new(),
+                feed_health: None,
+                feed_health_checked_s: u64::MAX,
                 alert_svc: None,
                 alert_cursor: 0,
                 health: Health::new(),
@@ -1619,6 +1651,17 @@ mod link {
         );
         match s.ingest.block(block, now) {
             Ok(m) => {
+                // LF-2: the feed's own health, before anything is admitted or refused.
+                if let (Some(fh), Some(first)) = (s.feed_health.as_mut(), m.first()) {
+                    let newest = m.iter().map(|x| x.time_of_day_s).fold(f64::MIN, f64::max);
+                    fh.record(
+                        first.sensor,
+                        now,
+                        m.len() as u64,
+                        newest,
+                        now as f64 / 1000.0,
+                    );
+                }
                 // OP-1: in OPERATIONAL mode a report marked simulated never reaches a track.
                 let m = admit(s, m, now);
                 s.measurements += m.len() as u64;
@@ -1795,8 +1838,79 @@ mod link {
         )
     }
 
+    /// LF-2: each feed's health for the console: sensor, open problems, median delay.
+    pub fn feeds_json(s: &Shared) -> String {
+        let Some(fh) = s.feed_health.as_ref() else {
+            return "[]".into();
+        };
+        Value::Array(
+            fh.snapshot()
+                .into_iter()
+                .map(|(id, open, delay, _)| {
+                    json!({"sensor": id.to_string(),
+                           "status": open.first().map_or("OK", |p| p.code()),
+                           "problems": open.iter().map(|p| p.code()).collect::<Vec<_>>(),
+                           "delay_ms": delay.map(|d| d.round())})
+                })
+                .collect(),
+        )
+        .to_string()
+    }
+
+    /// LF-2: a feed late or thin raises one Caution through the C-3 alert path; its return is
+    /// logged. Judged at most once a second.
+    fn feed_health_tick(s: &mut Shared, now: u64) {
+        let Some(fh) = s.feed_health.as_mut() else {
+            return;
+        };
+        let limits = fh.thresholds();
+        for e in fh.check(now) {
+            use nexus_ingest::health::{HealthEvent, Problem};
+            match e {
+                HealthEvent::Degraded {
+                    sensor,
+                    problem,
+                    figures: f,
+                } => {
+                    let what = match problem {
+                        Problem::Late => format!(
+                            "late: reports {:.1} s behind (limit {:.1} s)",
+                            f.delay_ms.unwrap_or(0.0) / 1000.0,
+                            limits.late_ms / 1000.0
+                        ),
+                        Problem::Thin => format!(
+                            "thin: {:.0} reports/s, under {:.0}% of its usual {:.0}",
+                            f.reports_per_s,
+                            limits.thin_fraction * 100.0,
+                            f.baseline_per_s
+                        ),
+                    };
+                    s.events.push(json!({"kind": "feed_degraded", "t_ms": now,
+                        "sensor": sensor.to_string(), "problem": problem.code(),
+                        "reports_per_s": f.reports_per_s, "baseline_per_s": f.baseline_per_s,
+                        "longest_gap_ms": f.longest_gap_ms, "delay_ms": f.delay_ms}));
+                    s.events
+                        .push(json!({"kind": "alert", "t_ms": now, "level": "CAUTION",
+                        "message": format!("{EDGE_NODE_ID}: sensor feed {sensor} {what}. \
+                            The picture from this sensor may be stale")}));
+                }
+                HealthEvent::Restored {
+                    sensor,
+                    problem,
+                    figures: f,
+                } => s.events.push(json!({"kind": "feed_restored", "t_ms": now,
+                    "sensor": sensor.to_string(), "problem": problem.code(),
+                    "reports_per_s": f.reports_per_s, "delay_ms": f.delay_ms})),
+            }
+        }
+    }
+
     /// N-1: sensors that went quiet or came back, as events.
     pub fn ingest_tick(s: &mut Shared, now: u64) {
+        if s.feed_health.is_some() && now / 1000 != s.feed_health_checked_s {
+            s.feed_health_checked_s = now / 1000;
+            feed_health_tick(s, now);
+        }
         for e in s.ingest.tick(now) {
             let ev = match e {
                 nexus_ingest::SensorEvent::Silent {
@@ -2379,6 +2493,7 @@ mod link {
             tracks_json: Value::Array(tracks).to_string(),
             // R-3: every console sees whether the aerodrome data is out of date.
             airfields_json: crate::airfields::layer_json(s),
+            feeds_json: feeds_json(s),
             mode: s.mode.as_str(),
             aero_json: s
                 .aero

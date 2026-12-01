@@ -38,7 +38,13 @@
 //!
 //! Pure logic with the time passed in: islanding never stops tracking (Design Principle 3).
 
+mod predict;
 mod snapshot;
+
+pub use predict::{
+    ellipse, parameters_json, NoPrediction, Predicted, ELLIPSE_CHI2_95, HORIZONS_S, MAX_HORIZON_S,
+    MIN_HITS, MIN_HORIZON_S, PREDICT_Q,
+};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

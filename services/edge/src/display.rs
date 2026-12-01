@@ -42,6 +42,8 @@ pub struct Picture {
     pub airfields_json: String,
     /// OP-1: OPERATIONAL or TRAINING. A training console marks everything TRAINING.
     pub mode: &'static str,
+    /// LF-2: each sensor feed's health, as a JSON array (empty until feed health runs).
+    pub feeds_json: String,
 }
 
 #[derive(Debug, Default)]
@@ -98,8 +100,8 @@ pub fn frame_json(frame_ms: u64, picture: Option<&Picture>, alerts: Option<&Aler
 fn frame_base(frame_ms: u64, picture: Option<&Picture>) -> String {
     match picture {
         Some(p) => format!(
-            "{{\"frame_ms\":{frame_ms},\"picture_ms\":{},\"link\":\"{}\",\"tracks\":{},\"aero\":{},\"airfields\":{},\"mode\":\"{}\"}}",
-            p.at_ms, p.link, p.tracks_json, p.aero_json, p.airfields_json, p.mode
+            "{{\"frame_ms\":{frame_ms},\"picture_ms\":{},\"link\":\"{}\",\"tracks\":{},\"aero\":{},\"airfields\":{},\"mode\":\"{}\",\"feeds\":{}}}",
+            p.at_ms, p.link, p.tracks_json, p.aero_json, p.airfields_json, p.mode, p.feeds_json
         ),
         None => format!(
             "{{\"frame_ms\":{frame_ms},\"picture_ms\":null,\"link\":\"UNKNOWN\",\"tracks\":[],\"aero\":null,\"airfields\":[]}}"
@@ -167,6 +169,7 @@ mod tests {
             tracks_json: r#"[{"id":"T1"}]"#.into(),
             aero_json: r#"{"caution":"Aeronautical data out of date"}"#.into(),
             airfields_json: r#"[{"id":"KDFW"}]"#.into(),
+            feeds_json: "[]".into(),
             mode: "TRAINING",
         };
         let v: serde_json::Value = serde_json::from_str(&frame_json(9, Some(&p), None)).unwrap();

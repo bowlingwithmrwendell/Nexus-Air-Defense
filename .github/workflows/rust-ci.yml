@@ -36,9 +36,20 @@ env:
 jobs:
   rust:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # 1 Dec: with the PM, CORR-1 and CORE crates and the two-core TC-4.3 tests, the job
+    # reached the release build after 23 minutes; N-9, SC-2, the demo and the audit follow.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+
+      - name: Free runner disk space (preinstalled tools this job never uses)
+        # The debug, harness and release builds no longer fit in the runner's default free
+        # space: on 1 Dec the release build stopped with "No space left on device".
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/share/swift
+          df -h / | tail -1
 
       - name: Install Rust (stable, with rustfmt and clippy)
         run: |
@@ -214,6 +225,11 @@ jobs:
         run: |
           python -m pip install --quiet -r requirements.txt
           python -m pytest --target=services -q -rps
+
+      - name: Make room for the release build (debug incremental data is not needed again)
+        run: |
+          rm -rf target/debug/incremental
+          df -h . | tail -1
 
       - name: Release build of the services for the capacity tests (N-9)
         # Capacity is measured on optimised code, as it ships; a debug build is ~20x slower.

@@ -31,6 +31,13 @@ pub const HEARTBEAT_SUBJECT: &str = "core.heartbeat";
 pub const TICK_MS: u64 = 50;
 /// Writes held while the lease is pending (ADR-017, proposed): beyond this, refuse with a P1.
 pub const BUFFER_MAX: usize = 10_000;
+/// CORE-4: the active core's failure prediction is evaluated this often (FR-2.2 cadence).
+pub const PREDICTOR_EVAL_MS: u64 = 10_000;
+/// CORE-4: a core metric at or above its alarm level corroborates a predicted failure (4.3).
+pub const METRIC_ALARMS: [(&str, f64); 2] = [
+    ("cpu_utilization_pct", 90.0),
+    ("memory_utilization_pct", 90.0),
+];
 
 /// One core's settings.
 #[derive(Debug, Clone)]
@@ -62,6 +69,11 @@ struct Shared {
     peer_beats: Vec<(u64, Role)>,
     /// A request to read every stored id back (checks), and its answer.
     read_requested: bool,
+    /// CORE-4: this core's latest predicted failure score (from the health forecast, PM-6),
+    /// its metrics, and an operator's "Fail over now" request (principal).
+    predicted_score: Option<f64>,
+    metrics: std::collections::BTreeMap<String, f64>,
+    fail_over_now: Option<String>,
     /// The pair is ready: this core is active, or it has seen the other core holding the
     /// lease (its start-up grace is over).
     ready: bool,
@@ -193,6 +205,28 @@ impl Node {
             .events
             .iter()
             .any(|e| e["kind"] == kind && e["id"].as_str().is_some_and(|i| ids.contains(i)))
+    }
+
+    /// CORE-4: this core's latest predicted failure score (0–1). The core evaluates it every
+    /// [`PREDICTOR_EVAL_MS`] through the 4.3 gate while it is active.
+    pub fn set_predicted_score(&self, score: f64) {
+        self.shared.lock().unwrap().predicted_score = Some(score);
+    }
+
+    /// CORE-4: one of this core's metrics (a value at or above its alarm level corroborates
+    /// a predicted failure).
+    pub fn set_metric(&self, metric: &str, value: f64) {
+        self.shared
+            .lock()
+            .unwrap()
+            .metrics
+            .insert(metric.into(), value);
+    }
+
+    /// CORE-4: the single-action "Fail over now" control (FR-4.2), pressed by `principal`.
+    /// Audited, then an orderly handover to the other core.
+    pub fn fail_over_now(&self, principal: &str) {
+        self.shared.lock().unwrap().fail_over_now = Some(principal.into());
     }
 
     /// Opens an operator session: a state write every core sees.
@@ -364,6 +398,12 @@ where
     let mut stale: Option<(u64, u64)> = None;
     let mut advancing_since: Option<u64> = None;
     let mut last_grace_check = 0u64;
+    // CORE-4: the 4.3 gate on this core's own predicted failure score.
+    let mut gate = nexus_model_governance::gate::FailoverGate::new(
+        nexus_model_governance::gate::Rule::BLUEPRINT,
+    );
+    let mut last_prediction = 0u64;
+    let mut caution_raised = false;
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -514,6 +554,120 @@ where
             }
         }
 
+        // CORE-4: predictive failover and "Fail over now", while this core is active.
+        if fo.role() == Role::Active {
+            let (score, metrics, operator) = {
+                let mut g = sh.lock().unwrap();
+                (g.predicted_score, g.metrics.clone(), g.fail_over_now.take())
+            };
+            if let Some(principal) = operator {
+                emit(audit(
+                    t(),
+                    &cfg.core_id,
+                    &principal,
+                    "ATC_SHIFT_SUPERVISOR",
+                    nexus_security::access::Decision::Allow,
+                    &[],
+                    "OPERATOR_FAIL_OVER_NOW",
+                ));
+                emit(
+                    json!({"kind": "core_failover_started", "t_ms": t(), "core": cfg.core_id,
+                            "cause": "OPERATOR_FAIL_OVER_NOW", "by": principal}),
+                );
+                let acts = fo.on(Event::SelfDegraded { at_ms: t() });
+                apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
+            } else if let Some(score) = score {
+                if now.saturating_sub(last_prediction) >= PREDICTOR_EVAL_MS {
+                    last_prediction = now;
+                    let alarms: Vec<String> = metrics
+                        .iter()
+                        .filter(|(m, v)| METRIC_ALARMS.iter().any(|(a, lvl)| a == m && **v >= *lvl))
+                        .map(|(m, _)| m.clone())
+                        .collect();
+                    let corroborated_by = if store.status() == crate::degraded::Status::Degraded {
+                        Some("DEGRADED".to_string())
+                    } else if !alarms.is_empty() {
+                        Some(format!("METRIC_ALARM:{}", alarms.join(",")))
+                    } else {
+                        None
+                    };
+                    let eval = nexus_model_governance::gate::Evaluation {
+                        at_ms: now,
+                        subject: cfg.core_id.clone(),
+                        model: "core-health-forecast".into(),
+                        version: "1.0.0".into(),
+                        inputs: metrics.clone(),
+                        contributions: Default::default(),
+                        score,
+                        corroborated_by: corroborated_by.clone(),
+                    };
+                    let (decision, record) = gate.evaluate(&eval);
+                    use nexus_model_governance::gate::GateDecision as G;
+                    if score > nexus_model_governance::gate::Rule::BLUEPRINT.threshold {
+                        let run = record["above_threshold_in_a_row"].clone();
+                        emit(
+                            json!({"kind": "predictor_eval", "t_ms": now, "core": cfg.core_id,
+                                    "score": score, "consecutive": run,
+                                    "corroborated": corroborated_by, "decision": decision.as_str(),
+                                    "explanation": record["explanation"]}),
+                        );
+                        let (d, response, mut indicators) = match decision {
+                            G::RecommendFailover => (
+                                nexus_security::access::Decision::Allow,
+                                format!(
+                                    "CORE_FAILOVER score={score} corroborated_by={}",
+                                    corroborated_by.clone().unwrap_or_default()
+                                ),
+                                vec!["PREDICTED_FAILURE"],
+                            ),
+                            G::Caution => (
+                                nexus_security::access::Decision::Deny,
+                                "HELD_FOR_OPERATOR".to_string(),
+                                vec!["PREDICTED_FAILURE"],
+                            ),
+                            G::NoAction => (
+                                nexus_security::access::Decision::Deny,
+                                "AWAITING_SUSTAINED_SCORE".to_string(),
+                                vec!["PREDICTED_FAILURE"],
+                            ),
+                        };
+                        if corroborated_by.is_none() {
+                            indicators.push("UNCORROBORATED");
+                        }
+                        emit(audit(
+                            t(),
+                            &cfg.core_id,
+                            "svc:predictor",
+                            "SYSTEM",
+                            d,
+                            &indicators,
+                            &response,
+                        ));
+                        match decision {
+                            G::RecommendFailover => {
+                                emit(json!({"kind": "core_failover_started", "t_ms": t(),
+                                            "core": cfg.core_id,
+                                            "cause": format!("PREDICTED_FAILURE score={score} corroborated_by={}",
+                                                             corroborated_by.unwrap_or_default())}));
+                                let acts = fo.on(Event::SelfDegraded { at_ms: t() });
+                                apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
+                            }
+                            G::Caution if !caution_raised => {
+                                caution_raised = true;
+                                emit(json!({"kind": "alert", "t_ms": t(), "level": "CAUTION",
+                                            "priority": "CAUTION", "code": "CORE_PREDICTED_FAILURE",
+                                            "origin": cfg.core_id, "action": "FAIL_OVER_NOW",
+                                            "message": record["explanation"]}));
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        caution_raised = false;
+                    }
+                }
+            }
+        }
+
         // Writes: only the lease holder, in order, each until confirmed.
         while fo.role().writes() {
             let next = sh.lock().unwrap().queue.front().cloned();
@@ -578,4 +732,33 @@ fn apply(
             Action::ReleaseLease => *releasing = true,
         }
     }
+}
+
+/// A security.audit.v1 record for a core failover decision (CORE-4), as an event.
+fn audit(
+    t_ms: u64,
+    core_id: &str,
+    principal: &str,
+    role: &str,
+    decision: nexus_security::access::Decision,
+    indicators: &[&str],
+    response: &str,
+) -> Value {
+    let req = nexus_security::access::LoginRequest {
+        principal: principal.into(),
+        role: role.into(),
+        local: true,
+        device_fingerprint: core_id.into(),
+        source_ip: "core".into(),
+    };
+    let payload = nexus_security::access::audit_event(
+        &req,
+        "CORE_FAILOVER_DECISION",
+        &format!("core/{core_id}"),
+        decision,
+        indicators,
+        response,
+        SystemTime::now(),
+    );
+    json!({"kind": "audit", "t_ms": t_ms, "payload": payload})
 }

@@ -939,6 +939,8 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "nexus-bus",
+ "nexus-model-governance",
+ "nexus-security",
  "nexus-test-net",
  "nexus-test-pki",
  "serde",

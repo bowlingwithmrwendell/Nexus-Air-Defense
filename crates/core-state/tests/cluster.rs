@@ -1072,3 +1072,145 @@ async fn a_site_lost_just_after_start_still_fails_over_within_the_rto() {
     eprintln!("CORE3_EARLY_OUTAGE_SERVING_MS {served}");
     assert!(served <= 5_000, "serving {served} ms after the outage");
 }
+
+/// Collects a node's events until `pred` matches one, or the time runs out.
+async fn collect_until(
+    n: &nexus_core_state::node::Node,
+    all: &mut Vec<Value>,
+    within: Duration,
+    pred: impl Fn(&Value) -> bool,
+) -> Option<Value> {
+    let deadline = Instant::now() + within;
+    loop {
+        for e in n.drain_events() {
+            let hit = pred(&e);
+            all.push(e.clone());
+            if hit {
+                return Some(e);
+            }
+        }
+        if Instant::now() > deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// CORE-4 TC-4.3-03: a predicted failure score of 0.86, corroborated by a metric past its
+/// alarm level, fails over only after 3 evaluations spanning at least 30 s; the cause names
+/// the score and the corroboration; the decision is audited; the other core takes over in
+/// order within the RTO.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sustained_corroborated_prediction_fails_over_in_order() {
+    use nexus_core_state::failover::Role;
+    let Some(bin) = server_binary() else { return };
+    let c = Cluster::start(bin);
+    let _ = open(&c).await;
+    let origin = origin_now();
+    let a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    let b = start_node(&c, "CORE-B", "CORE-A", false, 1, origin);
+    wait_roles(&a, &b, Role::Active, Role::Standby, Duration::from_secs(20)).await;
+    let _ = (a.drain_events(), b.drain_events());
+    a.set_metric("cpu_utilization_pct", 95.0);
+    a.set_predicted_score(0.86);
+    let mut ev = Vec::new();
+    let started = collect_until(&a, &mut ev, Duration::from_secs(50), |e| {
+        e["kind"] == "core_failover_started"
+    })
+    .await
+    .expect("no failover on a sustained, corroborated score");
+    let evals: Vec<&Value> = ev
+        .iter()
+        .filter(|e| e["kind"] == "predictor_eval")
+        .collect();
+    let first = evals[0]["t_ms"].as_u64().unwrap();
+    let at = started["t_ms"].as_u64().unwrap();
+    eprintln!(
+        "CORE4_PREDICTED_FAILOVER_AFTER_MS {} evals {}",
+        at - first,
+        evals.len()
+    );
+    assert!(evals.len() >= 3, "{} evaluations", evals.len());
+    assert!(
+        at - first >= 30_000,
+        "failed over {} ms after the first evaluation",
+        at - first
+    );
+    let cause = started["cause"].as_str().unwrap();
+    assert!(
+        cause.contains("0.86")
+            && cause.contains("corroborated_by=METRIC_ALARM:cpu_utilization_pct"),
+        "{cause}"
+    );
+    let allow: Vec<&Value> = ev
+        .iter()
+        .filter(|e| e["kind"] == "audit" && e["payload"]["decision"] == "ALLOW")
+        .collect();
+    assert_eq!(allow.len(), 1, "one ALLOW decision audited");
+    assert_eq!(allow[0]["payload"]["action"], "CORE_FAILOVER_DECISION");
+    // Earlier evaluations were audited as waiting, not as allowed.
+    assert!(ev.iter().any(|e| e["kind"] == "audit"
+        && e["payload"]["automated_response_taken"] == "AWAITING_SUSTAINED_SCORE"));
+    let mut bev = Vec::new();
+    let served = collect_until(&b, &mut bev, Duration::from_secs(10), |e| {
+        e["kind"] == "core_failover_complete"
+    })
+    .await
+    .expect("core B never took over");
+    assert_eq!(served["cause"], "PLANNED_HANDOVER");
+    let rto = served["t_ms"].as_u64().unwrap() - at;
+    eprintln!("CORE4_HANDOVER_RTO_MS {rto}");
+    assert!(rto <= 5_000);
+    wait_roles(&a, &b, Role::Standby, Role::Active, Duration::from_secs(15)).await;
+}
+
+/// CORE-4 TC-G-07: a score alone never fails over. A sustained, uncorroborated 0.9 is held
+/// for the operator: one Caution with "Fail over now", decisions audited as held; pressing
+/// "Fail over now" then hands over in order, audited with the supervisor's name.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uncorroborated_prediction_waits_for_the_operator() {
+    use nexus_core_state::failover::Role;
+    let Some(bin) = server_binary() else { return };
+    let c = Cluster::start(bin);
+    let _ = open(&c).await;
+    let origin = origin_now();
+    let a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    let b = start_node(&c, "CORE-B", "CORE-A", false, 1, origin);
+    wait_roles(&a, &b, Role::Active, Role::Standby, Duration::from_secs(20)).await;
+    let _ = (a.drain_events(), b.drain_events());
+    a.set_metric("cpu_utilization_pct", 40.0);
+    a.set_predicted_score(0.9);
+    let mut ev = Vec::new();
+    let failed_over = collect_until(&a, &mut ev, Duration::from_secs(45), |e| {
+        e["kind"] == "core_failover_started"
+    })
+    .await;
+    assert!(
+        failed_over.is_none(),
+        "failed over on an uncorroborated score"
+    );
+    assert_eq!(a.role(), Some(Role::Active));
+    let cautions: Vec<&Value> = ev
+        .iter()
+        .filter(|e| e["kind"] == "alert" && e["action"] == "FAIL_OVER_NOW")
+        .collect();
+    assert_eq!(cautions.len(), 1, "one Caution, not one per evaluation");
+    assert_eq!(cautions[0]["priority"], "CAUTION");
+    assert!(ev.iter().any(|e| e["kind"] == "audit"
+        && e["payload"]["automated_response_taken"] == "HELD_FOR_OPERATOR"
+        && e["payload"]["decision"] == "DENY"));
+    // The supervisor presses "Fail over now".
+    a.fail_over_now("sup.okafor");
+    let mut ev2 = Vec::new();
+    let started = collect_until(&a, &mut ev2, Duration::from_secs(5), |e| {
+        e["kind"] == "core_failover_started"
+    })
+    .await
+    .expect("Fail over now did nothing");
+    assert_eq!(started["cause"], "OPERATOR_FAIL_OVER_NOW");
+    assert!(ev2.iter().any(|e| e["kind"] == "audit"
+        && e["payload"]["actor"]["principal_id"] == "sup.okafor"
+        && e["payload"]["decision"] == "ALLOW"
+        && e["payload"]["automated_response_taken"] == "OPERATOR_FAIL_OVER_NOW"));
+    wait_roles(&a, &b, Role::Standby, Role::Active, Duration::from_secs(10)).await;
+}

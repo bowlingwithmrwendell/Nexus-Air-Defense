@@ -49,6 +49,10 @@ fn run_harness() -> ExitCode {
         health: nexus_node_health::HealthReceiver,
         /// OP-1: this core's mode. It trusts only edges keyed for the same mode.
         mode: Option<nexus_node_mode::Mode>,
+        /// PM-6: FR-2.2 inference and the 4.3 gate, when an approved model is configured.
+        forecast: Option<nexus_health_forecast::CoreHealth>,
+        /// PM-6: every gate evaluation, logged (G-5).
+        predictions: Vec<Value>,
     }
 
     impl Svc {
@@ -73,7 +77,12 @@ fn run_harness() -> ExitCode {
             nexus_schemas::ALL.iter().map(|(id, _)| *id).collect()
         }
         fn capabilities(&self) -> Vec<&'static str> {
-            vec!["track_link", "health_receive", "node_mode"]
+            vec![
+                "track_link",
+                "health_receive",
+                "node_mode",
+                "health_forecast",
+            ]
         }
         fn handle(&mut self, op: &str, req: &Value) -> Option<Result<Value, String>> {
             let text = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or_default();
@@ -162,13 +171,35 @@ fn run_harness() -> ExitCode {
                         });
                     self.audits.extend(audit.clone());
                     Ok(match r {
-                        Ok(_) => json!({"accepted": true}),
+                        Ok(v) => {
+                            // PM-6: score it, fill the prediction, run the gate, log it.
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as u64;
+                            match self.forecast.as_mut() {
+                                Some(f) => {
+                                    let o = f.observe(&v, now);
+                                    self.predictions.extend(o.record.clone());
+                                    json!({"accepted": true, "score": o.score,
+                                           "decision": o.decision.as_str(),
+                                           "message": o.message})
+                                }
+                                None => json!({"accepted": true}),
+                            }
+                        }
                         Err(why) => {
                             json!({"accepted": false, "refusal": why.indicator(), "audit": audit})
                         }
                     })
                 }
                 "audit_log" => Ok(json!({"entries": self.audits})),
+                "health_predictions" => Ok(json!({
+                    "model": self.forecast.as_ref().map(|f| json!({
+                        "name": f.model().name, "version": f.model().version,
+                        "sha256": f.model().sha256})),
+                    "entries": self.predictions,
+                })),
                 _ => return None,
             })
         }
@@ -189,6 +220,23 @@ fn run_harness() -> ExitCode {
         mode: Some(mode.mode),
         ..Svc::default()
     };
+    // PM-6: the approved health model (G-5): its file and the digest the registry approved. A
+    // file with any other digest is refused and audited; the core runs on, scoring nothing
+    // (predicted_failure_probability_1h stays null), so a bad model never decides a failover.
+    if let Ok(path) = std::env::var("NAD_HEALTH_MODEL") {
+        let approved = std::env::var("NAD_HEALTH_MODEL_SHA256").unwrap_or_default();
+        let loaded = std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| {
+                nexus_health_forecast::Model::load(&b, &approved).map_err(|e| e.code().to_string())
+            });
+        match loaded {
+            Ok(m) => svc.forecast = Some(nexus_health_forecast::CoreHealth::new(m)),
+            Err(code) => svc
+                .audits
+                .push(json!({"kind": "health_model_refused", "code": code})),
+        }
+    }
     svc.audits.push(nexus_security::access::audit_event(
         &nexus_security::access::LoginRequest {
             principal: mode.set_by.clone(),

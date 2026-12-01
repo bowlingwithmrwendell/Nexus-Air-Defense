@@ -90,10 +90,12 @@ impl FailoverGate {
         } else {
             self.run.push((e.at_ms, e.score));
         }
-        let sustained = self.run.len() >= r.evaluations && {
-            let first = self.run[self.run.len() - r.evaluations].0;
-            e.at_ms.saturating_sub(first) >= r.span_ms
-        };
+        // Blueprint 4.3: at least 3 consecutive evaluations above the threshold, and the run of
+        // them spans at least 30 s. The span is measured over the whole unbroken run (PM-6 fix:
+        // measuring only the last 3 never held at the 10 s health cadence, where 3 scores span
+        // 20 s).
+        let sustained =
+            self.run.len() >= r.evaluations && e.at_ms.saturating_sub(self.run[0].0) >= r.span_ms;
         let decision = match (sustained, &e.corroborated_by) {
             (false, _) => GateDecision::NoAction,
             (true, None) => GateDecision::Caution,
@@ -251,6 +253,13 @@ mod tests {
                 &[eval(0, 0.9, c), eval(10_000, 0.9, c), eval(20_000, 0.9, c)]
             )[2],
             NoAction
+        );
+        // At the 10 s health cadence: the 4th score in a row is 30 s after the first (PM-6).
+        let mut g = FailoverGate::new(Rule::BLUEPRINT);
+        let ten: Vec<Evaluation> = (0..4).map(|k| eval(k * 10_000, 0.9, c)).collect();
+        assert_eq!(
+            run(&mut g, &ten),
+            vec![NoAction, NoAction, NoAction, RecommendFailover]
         );
         // One dip at the threshold resets the count (> 0.85, not ≥).
         let mut g = FailoverGate::new(Rule::BLUEPRINT);

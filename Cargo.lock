@@ -917,6 +917,7 @@ version = "0.1.0"
 dependencies = [
  "nexus-bus",
  "nexus-harness-control",
+ "nexus-health-forecast",
  "nexus-keystore",
  "nexus-node-health",
  "nexus-node-mode",
@@ -986,6 +987,16 @@ name = "nexus-harness-control"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "nexus-health-forecast"
+version = "0.1.0"
+dependencies = [
+ "nexus-health-sim",
+ "nexus-model-governance",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

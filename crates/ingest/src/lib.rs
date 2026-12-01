@@ -20,6 +20,8 @@
 //! is placed at its slant range and marked `height_corrected: false`.
 
 pub mod feed;
+/// LF-2 (#301): is each feed on time and full?
+pub mod health;
 
 use std::collections::BTreeMap;
 use std::fmt;

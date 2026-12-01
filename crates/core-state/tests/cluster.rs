@@ -1181,13 +1181,25 @@ async fn an_uncorroborated_prediction_waits_for_the_operator() {
     a.set_metric("cpu_utilization_pct", 40.0);
     a.set_predicted_score(0.9);
     let mut ev = Vec::new();
-    let failed_over = collect_until(&a, &mut ev, Duration::from_secs(45), |e| {
+    // 55 s: the score is sustained at the 4th evaluation (~30 s) and evaluated at least
+    // twice more after it, so a Caution per evaluation would show.
+    let failed_over = collect_until(&a, &mut ev, Duration::from_secs(55), |e| {
         e["kind"] == "core_failover_started"
     })
     .await;
     assert!(
         failed_over.is_none(),
         "failed over on an uncorroborated score"
+    );
+    let held = ev
+        .iter()
+        .filter(|e| {
+            e["kind"] == "audit" && e["payload"]["automated_response_taken"] == "HELD_FOR_OPERATOR"
+        })
+        .count();
+    assert!(
+        held >= 2,
+        "only {held} held decisions: the window is too short to test this"
     );
     assert_eq!(a.role(), Some(Role::Active));
     let cautions: Vec<&Value> = ev

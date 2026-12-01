@@ -195,6 +195,10 @@ jobs:
         run: cargo build --workspace --locked --features nexus-edge/harness,nexus-core/harness
 
       - name: Unit tests that exist only in harness builds (display feed, A-4)
+        # The edge's WIRE-1 tests also run in this build and need the key store, exactly as in
+        # the workspace Tests step above; without the PIN they fail on purpose in CI.
+        env:
+          SOFTHSM_USER_PIN: ${{ secrets.SOFTHSM_USER_PIN }}
         run: cargo test -p nexus-edge --locked --features harness
 
       - uses: actions/setup-python@v5

@@ -539,9 +539,11 @@ class ServicesTarget(Target):
             proc.wait()
         self._nats[i] = None
 
-    def _need_core_pair(self) -> None:
+    def _need_core_pair(self, capability: str) -> None:
+        # Named for the capability asked for, as every other missing capability is.
         if not getattr(self, "_core_pair", False):
-            raise Unsupported("core failover pair (the 4.3 cases start it with core_pair=True)")
+            raise Unsupported(f"{capability} (needs the core failover pair: the 4.3 cases "
+                              "start it with core_pair=True)")
 
     def _core(self, core: str) -> _Channel:
         if not getattr(self, "_core_pair", False) and not self._nats:
@@ -572,7 +574,7 @@ class ServicesTarget(Target):
 
     @property
     def active_core(self) -> str:
-        self._need_core_pair()
+        self._need_core_pair("active core query")
         core = self._serving_core()
         if core is None:
             raise ServiceError("no core is serving")
@@ -580,7 +582,7 @@ class ServicesTarget(Target):
 
     def core_outage(self, core: str | None = None) -> None:
         """The whole site goes dark: the core and its state-store server, at once."""
-        self._need_core_pair()
+        self._need_core_pair("core outage")
         core = core or self.active_core
         self._refresh_acked()            # what it acknowledged before it went
         ch, site = self.CORES[core]
@@ -591,15 +593,15 @@ class ServicesTarget(Target):
 
     def fail_core_node(self, core: str | None = None) -> None:
         """Stops one of the store's three consensus servers (the third site's)."""
-        self._need_core_pair()
+        self._need_core_pair("consensus node stop")
         self._nats_down(2)
 
     def restore_core_node(self, core: str | None = None) -> None:
-        self._need_core_pair()
+        self._need_core_pair("consensus node start")
         self._nats_up(2)
 
     def remove_raft_members(self, names: list[str]) -> None:
-        self._need_core_pair()
+        self._need_core_pair("Raft membership control")
         for n in names:
             if n not in self.RAFT_MEMBERS:
                 raise ServiceError(f"no store member {n!r} ({', '.join(self.RAFT_MEMBERS)})")
@@ -607,7 +609,7 @@ class ServicesTarget(Target):
 
     def core_write(self, n: int = 1) -> int:
         """Writes n records through the serving core; returns how many it acknowledged."""
-        self._need_core_pair()
+        self._need_core_pair("acknowledged write API")
         core = self._serving_core()
         if core is None:
             return 0
@@ -616,7 +618,7 @@ class ServicesTarget(Target):
         return acked
 
     def lost_acknowledged_writes(self) -> int:
-        self._need_core_pair()
+        self._need_core_pair("write reconciliation")
         self._refresh_acked()
         acked = {i for ids in self._core_acked.values() for i in ids}
         core = self._serving_core()
@@ -626,7 +628,7 @@ class ServicesTarget(Target):
         return len(acked - stored)
 
     def sessions_on(self) -> str:
-        self._need_core_pair()
+        self._need_core_pair("session location")
         core = self._serving_core()
         if core and self._core(core).call("session_valid", token=self.SESSION)["valid"]:
             return core

@@ -1,0 +1,15 @@
+[package]
+name = "nexus-incursion"
+description = "PM-2 (FR-2.1): incursion vectors - predicted 95% ellipses (PM-1) checked against class B/C/D airspace (R-4), raised as C-3 alerts."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexus-tracker = { path = "../tracker" }
+serde_json.workspace = true
+
+[dev-dependencies]
+nexus-trajectory-eval = { path = "../trajectory-eval" }
+nexus-ingest = { path = "../ingest" }

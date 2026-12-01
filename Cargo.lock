@@ -943,6 +943,7 @@ dependencies = [
  "nexus-containment",
  "nexus-edge-access",
  "nexus-harness-control",
+ "nexus-incursion",
  "nexus-ingest",
  "nexus-keystore",
  "nexus-link-monitor",
@@ -1004,6 +1005,16 @@ name = "nexus-health-sim"
 version = "0.1.0"
 dependencies = [
  "nexus-node-health",
+ "serde_json",
+]
+
+[[package]]
+name = "nexus-incursion"
+version = "0.1.0"
+dependencies = [
+ "nexus-ingest",
+ "nexus-tracker",
+ "nexus-trajectory-eval",
  "serde_json",
 ]
 
@@ -1204,6 +1215,15 @@ dependencies = [
  "nexus-schemas",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "nexus-trajectory-eval"
+version = "0.1.0"
+dependencies = [
+ "nexus-ingest",
+ "nexus-tracker",
+ "serde_json",
 ]
 
 [[package]]

@@ -11,7 +11,9 @@ use nexus_ingest::{SensorId, SensorKind};
 
 use crate::{Flag, FlagReason, Model, Track, Tracker, M4};
 
-const MAGIC: &[u8; 6] = b"NTRSN1";
+/// Version 2 (PM-7): adds each track's turn rate. A version-1 snapshot is refused (both hosts
+/// of a pair run the same release).
+const MAGIC: &[u8; 6] = b"NTRSN2";
 /// Refuse anything larger than this many tracks (protects the reader, not a design limit).
 const MAX_TRACKS: u64 = 100_000;
 
@@ -174,6 +176,11 @@ impl Tracker {
                 w.f64(*ft);
                 w.u64(*at);
             });
+            w.f64(t.turn_rate_dps);
+            w.opt(&t.turn_ref, |w, (h, at)| {
+                w.f64(*h);
+                w.u64(*at);
+            });
             w.u32(t.sources.len() as u32);
             for (s, at) in &t.sources {
                 w.sensor(*s);
@@ -249,6 +256,8 @@ impl Tracker {
             let altitude_geo_ft = r.opt(|r| r.f64())?;
             let vertical_rate_fpm = r.f64()?;
             let alt_at = r.opt(|r| Ok((r.f64()?, r.u64()?)))?;
+            let turn_rate_dps = r.f64()?;
+            let turn_ref = r.opt(|r| Ok((r.f64()?, r.u64()?)))?;
             let ns = r.u32()?;
             if ns > 256 {
                 return Err("snapshot: too many sources".into());
@@ -290,6 +299,8 @@ impl Tracker {
                     altitude_geo_ft,
                     vertical_rate_fpm,
                     alt_at,
+                    turn_rate_dps,
+                    turn_ref,
                     sources,
                     stale,
                     radar_fix,

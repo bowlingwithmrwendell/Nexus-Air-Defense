@@ -79,7 +79,27 @@ The three inputs that pushed the score up most are named with their values. The 
 
 ## 4. Cards
 
-### Model card: edge-trajectory-extrapolation 1.0.0
+### Model card: edge-trajectory-extrapolation 1.1.0
+
+- **Purpose:** FR-2.1: where each edge track will be 30, 60, 120, 180 and 300 s ahead, with a 95% ellipse; input to the incursion vectors of PM-2 (which alert on 30–120 s only, Product Owner 2026-11-29).
+- **Training data:** none. A physics model: the edge tracker's two motion models flown ahead; **new in 1.1.0 (PM-7):** a track turning at 0.5°/s or more has its manoeuvre model flown along the arc at its estimated turn rate for up to 120 s, then straight. The turn constants (threshold, longest turn, which model turns, turn-rate sampling every 8 s with 0.5 smoothing) were chosen on PM-3's development seeds (1–800) only.
+- **Limits:** a turn that has not started yet is still invisible; a turn is assumed to last at most 120 s. Not given for a track with fewer than 3 reports or a stale track; horizons outside 30–300 s are refused. Conservative on straight flight (truth inside the ellipse every time).
+- **Owner:** Product Owner (to confirm)
+- **Artifact SHA-256:** `8350f832d6f45e2ac60ad9af4ba314baadf6a1d1db5424b7758ab52a26098f62` (SHA-256 of `nexus_tracker::parameters_json()`; a test fails if the running constants differ)
+- **Can trigger failover:** no
+- **Evaluation:** PM-3 held-out seeds 801–1000 (`docs/ai-governance/evidence/edge-trajectory-extrapolation-1.1.0.json`, checked by a test):
+
+  | Horizon | Inside the 95% ellipse (1.0.0 → **1.1.0**) | 95th-percentile error | Median error |
+  |---|---|---|---|
+  | 30 s | 82% → **92%** | 2.3 → 1.7 NM | 0.13 NM |
+  | 60 s | 78% → **87%** | 6.5 → 5.6 NM | 0.23 NM |
+  | 120 s | 74% → **82%** | 15.5 → 12.9 NM | 0.51 NM |
+  | 180 s | 70% → **77%** | 24.1 → 21.3 NM | 1.0 NM |
+  | 300 s | 61% → **65%** | 42.4 → 41.5 NM | 8.4 NM |
+
+  By profile at 30 s: straight 100%, speed change 99%, approach 95%, turn 94% (was 87%), S-turns 72% (was 27%).
+
+### Model card: edge-trajectory-extrapolation 1.0.0 (superseded by 1.1.0)
 
 - **Purpose:** FR-2.1: where each edge track will be 30, 60, 120, 180 and 300 s ahead, with a 95% ellipse (PM-1). Input to the incursion vectors of PM-2.
 - **Training data:** none. A physics model: the edge tracker's two motion models flown ahead on their current velocity (Product Owner, 2026-11-29: "start without a learned model"). Tested on synthetic radar only.

@@ -236,7 +236,7 @@ class ServicesTarget(Target):
                  edge_env: dict[str, str] | None = None, keystore: bool = False,
                  cluster: bool = False, mode: str = "TRAINING", core_mode: str | None = None,
                  mode_files: dict[str, bytes | None] | None = None,
-                 mode_signing_key: Any = None) -> None:
+                 mode_signing_key: Any = None, core_pair: bool = False) -> None:
         if tracks is not None:
             raise Unsupported("track load injection")
         # N-4: only a test that asks gets the key store settings, passed explicitly to the edge
@@ -279,14 +279,22 @@ class ServicesTarget(Target):
         # The simulator starts warmed up with baseline traffic; these services carry none until
         # a test feeds them. Track counts are a named skip until then, never a misleading 0.
         self._fed = False
+        # CORE-3: two cores over a three-server state store (ADR-016/017).
+        self._core_pair = False
+        self._nats: list[subprocess.Popen | None] = []
+        self._nats_dir: str | None = None
+        self._core_dead: set[str] = set()
+        self._core_acked: dict[str, list[str]] = {}
         try:
-            if cluster:
+            if cluster or core_pair:
                 # Both hosts count from one clock origin, so their times compare.
                 self._edge_env.setdefault("NAD_CLOCK_ORIGIN_UNIX_MS", repr(time.time() * 1000.0))
             for name in SERVICES:
                 self._start(name)
             if cluster:
                 self._pair()
+            if core_pair:
+                self._start_core_pair()
         except BaseException:
             self.close()
             raise
@@ -383,6 +391,13 @@ class ServicesTarget(Target):
         return self.services[CHANNEL[node]]
 
     def close(self) -> None:
+        for proc in getattr(self, "_nats", []):
+            if proc and proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        if getattr(self, "_nats_dir", None):
+            shutil.rmtree(self._nats_dir, ignore_errors=True)
+            self._nats_dir = None
         if self._bmc:
             self._bmc.close()
         for ch in self.services.values():
@@ -417,6 +432,7 @@ class ServicesTarget(Target):
         Events carry the service's own time (`t_ms`, same clock as `now`), so a test measures
         when the service changed state, not when the harness happened to ask.
         """
+        self._pull_core_events()
         if "events" not in self.capabilities("nexus-edge"):
             return
         if self._paired:
@@ -439,6 +455,198 @@ class ServicesTarget(Target):
         for ev in self.services["nexus-edge"].call("events")["events"]:
             data = {k: v for k, v in ev.items() if k not in ("kind", "t_ms")}
             self.log.emit(int(ev["t_ms"]), "nexus-edge", ev["kind"], **data)
+
+    # ---- CORE-3: the two-core pair over the state store (ADR-016, ADR-017) ---------------
+    # Site 1 holds core A and store server 0, site 2 core B and server 1, the third site
+    # server 2 (CORE-7). The store runs on loopback without TLS here; mutual TLS between
+    # the store's servers and clients is tested in crates/core-state/tests/sites.rs.
+    CORES = {"CORE-A": ("nexus-core", 0), "CORE-B": ("nexus-core-b", 1)}
+    RAFT_MEMBERS = {"CORE-REGION-1": 0, "CORE-REGION-2": 1, "CORE-REGION-3": 2}
+    SESSION = "harness-operator-session"
+
+    def _start_core_pair(self) -> None:
+        if "core_failover" not in self.capabilities("nexus-core"):
+            raise Unsupported("core_failover on nexus-core")
+        nats = os.environ.get("NATS_SERVER") or shutil.which("nats-server")
+        if not nats:
+            raise Unsupported("nats-server for the core state store (CORE-3)")
+        self._nats_bin = nats
+        self._nats_dir = tempfile.mkdtemp(prefix="nad-core-store-")
+        ports = [_free_port(socket.SOCK_STREAM) for _ in range(3)]
+        routes = [_free_port(socket.SOCK_STREAM) for _ in range(3)]
+        self._nats_ports = ports
+        self._nats_confs = []
+        tag = os.path.basename(self._nats_dir).replace("-", "")
+        for i in range(3):
+            others = ", ".join(f'"nats-route://127.0.0.1:{routes[j]}"' for j in range(3) if j != i)
+            conf = os.path.join(self._nats_dir, f"s{i}.conf")
+            with open(conf, "w") as f:
+                f.write(f"server_name: {tag}-s{i}\nlisten: 127.0.0.1:{ports[i]}\n"
+                        f"jetstream {{ store_dir: \"{self._nats_dir}/js{i}\" }}\n"
+                        f"cluster {{ name: {tag}, listen: 127.0.0.1:{routes[i]}, routes: [{others}] }}\n")
+            self._nats_confs.append(conf)
+            self._nats.append(None)
+        for i in range(3):
+            self._nats_up(i)
+        self._start("nexus-core-b", binary="nexus-core")
+        origin = float(self._edge_env["NAD_CLOCK_ORIGIN_UNIX_MS"])
+        for core, (ch, site) in self.CORES.items():
+            peer = "CORE-B" if core == "CORE-A" else "CORE-A"
+            urls = [f"nats://127.0.0.1:{ports[(site + k) % 3]}" for k in range(3)]
+            self.services[ch].call("failover_start", core_id=core, peer_id=peer,
+                                   primary=(core == "CORE-A"), urls=urls,
+                                   clock_origin_unix_ms=origin)
+        deadline = time.monotonic() + 30.0
+        while True:
+            roles = {c: self._core_role(c) for c in self.CORES}
+            ready = all(self._core(c).call("failover_status")["ready"] for c in self.CORES)
+            # Core A is the primary, but if it is slow to start, core B takes the lease after
+            # its 10 s grace: either way, one core active and the other standing by.
+            if sorted(str(r) for r in roles.values()) == ["ACTIVE", "STANDBY"] and ready:
+                break
+            if time.monotonic() > deadline:
+                raise ServiceError(f"core pair did not settle: {roles}")
+            time.sleep(0.05)
+        self._core_pair = True
+        # One operator signed in before anything fails (TC-4.3-01: no re-login after).
+        active = next(c for c, r in roles.items() if r == "ACTIVE")
+        self._core(active).call("session_open", token=self.SESSION, operator="op-harness")
+        deadline = time.monotonic() + 10.0
+        while not all(self._core(c).call("session_valid", token=self.SESSION)["valid"]
+                      for c in self.CORES):
+            if time.monotonic() > deadline:
+                raise ServiceError("operator session did not reach both cores")
+            time.sleep(0.02)
+
+    def _nats_up(self, i: int) -> None:
+        proc = subprocess.Popen([self._nats_bin, "-c", self._nats_confs[i]],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 10.0
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", self._nats_ports[i]), timeout=0.2).close()
+                break
+            except OSError:
+                if proc.poll() is not None or time.monotonic() > deadline:
+                    raise ServiceError(f"store server {i} did not start")
+                time.sleep(0.05)
+        self._nats[i] = proc
+
+    def _nats_down(self, i: int) -> None:
+        proc = self._nats[i]
+        if proc and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        self._nats[i] = None
+
+    def _need_core_pair(self, capability: str) -> None:
+        # Named for the capability asked for, as every other missing capability is.
+        if not getattr(self, "_core_pair", False):
+            raise Unsupported(f"{capability} (needs the core failover pair: the 4.3 cases "
+                              "start it with core_pair=True)")
+
+    def _core(self, core: str) -> _Channel:
+        if not getattr(self, "_core_pair", False) and not self._nats:
+            raise Unsupported("core failover pair (the 4.3 cases start it with core_pair=True)")
+        if core not in self.CORES:
+            raise ServiceError(f"no core {core!r} (cores: {', '.join(self.CORES)})")
+        if core in self._core_dead:
+            raise ServiceError(f"{core} is down")
+        return self.services[self.CORES[core][0]]
+
+    def _core_role(self, core: str) -> str | None:
+        if core in self._core_dead:
+            return "off"
+        return self._core(core).call("failover_status")["role"]
+
+    def _serving_core(self) -> str | None:
+        roles = {c: self._core_role(c) for c in self.CORES if c not in self._core_dead}
+        for want in ("ACTIVE", "SERVING", "HANDING_OVER"):
+            for c, r in roles.items():
+                if r == want:
+                    return c
+        return None
+
+    def _refresh_acked(self) -> None:
+        for c in self.CORES:
+            if c not in self._core_dead:
+                self._core_acked[c] = self._core(c).call("core_acked")["ids"]
+
+    @property
+    def active_core(self) -> str:
+        self._need_core_pair("active core query")
+        core = self._serving_core()
+        if core is None:
+            raise ServiceError("no core is serving")
+        return core
+
+    def core_outage(self, core: str | None = None) -> None:
+        """The whole site goes dark: the core and its state-store server, at once."""
+        self._need_core_pair("core outage")
+        core = core or self.active_core
+        self._refresh_acked()            # what it acknowledged before it went
+        ch, site = self.CORES[core]
+        self.services[ch].proc.kill()
+        self.services[ch].proc.wait()
+        self._core_dead.add(core)
+        self._nats_down(site)
+
+    def fail_core_node(self, core: str | None = None) -> None:
+        """Stops one of the store's three consensus servers (the third site's)."""
+        self._need_core_pair("consensus node stop")
+        self._nats_down(2)
+
+    def restore_core_node(self, core: str | None = None) -> None:
+        self._need_core_pair("consensus node start")
+        self._nats_up(2)
+
+    def remove_raft_members(self, names: list[str]) -> None:
+        self._need_core_pair("Raft membership control")
+        for n in names:
+            if n not in self.RAFT_MEMBERS:
+                raise ServiceError(f"no store member {n!r} ({', '.join(self.RAFT_MEMBERS)})")
+            self._nats_down(self.RAFT_MEMBERS[n])
+
+    def core_write(self, n: int = 1) -> int:
+        """Writes n records through the serving core; returns how many it acknowledged."""
+        self._need_core_pair("acknowledged write API")
+        core = self._serving_core()
+        if core is None:
+            return 0
+        acked = int(self._core(core).call("core_write", n=n, wait_ms=2500)["acked"])
+        self._pull_events()
+        return acked
+
+    def lost_acknowledged_writes(self) -> int:
+        self._need_core_pair("write reconciliation")
+        self._refresh_acked()
+        acked = {i for ids in self._core_acked.values() for i in ids}
+        core = self._serving_core()
+        if core is None:
+            raise ServiceError("no core is serving to read the store")
+        stored = set(self._core(core).call("core_stored")["ids"])
+        return len(acked - stored)
+
+    def sessions_on(self) -> str:
+        self._need_core_pair("session location")
+        core = self._serving_core()
+        if core and self._core(core).call("session_valid", token=self.SESSION)["valid"]:
+            return core
+        raise ServiceError("no serving core knows the operator's session (re-login needed)")
+
+    def _pull_core_events(self) -> None:
+        if not getattr(self, "_core_pair", False):
+            return
+        batch = []
+        for c in self.CORES:
+            if c in self._core_dead:
+                continue
+            for ev in self._core(c).call("core_events")["events"]:
+                batch.append((int(ev["t_ms"]), c, ev))
+        batch.sort(key=lambda b: b[0])
+        for t_ms, c, ev in batch:
+            data = {k: v for k, v in ev.items() if k not in ("kind", "t_ms", "source")}
+            self.log.emit(t_ms, c, ev["kind"], **data)
 
     def first_status(self, status: str, after: int):
         self._pull_events()

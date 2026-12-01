@@ -49,6 +49,10 @@ fn run_harness() -> ExitCode {
         health: nexus_node_health::HealthReceiver,
         /// OP-1: this core's mode. It trusts only edges keyed for the same mode.
         mode: Option<nexus_node_mode::Mode>,
+        /// CORE-3: this core's failover node (two cores over the state store, ADR-017).
+        failover: Option<nexus_core_state::node::Node>,
+        core_id: String,
+        written: u64,
     }
 
     impl Svc {
@@ -73,7 +77,7 @@ fn run_harness() -> ExitCode {
             nexus_schemas::ALL.iter().map(|(id, _)| *id).collect()
         }
         fn capabilities(&self) -> Vec<&'static str> {
-            vec!["track_link", "health_receive", "node_mode"]
+            vec!["track_link", "health_receive", "node_mode", "core_failover"]
         }
         fn handle(&mut self, op: &str, req: &Value) -> Option<Result<Value, String>> {
             let text = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or_default();
@@ -169,6 +173,104 @@ fn run_harness() -> ExitCode {
                     })
                 }
                 "audit_log" => Ok(json!({"entries": self.audits})),
+                // CORE-3: join the two-core pair. The store's servers are given by the harness
+                // (loopback; production connects with mutual TLS, `nexus_bus::connect_cluster`).
+                "failover_start" => {
+                    let urls: Vec<String> = req["urls"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|u| u.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let cfg = nexus_core_state::node::NodeConfig {
+                        core_id: text("core_id").to_string(),
+                        peer_id: text("peer_id").to_string(),
+                        primary: req["primary"].as_bool().unwrap_or(false),
+                        clock_origin_unix_ms: req["clock_origin_unix_ms"].as_f64().unwrap_or(0.0),
+                    };
+                    self.core_id = cfg.core_id.clone();
+                    self.failover = Some(nexus_core_state::node::Node::start(
+                        cfg,
+                        move || async move {
+                            let addrs = urls
+                                .iter()
+                                .map(|u| u.parse::<nexus_bus::async_nats::ServerAddr>())
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|e| e.to_string())?;
+                            nexus_bus::async_nats::ConnectOptions::new()
+                                .retain_servers_order()
+                                .connect(addrs)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                    ));
+                    Ok(json!({}))
+                }
+                "failover_status" => match &self.failover {
+                    Some(n) => Ok(
+                        json!({"role": n.role().map(|r| r.as_str()), "ready": n.ready(),
+                                         "pending": n.pending(), "acked": n.acked().len(),
+                                         "now_ms": n.now_ms()}),
+                    ),
+                    None => Err("failover not started".into()),
+                },
+                // Queues n writes and waits (up to wait_ms) until each is acknowledged or a
+                // rejection names one. Returns how many of these n were acknowledged.
+                "core_write" => match &self.failover {
+                    Some(node) => {
+                        let n = req["n"].as_u64().unwrap_or(1);
+                        let wait = req["wait_ms"].as_u64().unwrap_or(2_500);
+                        let mut ids = std::collections::HashSet::new();
+                        for _ in 0..n {
+                            self.written += 1;
+                            let id = format!("{}-w{:07}", self.core_id, self.written);
+                            if node.write("track", "T1", &id, b"{}".to_vec()).is_ok() {
+                                ids.insert(id);
+                            }
+                        }
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_millis(wait);
+                        loop {
+                            let acked: std::collections::HashSet<String> =
+                                node.acked().into_iter().collect();
+                            let done = ids.iter().filter(|i| acked.contains(*i)).count();
+                            if done == ids.len()
+                                || node.has_event_for("write_rejected", &ids)
+                                || std::time::Instant::now() > deadline
+                            {
+                                break Ok(json!({"acked": done}));
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    }
+                    None => Err("failover not started".into()),
+                },
+                "core_acked" => match &self.failover {
+                    Some(n) => Ok(json!({"ids": n.acked()})),
+                    None => Err("failover not started".into()),
+                },
+                "core_stored" => match &self.failover {
+                    Some(n) => n
+                        .stored_ids(std::time::Duration::from_secs(10))
+                        .map(|ids| json!({"ids": ids})),
+                    None => Err("failover not started".into()),
+                },
+                "core_events" => match &self.failover {
+                    Some(n) => Ok(json!({"events": n.drain_events()})),
+                    None => Ok(json!({"events": []})),
+                },
+                "session_open" => match &self.failover {
+                    Some(n) => n
+                        .open_session(text("token"), text("operator"))
+                        .map(|_| json!({})),
+                    None => Err("failover not started".into()),
+                },
+                "session_valid" => match &self.failover {
+                    Some(n) => Ok(json!({"valid": n.session_valid(text("token"))})),
+                    None => Err("failover not started".into()),
+                },
                 _ => return None,
             })
         }

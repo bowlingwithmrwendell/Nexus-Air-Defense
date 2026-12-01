@@ -418,3 +418,100 @@ async fn stall_with_the_client_on_a_surviving_server() {
     }
     eprintln!("ELECTION_STALL_MS {}", t0.elapsed().as_millis());
 }
+
+/// TC-4.3-05 on a real cluster: one consensus server stopped. The store's observations
+/// mark the core DEGRADED (Caution) once it has been gone more than 5 s, and HEALTHY again
+/// 10 s after it is back. Exact boundaries are in `degraded.rs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn losing_a_node_for_more_than_5_s_marks_the_core_degraded() {
+    use nexus_core_state::degraded::{Cause, Status};
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await;
+    let (leader, _) = s.cluster().await.unwrap();
+    let lead = c.index_of(&leader.unwrap());
+    let follower = (lead + 1) % 3;
+    // The client stays on the leader's server so only the follower's loss is seen.
+    let client = async_nats::ConnectOptions::new()
+        .connect(format!("127.0.0.1:{}", c.ports[lead]))
+        .await
+        .unwrap();
+    let alarms: Alarms = Arc::new(Mutex::new(Vec::new()));
+    let sink = alarms.clone();
+    let mut s = Store::open(client, move |e| sink.lock().unwrap().push(e))
+        .await
+        .unwrap();
+    let t0 = Instant::now();
+    let now = |t0: Instant| t0.elapsed().as_millis() as u64;
+    let mut changes = Vec::new();
+    let mut i = 0u32;
+    // The last check that saw all three nodes: the 5 s counts from after it. (Under load a
+    // follower can briefly report "not current" just before it is stopped.)
+    let mut last_full = 0u64;
+    // Two seconds all good: no change.
+    while now(t0) < 2_000 {
+        i += 1;
+        s.write("audit", "core", &format!("d{i}"), b"{}".to_vec())
+            .await
+            .unwrap();
+        if let Some(ch) = s.check_health(now(t0), "CORE-01").await {
+            changes.push(ch);
+        }
+        if s.last_nodes_up() == 3 {
+            last_full = now(t0);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(changes.is_empty(), "{changes:?}");
+    c.down(follower);
+    let lost_at = now(t0);
+    while s.status() == Status::Healthy && now(t0) < lost_at + 30_000 {
+        i += 1;
+        let _ = s
+            .write("audit", "core", &format!("d{i}"), b"{}".to_vec())
+            .await;
+        if let Some(ch) = s.check_health(now(t0), "CORE-01").await {
+            changes.push(ch);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let d = changes.last().expect("DEGRADED");
+    assert_eq!(
+        (d.to, d.cause, d.nodes_up),
+        (Status::Degraded, Cause::NodeLost, 2)
+    );
+    let after = d.at_ms - lost_at;
+    eprintln!("CORE2_DEGRADED_AFTER_MS {after}");
+    assert!(
+        d.at_ms - last_full > 5_000,
+        "DEGRADED {} ms after the last check with all three nodes",
+        d.at_ms - last_full
+    );
+    assert!(after < 9_000, "DEGRADED {after} ms after the loss");
+    assert_eq!(d.alert("CORE-01").unwrap()["level"], "CAUTION");
+    c.up(follower);
+    let back_at = now(t0);
+    while s.status() == Status::Degraded && now(t0) < back_at + 60_000 {
+        i += 1;
+        let _ = s
+            .write("audit", "core", &format!("d{i}"), b"{}".to_vec())
+            .await;
+        if let Some(ch) = s.check_health(now(t0), "CORE-01").await {
+            changes.push(ch);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let h = changes.last().unwrap();
+    assert_eq!((h.to, h.cause), (Status::Healthy, Cause::Recovered));
+    eprintln!("CORE2_HEALTHY_AFTER_MS {}", h.at_ms - back_at);
+    assert!(h.at_ms - back_at >= 10_000);
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    let a = alarms.lock().unwrap();
+    let codes: Vec<&str> = a.iter().filter_map(|e| e["code"].as_str()).collect();
+    assert_eq!(
+        codes.iter().filter(|c| **c == "CORE_DEGRADED").count(),
+        1,
+        "one Caution: {codes:?}"
+    );
+    assert_eq!(codes.iter().filter(|c| **c == "CORE_STATUS").count(), 2);
+}

@@ -24,6 +24,20 @@ Blueprint 4.3 asks for zero data loss when the active core is lost. SP-4 measure
 - TC-4.3-07: two of three servers down: each write `NotConfirmed` within the timeout, exactly one P1; one server back: retried writes confirmed once each, one recovery event, nothing unexpected stored.
 - SP-4: commit time about 0.8 ms in one region, about 14 ms across three regions 12/35 ms apart.
 
+## Degraded rule (CORE-2, TC-4.3-05)
+
+`Store::check_health`, called about every second, applies blueprint 4.3's rule (`crates/core-state/src/degraded.rs`):
+
+| Condition | Boundary as tested | Result |
+|---|---|---|
+| A consensus node missing (not present and current) | 5,000 ms: not yet; 5,001 ms: DEGRADED | Caution `CORE_DEGRADED`, cause `NODE_LOST` |
+| Write commits above 50 ms | 50 ms is not slow; an unbroken slow run spanning 9,999 ms: not yet; 10,000 ms: DEGRADED | Caution `CORE_DEGRADED`, cause `SLOW_COMMIT` |
+| Back to HEALTHY (proposed) | all three nodes present and no slow commit for 10 s unbroken | `CORE_STATUS` event, no alert |
+
+- A write that is not confirmed counts as a commit of at least 2 s (slow). If the stream cannot answer within 1 s (no leader), no node counts as present.
+- Real cluster: one follower stopped → DEGRADED 5.09 s later; it back → HEALTHY 10.9–18.1 s later (the follower must catch up before it counts as current).
+- The status feeds CORE-4's corroboration (a DEGRADED core plus a sustained failure score recommends failover).
+
 ## Consequences
 
 - The core's writers (audit log, system picture, sessions) must retry `NotConfirmed` writes with the same id. CORE-3 wires the store into the shipped core with failover.
@@ -40,3 +54,4 @@ Blueprint 4.3 asks for zero data loss when the active core is lost. SP-4 measure
 - [x] Three sites; nearest other site within ~30 ms (SP-4, 2026-11-29)
 - [ ] The 2 s write timeout and the "retry with the same id" rule for every writer
 - [x] Unplanned-loss RTO: option 2, no outage at the operator's screen (2026-11-30)
+- [ ] CORE-2 recovery rule: HEALTHY again after 10 s all good (the blueprint does not say)

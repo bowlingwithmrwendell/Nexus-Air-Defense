@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 use nexus_bus::async_nats::{self, jetstream, HeaderMap};
 use serde_json::{json, Value};
 
+pub mod degraded;
+
 /// The stream that holds the core's state.
 pub const STREAM: &str = "CORE_STATE";
 /// Subjects: `core.state.<kind>.<key>`.
@@ -100,6 +102,10 @@ pub struct Store {
     stream: jetstream::stream::Stream,
     quorum: bool,
     alarm: Box<dyn FnMut(Value) + Send>,
+    /// Slowest commit since the last `observe` (CORE-2), in ms.
+    slowest_ms: Option<f64>,
+    rule: degraded::DegradedRule,
+    last_nodes_up: usize,
 }
 
 impl Store {
@@ -118,6 +124,9 @@ impl Store {
             stream,
             quorum: true,
             alarm: Box::new(alarm),
+            slowest_ms: None,
+            rule: degraded::DegradedRule::new(),
+            last_nodes_up: REPLICAS,
         })
     }
 
@@ -148,6 +157,7 @@ impl Store {
                 .map_err(|e| e.to_string())?;
             ack.await.map_err(|e| e.to_string())
         };
+        let started = Instant::now();
         let r = match tokio::time::timeout(WRITE_TIMEOUT, attempt).await {
             Ok(Ok(ack)) => Ok(Written {
                 seq: ack.sequence,
@@ -159,6 +169,13 @@ impl Store {
                 WRITE_TIMEOUT.as_millis()
             ))),
         };
+        // Commit time for the degraded rule. An unconfirmed write counts as at least the full
+        // timeout: it certainly did not commit within 50 ms.
+        let ms = match &r {
+            Ok(_) => started.elapsed().as_secs_f64() * 1_000.0,
+            Err(_) => started.elapsed().max(WRITE_TIMEOUT).as_secs_f64() * 1_000.0,
+        };
+        self.slowest_ms = Some(self.slowest_ms.map_or(ms, |m| m.max(ms)));
         match (&r, self.quorum) {
             (Err(WriteError::NotConfirmed(why)), true) => {
                 self.quorum = false;
@@ -227,6 +244,56 @@ impl Store {
         } else {
             Err(format!("CORE_STATE_STEPDOWN: {}", r["error"]))
         }
+    }
+
+    /// One observation for the degraded rule (CORE-2): consensus nodes present and current,
+    /// and the slowest commit since the last call. If the stream cannot be asked within
+    /// 1 s (no leader), no node is counted as present.
+    pub async fn observe(&mut self, at_ms: u64) -> degraded::Observation {
+        let nodes_up = match tokio::time::timeout(Duration::from_secs(1), self.stream.info()).await
+        {
+            Ok(Ok(info)) => match &info.cluster {
+                Some(c) if c.leader.is_some() => {
+                    1 + c
+                        .replicas
+                        .iter()
+                        .filter(|p| p.current && !p.offline)
+                        .count()
+                }
+                Some(_) => 0,
+                None => 1,
+            },
+            _ => 0,
+        };
+        self.last_nodes_up = nodes_up;
+        degraded::Observation {
+            at_ms,
+            nodes_up,
+            commit_ms: self.slowest_ms.take(),
+        }
+    }
+
+    /// CORE-2: observes the store and applies the degraded rule. On a change, sends the
+    /// `CORE_STATUS` event and, going DEGRADED, the Caution to the alarm sink. Call about
+    /// every second.
+    pub async fn check_health(&mut self, at_ms: u64, core_id: &str) -> Option<degraded::Change> {
+        let o = self.observe(at_ms).await;
+        let c = self.rule.observe(o)?;
+        (self.alarm)(c.event(core_id));
+        if let Some(a) = c.alert(core_id) {
+            (self.alarm)(a);
+        }
+        Some(c)
+    }
+
+    /// Nodes present at the last observation.
+    pub fn last_nodes_up(&self) -> usize {
+        self.last_nodes_up
+    }
+
+    /// The core's status under the degraded rule.
+    pub fn status(&self) -> degraded::Status {
+        self.rule.status()
     }
 
     /// The stream's current Raft leader and replica count, by server name.

@@ -1,0 +1,1074 @@
+//! CORE-1 against a real three-server JetStream cluster (local, plain listeners: these tests are
+//! about Raft and confirmation; mutual TLS is covered by E-3). Synthetic records only (G-4).
+//!
+//! TC-4.3-02 Zero data loss: every acknowledged write exists after the active node is lost.
+//! TC-4.3-07 Quorum loss: writes stop safely, a P1 is raised, nothing diverges.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nexus_bus::async_nats::{self, ServerAddr};
+use nexus_core_state::{config, Store, WriteError, REPLICAS, STREAM};
+use serde_json::Value;
+
+fn server_binary() -> Option<PathBuf> {
+    let bin = std::env::var_os("NATS_SERVER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("nats-server"));
+    let ok = Command::new(&bin)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        return Some(bin);
+    }
+    if std::env::var_os("CI").is_some() {
+        panic!("CI must run the CORE-1 tests: nats-server not found");
+    }
+    eprintln!("skipping CORE-1 cluster test locally: nats-server not installed");
+    None
+}
+
+struct Cluster {
+    bin: PathBuf,
+    dir: PathBuf,
+    names: Vec<String>,
+    ports: Vec<u16>,
+    confs: Vec<PathBuf>,
+    nodes: Vec<Option<Child>>,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        for n in self.nodes.iter_mut().flatten() {
+            let _ = n.kill();
+            let _ = n.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Cluster {
+    fn start(bin: PathBuf) -> Cluster {
+        let tag = nexus_test_net::unique_name("core1");
+        let dir = std::env::temp_dir().join(format!("nad-core1-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ports: Vec<u16> = (0..3).map(|_| nexus_test_net::free_port()).collect();
+        let routes: Vec<u16> = (0..3).map(|_| nexus_test_net::free_port()).collect();
+        let names: Vec<String> = (0..3).map(|i| format!("{tag}-n{i}")).collect();
+        let mut confs = Vec::new();
+        for i in 0..3 {
+            let others: Vec<String> = (0..3)
+                .filter(|j| *j != i)
+                .map(|j| format!("\"nats-route://127.0.0.1:{}\"", routes[j]))
+                .collect();
+            let conf = format!(
+                "server_name: {}\nlisten: 127.0.0.1:{}\njetstream {{ store_dir: \"{}\" }}\n\
+                 cluster {{ name: {tag}, listen: 127.0.0.1:{}, routes: [{}] }}\n",
+                names[i],
+                ports[i],
+                dir.join(format!("js{i}")).display(),
+                routes[i],
+                others.join(", ")
+            );
+            let p = dir.join(format!("n{i}.conf"));
+            std::fs::write(&p, conf).unwrap();
+            confs.push(p);
+        }
+        let mut c = Cluster {
+            bin,
+            dir,
+            names,
+            ports,
+            confs,
+            nodes: vec![None, None, None],
+        };
+        for i in 0..3 {
+            c.up(i);
+        }
+        c
+    }
+
+    fn up(&mut self, i: usize) {
+        let mut child = Command::new(&self.bin)
+            .arg("-c")
+            .arg(&self.confs[i])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start nats-server");
+        if let Err(e) = nexus_test_net::wait_nats(
+            &mut child,
+            self.ports[i],
+            &self.names[i],
+            Duration::from_secs(10),
+        ) {
+            let _ = child.kill();
+            panic!("nats-server {i} did not start: {e:?}");
+        }
+        self.nodes[i] = Some(child);
+    }
+
+    fn down(&mut self, i: usize) {
+        if let Some(mut n) = self.nodes[i].take() {
+            let _ = n.kill();
+            let _ = n.wait();
+        }
+    }
+
+    fn index_of(&self, name: &str) -> usize {
+        self.names
+            .iter()
+            .position(|n| n == name)
+            .expect("known server")
+    }
+
+    async fn client(&self) -> async_nats::Client {
+        let addrs: Vec<ServerAddr> = self
+            .ports
+            .iter()
+            .map(|p| format!("127.0.0.1:{p}").parse().unwrap())
+            .collect();
+        async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect(addrs)
+            .await
+            .unwrap()
+    }
+}
+
+type Alarms = Arc<Mutex<Vec<Value>>>;
+
+/// Opens the store once the cluster has elected its JetStream leader (a few seconds).
+async fn open(c: &Cluster) -> (Store, Alarms) {
+    let alarms: Alarms = Arc::new(Mutex::new(Vec::new()));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let a = alarms.clone();
+        match Store::open(c.client().await, move |e| a.lock().unwrap().push(e)).await {
+            Ok(s) => return (s, alarms),
+            Err(e) if Instant::now() < deadline => {
+                let _ = e;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => panic!("store did not open: {e}"),
+        }
+    }
+}
+
+fn ids(records: &[nexus_core_state::Record]) -> Vec<String> {
+    records.iter().filter_map(|r| r.id.clone()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_stream_has_three_replicas_on_file_storage() {
+    let Some(bin) = server_binary() else { return };
+    let c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await;
+    let cfg = config();
+    assert_eq!((cfg.name.as_str(), cfg.num_replicas), (STREAM, REPLICAS));
+    assert_eq!(
+        cfg.storage,
+        async_nats::jetstream::stream::StorageType::File
+    );
+    let (leader, replicas) = s.cluster().await.unwrap();
+    assert!(leader.is_some());
+    assert_eq!(replicas, 3);
+    assert!(matches!(
+        s.write("track", "bad key", "x", b"{}".to_vec()).await,
+        Err(WriteError::BadName(_))
+    ));
+}
+
+/// TC-4.3-02: write continuously, lose the stream's leader mid-write, keep writing.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_acknowledged_write_survives_losing_the_active_node() {
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await;
+    let mut acked = Vec::new();
+    let mut after_loss = 0;
+    let mut stall = Duration::ZERO;
+    for i in 0..300u32 {
+        if i == 100 {
+            let (leader, _) = s.cluster().await.unwrap();
+            let k = c.index_of(&leader.unwrap());
+            c.down(k);
+        }
+        let id = format!("w{i:04}");
+        let body = format!("{{\"track\":\"T{i}\",\"lat\":32.9}}").into_bytes();
+        // As the core does: an unconfirmed write is retried with the same id until confirmed.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let started = Instant::now();
+        loop {
+            match s
+                .write("track", &format!("T{i:04}"), &id, body.clone())
+                .await
+            {
+                Ok(_) => {
+                    stall = stall.max(started.elapsed());
+                    acked.push(id);
+                    if i >= 100 {
+                        after_loss += 1;
+                    }
+                    break;
+                }
+                Err(_) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(200)).await
+                }
+                Err(e) => panic!("write {i} not confirmed within 20 s: {e:?}"),
+            }
+        }
+    }
+    assert_eq!(
+        after_loss, 200,
+        "every write after the loss confirmed, after retries"
+    );
+    eprintln!("CORE1_STALL_MS {}", stall.as_millis());
+    assert!(
+        stall < Duration::from_secs(10),
+        "one write waited {} ms",
+        stall.as_millis()
+    );
+    let stored = ids(&s.read_all().await.unwrap());
+    let unique: BTreeSet<&String> = stored.iter().collect();
+    assert_eq!(unique.len(), stored.len(), "no write stored twice");
+    let missing: Vec<&String> = acked.iter().filter(|a| !unique.contains(a)).collect();
+    assert!(missing.is_empty(), "acknowledged but lost: {missing:?}");
+}
+
+/// TC-4.3-07: lose two of three replicas. Nothing is reported written, one P1, nothing
+/// diverges; with one back, writes resume and retries are stored once.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_majority_writes_stop_safely_and_resume_when_it_returns() {
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, alarms) = open(&c).await;
+    let mut acked: Vec<String> = Vec::new();
+    for i in 0..20u32 {
+        let id = format!("a{i}");
+        s.write("audit", "core", &id, b"{}".to_vec()).await.unwrap();
+        acked.push(id);
+    }
+    // Two servers down: only one left, which cannot be a majority.
+    c.down(0);
+    c.down(1);
+    let mut attempted = Vec::new();
+    for i in 0..3u32 {
+        let id = format!("b{i}");
+        let t0 = Instant::now();
+        let r = s.write("audit", "core", &id, b"{}".to_vec()).await;
+        assert!(matches!(r, Err(WriteError::NotConfirmed(_))), "{r:?}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(4),
+            "a failed write does not hang"
+        );
+        attempted.push(id);
+    }
+    assert!(!s.has_quorum());
+    let p1: Vec<Value> = alarms
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| a["code"] == "CORE_STATE_NO_QUORUM")
+        .cloned()
+        .collect();
+    assert_eq!(p1.len(), 1, "one P1, not one per write");
+    assert_eq!(p1[0]["priority"], "P1");
+
+    // One server back: a majority again. Retry the unconfirmed writes with the same ids.
+    c.up(0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut retried = 0;
+    while retried < attempted.len() {
+        let id = attempted[retried].clone();
+        match s.write("audit", "core", &id, b"{}".to_vec()).await {
+            Ok(_) => {
+                acked.push(id);
+                retried += 1;
+            }
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(500)).await
+            }
+            Err(e) => panic!("writes did not resume: {e:?}"),
+        }
+    }
+    assert!(s.has_quorum());
+    let restored = alarms
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|a| a["code"] == "CORE_STATE_QUORUM_RESTORED")
+        .count();
+    assert_eq!(restored, 1);
+    let stored = ids(&s.read_all().await.unwrap());
+    let mut count: HashMap<&String, u32> = HashMap::new();
+    for id in &stored {
+        *count.entry(id).or_default() += 1;
+    }
+    assert!(
+        count.values().all(|n| *n == 1),
+        "nothing stored twice: {count:?}"
+    );
+    let known: BTreeSet<&String> = acked.iter().chain(attempted.iter()).collect();
+    assert!(
+        stored.iter().all(|id| known.contains(id)),
+        "nothing unexpected stored"
+    );
+    assert!(
+        acked.iter().all(|id| count.contains_key(id)),
+        "every acknowledged write stored"
+    );
+}
+
+/// Planned maintenance: the leader hands over first, then its server stops. Writes keep
+/// being confirmed well inside the 5 s RTO (under 3.5 s), and nothing is lost or stored twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_planned_hand_over_keeps_writes_inside_the_rto() {
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await;
+    for i in 0..20u32 {
+        s.write("track", "T", &format!("p{i}"), b"{}".to_vec())
+            .await
+            .unwrap();
+    }
+    let (old, _) = s.cluster().await.unwrap();
+    let old = old.unwrap();
+    let t0 = Instant::now();
+    s.step_down().await.unwrap();
+    let mut stall = Duration::ZERO;
+    let mut acked = 20;
+    for i in 20..120u32 {
+        if i == 40 {
+            let k = c.index_of(&old);
+            c.down(k);
+        }
+        let id = format!("p{i}");
+        let started = Instant::now();
+        loop {
+            match s.write("track", "T", &id, b"{}".to_vec()).await {
+                Ok(_) => break,
+                Err(_) if started.elapsed() < Duration::from_secs(20) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                Err(e) => panic!("write {i}: {e:?}"),
+            }
+        }
+        stall = stall.max(started.elapsed());
+        acked += 1;
+    }
+    let (new, _) = s.cluster().await.unwrap();
+    assert_ne!(new.as_deref(), Some(old.as_str()), "leadership moved");
+    eprintln!(
+        "PLANNED_STALL_MS {} (hand-over started {} ms before)",
+        stall.as_millis(),
+        t0.elapsed().as_millis()
+    );
+    // Usually about 53 ms. If the stopped server is the one this client is connected to,
+    // one in-flight write can wait out the 2 s write timeout and be retried (seen 1 run in
+    // 20: 2056 ms). An election (no hand-over) takes at least 4 s, so 3.5 s tells the two
+    // apart every time while staying inside the 5 s RTO.
+    assert!(
+        stall < Duration::from_millis(3_500),
+        "a planned hand-over kept one write waiting {} ms",
+        stall.as_millis()
+    );
+    let stored = ids(&s.read_all().await.unwrap());
+    let unique: BTreeSet<&String> = stored.iter().collect();
+    assert_eq!((unique.len(), stored.len()), (acked, acked));
+}
+
+/// How long writes wait across a leader loss, with the client on a server that stays up (so
+/// only the Raft election counts). Measurement only.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn stall_with_the_client_on_a_surviving_server() {
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await;
+    let (leader, _) = s.cluster().await.unwrap();
+    let k = c.index_of(&leader.unwrap());
+    let keep = (k + 1) % 3;
+    let client = async_nats::ConnectOptions::new()
+        .connect(format!("127.0.0.1:{}", c.ports[keep]))
+        .await
+        .unwrap();
+    let mut s2 = Store::open(client, |_| {}).await.unwrap();
+    s2.write("t", "k", "warm", b"{}".to_vec()).await.unwrap();
+    c.down(k);
+    let t0 = Instant::now();
+    let mut i = 0;
+    loop {
+        i += 1;
+        if s2
+            .write("t", "k", &format!("x{i}"), b"{}".to_vec())
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eprintln!("ELECTION_STALL_MS {}", t0.elapsed().as_millis());
+}
+
+/// TC-4.3-05 on a real cluster: one consensus server stopped. The store's observations
+/// mark the core DEGRADED (Caution) once it has been gone more than 5 s, and HEALTHY again
+/// 10 s after it is back. Exact boundaries are in `degraded.rs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn losing_a_node_for_more_than_5_s_marks_the_core_degraded() {
+    use nexus_core_state::degraded::{Cause, Status};
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await;
+    let (leader, _) = s.cluster().await.unwrap();
+    let lead = c.index_of(&leader.unwrap());
+    let follower = (lead + 1) % 3;
+    // The client stays on the leader's server so only the follower's loss is seen.
+    let client = async_nats::ConnectOptions::new()
+        .connect(format!("127.0.0.1:{}", c.ports[lead]))
+        .await
+        .unwrap();
+    let alarms: Alarms = Arc::new(Mutex::new(Vec::new()));
+    let sink = alarms.clone();
+    let mut s = Store::open(client, move |e| sink.lock().unwrap().push(e))
+        .await
+        .unwrap();
+    let t0 = Instant::now();
+    let now = |t0: Instant| t0.elapsed().as_millis() as u64;
+    let mut changes = Vec::new();
+    let mut i = 0u32;
+    // The last check that saw all three nodes: the 5 s counts from after it. (Under load a
+    // follower can briefly report "not current" just before it is stopped.)
+    let mut last_full = 0u64;
+    // Two seconds all good: no change.
+    while now(t0) < 2_000 {
+        i += 1;
+        s.write("audit", "core", &format!("d{i}"), b"{}".to_vec())
+            .await
+            .unwrap();
+        if let Some(ch) = s.check_health(now(t0), "CORE-01").await {
+            changes.push(ch);
+        }
+        if s.last_nodes_up() == 3 {
+            last_full = now(t0);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(changes.is_empty(), "{changes:?}");
+    c.down(follower);
+    let lost_at = now(t0);
+    while s.status() == Status::Healthy && now(t0) < lost_at + 30_000 {
+        i += 1;
+        let _ = s
+            .write("audit", "core", &format!("d{i}"), b"{}".to_vec())
+            .await;
+        if let Some(ch) = s.check_health(now(t0), "CORE-01").await {
+            changes.push(ch);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let d = changes.last().expect("DEGRADED");
+    assert_eq!(
+        (d.to, d.cause, d.nodes_up),
+        (Status::Degraded, Cause::NodeLost, 2)
+    );
+    let after = d.at_ms - lost_at;
+    eprintln!("CORE2_DEGRADED_AFTER_MS {after}");
+    assert!(
+        d.at_ms - last_full > 5_000,
+        "DEGRADED {} ms after the last check with all three nodes",
+        d.at_ms - last_full
+    );
+    assert!(after < 9_000, "DEGRADED {after} ms after the loss");
+    assert_eq!(d.alert("CORE-01").unwrap()["level"], "CAUTION");
+    c.up(follower);
+    let back_at = now(t0);
+    while s.status() == Status::Degraded && now(t0) < back_at + 60_000 {
+        i += 1;
+        let _ = s
+            .write("audit", "core", &format!("d{i}"), b"{}".to_vec())
+            .await;
+        if let Some(ch) = s.check_health(now(t0), "CORE-01").await {
+            changes.push(ch);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let h = changes.last().unwrap();
+    assert_eq!((h.to, h.cause), (Status::Healthy, Cause::Recovered));
+    eprintln!("CORE2_HEALTHY_AFTER_MS {}", h.at_ms - back_at);
+    assert!(h.at_ms - back_at >= 10_000);
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    let a = alarms.lock().unwrap();
+    let codes: Vec<&str> = a.iter().filter_map(|e| e["code"].as_str()).collect();
+    assert_eq!(
+        codes.iter().filter(|c| **c == "CORE_DEGRADED").count(),
+        1,
+        "one Caution: {codes:?}"
+    );
+    assert_eq!(codes.iter().filter(|c| **c == "CORE_STATUS").count(), 2);
+}
+
+/// CORE-3 (ADR-017): two cores racing for the ACTIVE lease from the same revision: exactly
+/// one is confirmed, every time. An orderly release lets the other take it.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_cores_racing_for_the_lease_never_both_win() {
+    use nexus_core_state::lease::{Claim, Lease};
+    let Some(bin) = server_binary() else { return };
+    let c = Cluster::start(bin);
+    let _ = open(&c).await; // waits for the cluster's JetStream leader
+    let a = Lease::open(c.client().await).await.unwrap();
+    let b = Lease::open(c.client().await).await.unwrap();
+    for round in 0..20 {
+        // Both saw the same state (nobody holding it) and both claim from it.
+        let (_, seen) = a.holder().await.unwrap();
+        let (ra, rb) = tokio::join!(a.claim("CORE-A", seen), b.claim("CORE-B", seen));
+        let (ra, rb) = (ra.unwrap(), rb.unwrap());
+        let wins = [&ra, &rb]
+            .iter()
+            .filter(|r| matches!(r, Claim::Confirmed { .. }))
+            .count();
+        assert_eq!(wins, 1, "round {round}: {ra:?} {rb:?}");
+        let (holder, _) = a.holder().await.unwrap();
+        let winner = if matches!(ra, Claim::Confirmed { .. }) {
+            "CORE-A"
+        } else {
+            "CORE-B"
+        };
+        assert_eq!(holder.as_deref(), Some(winner));
+        let loser_saw = if winner == "CORE-A" { &rb } else { &ra };
+        assert_eq!(loser_saw, &Claim::HeldBy(winner.into()));
+        // Orderly handover: the winner releases; nobody holds it; the next round races again.
+        let w = if winner == "CORE-A" { &a } else { &b };
+        w.release(winner).await.unwrap();
+        assert_eq!(a.holder().await.unwrap().0, None);
+    }
+    // A claim from an old revision cannot take the lease from a holder it never saw.
+    let (_, stale) = a.holder().await.unwrap();
+    assert!(matches!(
+        a.claim("CORE-A", stale).await.unwrap(),
+        Claim::Confirmed { .. }
+    ));
+    assert_eq!(
+        b.claim("CORE-B", stale).await.unwrap(),
+        Claim::HeldBy("CORE-A".into())
+    );
+    // Releasing a lease you do not hold changes nothing.
+    b.release("CORE-B").await.unwrap();
+    assert_eq!(b.holder().await.unwrap().0.as_deref(), Some("CORE-A"));
+}
+
+/// A claim made while the store is electing a new leader stays unresolved (never a false
+/// "confirmed") and is confirmed once the election ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_claim_during_a_store_election_waits_then_confirms() {
+    use nexus_core_state::lease::{Claim, Lease, LeaseError};
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await;
+    let a = Lease::open(c.client().await).await.unwrap();
+    let (_, none) = a.holder().await.unwrap();
+    assert!(matches!(
+        a.claim("CORE-A", none).await.unwrap(),
+        Claim::Confirmed { .. }
+    ));
+    // The standby opens its handle at start-up, as a real core does, and keeps the last
+    // revision it saw while the active core was alive.
+    let b = Lease::open_existing(c.client().await).await.unwrap();
+    let (_, seen) = b.holder().await.unwrap();
+    let _ = s.cluster().await.unwrap();
+    // Lose the server leading the lease bucket's stream (KV_CORE_LEASE).
+    let info = nexus_bus::async_nats::jetstream::new(c.client().await)
+        .get_stream("KV_CORE_LEASE")
+        .await
+        .unwrap()
+        .info()
+        .await
+        .unwrap()
+        .clone();
+    let lead = info.cluster.unwrap().leader.unwrap();
+    c.down(c.index_of(&lead));
+    let t0 = Instant::now();
+    let mut unresolved = 0;
+    let claim = loop {
+        match b.claim("CORE-B", seen).await {
+            Ok(cl) => break cl,
+            Err(LeaseError::Unresolved(_)) => {
+                unresolved += 1;
+                assert!(
+                    t0.elapsed() < Duration::from_secs(20),
+                    "claim never resolved"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+    eprintln!(
+        "CORE3_LEASE_CLAIM_MS {} after {unresolved} unresolved tries",
+        t0.elapsed().as_millis()
+    );
+    assert!(matches!(claim, Claim::Confirmed { .. }), "{claim:?}");
+    assert_eq!(b.holder().await.unwrap().0.as_deref(), Some("CORE-B"));
+}
+
+/// CORE-3 TC-4.3-01 / TC-4.3-02 with two real core nodes: core A (primary) and its site's
+/// store server are lost together. Core B serves within the RTO, the operator's session is
+/// still valid there (no re-login), writes resume once B holds the lease, and every
+/// acknowledged write is in the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_site_outage_moves_service_and_sessions_and_loses_no_write() {
+    use nexus_core_state::failover::Role;
+    use nexus_core_state::node::{Node, NodeConfig};
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await; // cluster up, stream created
+    let origin = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        * 1000.0;
+    // Each core prefers its own site's server, and can use the others.
+    let urls = |first: usize| -> Vec<ServerAddr> {
+        (0..3)
+            .map(|k| (first + k) % 3)
+            .map(|k| format!("127.0.0.1:{}", c.ports[k]).parse().unwrap())
+            .collect()
+    };
+    let node = |id: &str, peer: &str, primary: bool, addrs: Vec<ServerAddr>| {
+        Node::start(
+            NodeConfig {
+                core_id: id.into(),
+                peer_id: peer.into(),
+                primary,
+                clock_origin_unix_ms: origin,
+            },
+            move || async move {
+                async_nats::ConnectOptions::new()
+                    .retain_servers_order()
+                    .connect(addrs)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+        )
+    };
+    let mut a = node("CORE-A", "CORE-B", true, urls(0));
+    let b = node("CORE-B", "CORE-A", false, urls(1));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !(a.role() == Some(Role::Active) && b.role() == Some(Role::Standby) && b.ready()) {
+        assert!(Instant::now() < deadline, "{:?} {:?}", a.role(), b.role());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a.open_session("tok123", "op-7").unwrap();
+    let mut n = 0u32;
+    let mut write = |node: &Node, k: u32| {
+        for _ in 0..k {
+            n += 1;
+            node.write("track", "T1", &format!("w{n:05}"), b"{}".to_vec())
+                .unwrap();
+        }
+    };
+    for _ in 0..50 {
+        write(&a, 5);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The site goes dark: core A and its store server together. Writes A had not yet
+    // confirmed are lost with it, but none of them was acknowledged.
+    let a_acked = a.acked();
+    let t_out = a.now_ms();
+    a.stop();
+    c.down(0);
+    // Edges now send to core B.
+    let mut served = None;
+    let mut resumed = None;
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while resumed.is_none() || b.pending() > 0 {
+        write(&b, 2);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        for e in b.drain_events() {
+            if e["kind"] == "core_failover_complete" && served.is_none() {
+                served = Some(e["t_ms"].as_u64().unwrap() - t_out);
+                assert!(b.session_valid("tok123"), "session not known on core B");
+            }
+            if e["kind"] == "core_writes_resumed" {
+                resumed = Some(e["t_ms"].as_u64().unwrap() - t_out);
+            }
+            events.push(e);
+        }
+        if resumed.is_some() {
+            // Stop feeding so the buffer drains.
+            if b.pending() == 0 {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "B never resumed writes: {events:?}"
+        );
+    }
+    let served = served.expect("B never served");
+    eprintln!(
+        "CORE3_SERVING_MS {served} CORE3_WRITES_RESUMED_MS {}",
+        resumed.unwrap()
+    );
+    assert!(served <= 5_000, "RTO at the operator's screen {served} ms");
+    assert!(b.session_valid("tok123"), "no re-login");
+    // Every acknowledged write, from either core, is in the store; none twice.
+    let mut acked = a_acked;
+    acked.extend(b.acked());
+    let stored = ids(&s.read_all().await.unwrap());
+    let unique: BTreeSet<&String> = stored.iter().collect();
+    assert_eq!(unique.len(), stored.len(), "nothing stored twice");
+    let lost: Vec<&String> = acked.iter().filter(|x| !unique.contains(x)).collect();
+    assert!(lost.is_empty(), "acknowledged but lost: {lost:?}");
+    assert!(acked.len() > 250, "writes flowed: {}", acked.len());
+}
+
+fn origin_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        * 1000.0
+}
+
+fn start_node(
+    c: &Cluster,
+    id: &str,
+    peer: &str,
+    primary: bool,
+    first: usize,
+    origin: f64,
+) -> nexus_core_state::node::Node {
+    use nexus_core_state::node::{Node, NodeConfig};
+    let addrs: Vec<ServerAddr> = (0..3)
+        .map(|k| (first + k) % 3)
+        .map(|k| format!("127.0.0.1:{}", c.ports[k]).parse().unwrap())
+        .collect();
+    Node::start(
+        NodeConfig {
+            core_id: id.into(),
+            peer_id: peer.into(),
+            primary,
+            clock_origin_unix_ms: origin,
+        },
+        move || async move {
+            async_nats::ConnectOptions::new()
+                .retain_servers_order()
+                .connect(addrs)
+                .await
+                .map_err(|e| e.to_string())
+        },
+    )
+}
+
+async fn wait_roles(
+    a: &nexus_core_state::node::Node,
+    b: &nexus_core_state::node::Node,
+    ra: nexus_core_state::failover::Role,
+    rb: nexus_core_state::failover::Role,
+    within: Duration,
+) {
+    let deadline = Instant::now() + within;
+    // Both in the wanted roles and ready (each has seen the other core's lease).
+    while !(a.role() == Some(ra) && b.role() == Some(rb) && a.ready() && b.ready()) {
+        assert!(
+            Instant::now() < deadline,
+            "roles {:?} {:?}, wanted {ra:?} {rb:?}",
+            a.role(),
+            b.role()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// CORE-3 TC-4.3-05: the active core's store loses a node for good (core A itself stays
+/// up). Failover starts once the node has been gone more than 5 s, within 100 ms of that
+/// boundary, cause CORE_DEGRADED; core A hands over in order and core B takes over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_degraded_active_core_hands_over_to_the_other_core() {
+    use nexus_core_state::failover::Role;
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut st, _) = open(&c).await;
+    let origin = origin_now();
+    // Both cores on the two servers that stay up; the third is the one lost.
+    let a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    let b = start_node(&c, "CORE-B", "CORE-A", false, 1, origin);
+    wait_roles(&a, &b, Role::Active, Role::Standby, Duration::from_secs(20)).await;
+    for i in 0..20 {
+        a.write("audit", "core", &format!("d{i}"), b"{}".to_vec())
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The lost server must be a follower of the state stream: if it led it, the election
+    // would reveal the loss by itself and hide whether the lease stream's count is used.
+    let lost = c.names[2].clone();
+    for _ in 0..10 {
+        if st.cluster().await.unwrap().0.as_deref() != Some(lost.as_str()) {
+            break;
+        }
+        let _ = st.step_down().await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_ne!(
+        st.cluster().await.unwrap().0.as_deref(),
+        Some(lost.as_str())
+    );
+    let t_loss = a.now_ms();
+    c.down(2);
+    let mut started = None;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while started.is_none() {
+        for e in a.drain_events() {
+            if e["kind"] == "core_failover_started" {
+                started = Some((e["t_ms"].as_u64().unwrap() - t_loss, e["cause"].clone()));
+            }
+        }
+        assert!(Instant::now() < deadline, "no failover");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (after, cause) = started.unwrap();
+    eprintln!("CORE3_DEGRADED_FAILOVER_MS {after} {cause}");
+    assert_eq!(cause, "CORE_DEGRADED NODE_LOST");
+    // The rule counts from its first check that saw the node missing, which follows the
+    // loss by up to one tick (50 ms) plus the store's report.
+    assert!(
+        (5_000..=5_600).contains(&after),
+        "failover {after} ms after the loss"
+    );
+    wait_roles(&a, &b, Role::Standby, Role::Active, Duration::from_secs(15)).await;
+    let mut kinds = Vec::new();
+    for e in b.drain_events() {
+        kinds.push(e["kind"].as_str().unwrap_or("").to_string());
+        if e["kind"] == "core_failover_complete" {
+            assert_eq!(e["cause"], "PLANNED_HANDOVER");
+        }
+    }
+    assert!(
+        kinds.contains(&"core_writes_resumed".to_string()),
+        "{kinds:?}"
+    );
+    b.write("audit", "core", "after", b"{}".to_vec()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !b.acked().contains(&"after".to_string()) {
+        assert!(Instant::now() < deadline, "B does not write");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// CORE-3 TC-4.3-07 through the core: two of three store servers lost. Nothing new is
+/// acknowledged, every attempt is rejected NO_QUORUM, one P1; nothing diverges.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_store_majority_the_core_acknowledges_nothing() {
+    use nexus_core_state::failover::Role;
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let _ = open(&c).await;
+    let origin = origin_now();
+    let a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    let b = start_node(&c, "CORE-B", "CORE-A", false, 1, origin);
+    wait_roles(&a, &b, Role::Active, Role::Standby, Duration::from_secs(20)).await;
+    let _ = a.drain_events();
+    c.down(1);
+    c.down(2);
+    let before = a.acked().len();
+    for i in 0..10 {
+        a.write("audit", "core", &format!("q{i}"), b"{}".to_vec())
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(a.acked().len(), before, "acknowledged without a majority");
+    let ev = a.drain_events();
+    let rejected: Vec<&Value> = ev
+        .iter()
+        .filter(|e| e["kind"] == "write_rejected")
+        .collect();
+    assert!(!rejected.is_empty());
+    assert!(
+        rejected.iter().any(|e| e["reason"] == "NO_QUORUM"),
+        "{rejected:?}"
+    );
+    let p1 = ev
+        .iter()
+        .filter(|e| e["kind"] == "alert" && e["priority"] == "P1")
+        .count();
+    assert_eq!(p1, 1, "{ev:?}");
+    assert!(a.pending() >= 10, "writes kept for retry, not dropped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn probe_peer_info_when_idle() {
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await;
+    s.write("t", "k", "x", b"{}".to_vec()).await.unwrap();
+    let (leader, _) = s.cluster().await.unwrap();
+    let k = (c.index_of(&leader.unwrap()) + 1) % 3;
+    c.down(k);
+    let js = nexus_bus::async_nats::jetstream::new(c.client().await);
+    let t0 = Instant::now();
+    for _ in 0..24 {
+        let mut st = js.get_stream("CORE_STATE").await.unwrap();
+        let info = st.info().await.unwrap();
+        let peers: Vec<String> = info
+            .cluster
+            .as_ref()
+            .unwrap()
+            .replicas
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} cur={} off={} active={}ms lag={:?}",
+                    p.name,
+                    p.current,
+                    p.offline,
+                    p.active.as_millis(),
+                    p.lag
+                )
+            })
+            .collect();
+        eprintln!("{:>5} ms {:?}", t0.elapsed().as_millis(), peers);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// CORE-3 fencing: if the lease is taken from the active core (here by force, as a core
+/// that wrongly judged it lost would), the active core stops writing within a renewal.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_active_core_whose_lease_is_taken_stops_writing_at_once() {
+    use nexus_core_state::failover::Role;
+    use nexus_core_state::lease::{Claim, Lease};
+    let Some(bin) = server_binary() else { return };
+    let c = Cluster::start(bin);
+    let _ = open(&c).await;
+    let origin = origin_now();
+    let a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while a.role() != Some(Role::Active) {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let intruder = Lease::open_existing(c.client().await).await.unwrap();
+    // The active core renews every 100 ms, so read and claim until the claim lands.
+    let mut t0 = Instant::now();
+    for _ in 0..20 {
+        let (_, rev) = intruder.holder().await.unwrap();
+        t0 = Instant::now();
+        if matches!(
+            intruder.claim("CORE-X", rev).await.unwrap(),
+            Claim::Confirmed { .. }
+        ) {
+            break;
+        }
+    }
+    assert_eq!(
+        intruder.holder().await.unwrap().0.as_deref(),
+        Some("CORE-X")
+    );
+    while a.role() == Some(Role::Active) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "still writing without the lease"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    eprintln!("CORE3_FENCED_MS {}", t0.elapsed().as_millis());
+    assert_eq!(a.role(), Some(Role::Standby));
+    let before = a.acked().len();
+    a.write("audit", "core", "fenced", b"{}".to_vec()).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        a.acked().len(),
+        before,
+        "a fenced core acknowledged a write"
+    );
+}
+
+/// CORE-3: a standby never takes a lease that is still being renewed, even when it hears
+/// no heartbeat (a cut heartbeat path); it takes it once renewals stop for 300 ms.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_takes_only_a_lease_that_is_no_longer_renewed() {
+    use nexus_core_state::failover::Role;
+    use nexus_core_state::lease::{Claim, Lease};
+    let Some(bin) = server_binary() else { return };
+    let c = Cluster::start(bin);
+    let _ = open(&c).await;
+    // "CORE-A" holds and renews the lease, but sends no heartbeats.
+    let holder = Lease::open(c.client().await).await.unwrap();
+    let (_, r0) = holder.holder().await.unwrap();
+    let Claim::Confirmed { mut revision } = holder.claim("CORE-A", r0).await.unwrap() else {
+        panic!("could not set up the holder")
+    };
+    let b = start_node(&c, "CORE-B", "CORE-A", false, 1, origin_now());
+    // Longer than B's 10 s start-up grace, so B both tries and stands down while renewed.
+    let renewing_until = Instant::now() + Duration::from_secs(13);
+    let mut b_was_active_while_renewed = false;
+    while Instant::now() < renewing_until {
+        revision = holder
+            .renew("CORE-A", revision, Duration::from_millis(500))
+            .await
+            .unwrap()
+            .unwrap();
+        if b.role() == Some(Role::Active) {
+            b_was_active_while_renewed = true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !b_was_active_while_renewed,
+        "B took a lease that was being renewed"
+    );
+    assert_eq!(holder.holder().await.unwrap().0.as_deref(), Some("CORE-A"));
+    // Renewals stop (CORE-A is gone): B takes it.
+    let t0 = Instant::now();
+    while b.role() != Some(Role::Active) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "B never took the abandoned lease"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    eprintln!("CORE3_STALE_TAKEOVER_MS {}", t0.elapsed().as_millis());
+    assert_eq!(holder.holder().await.unwrap().0.as_deref(), Some("CORE-B"));
+}
+
+/// CORE-3: the active core's site is lost moments after the pair starts, possibly before the
+/// standby has heard a single heartbeat. The standby still serves well within the RTO
+/// (the start-up grace ends once it sees the other core holding the lease).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_site_lost_just_after_start_still_fails_over_within_the_rto() {
+    use nexus_core_state::failover::Role;
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let _ = open(&c).await;
+    let origin = origin_now();
+    let mut a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    let b = start_node(&c, "CORE-B", "CORE-A", false, 1, origin);
+    wait_roles(&a, &b, Role::Active, Role::Standby, Duration::from_secs(20)).await;
+    let t_out = a.now_ms();
+    a.stop();
+    c.down(0);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let served = loop {
+        if let Some(e) = b
+            .drain_events()
+            .into_iter()
+            .find(|e| e["kind"] == "core_failover_complete")
+        {
+            break e["t_ms"].as_u64().unwrap() - t_out;
+        }
+        assert!(Instant::now() < deadline, "B never served");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    eprintln!("CORE3_EARLY_OUTAGE_SERVING_MS {served}");
+    assert!(served <= 5_000, "serving {served} ms after the outage");
+}

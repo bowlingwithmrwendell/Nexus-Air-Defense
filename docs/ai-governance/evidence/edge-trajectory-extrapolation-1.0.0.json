@@ -1,0 +1,246 @@
+{
+  "all": {
+    "120s": {
+      "checks": 21200,
+      "inside_95_ellipse": 0.738,
+      "median_error_nm": 0.504,
+      "median_semi_major_nm": 2.194,
+      "p95_error_nm": 15.47
+    },
+    "180s": {
+      "checks": 18200,
+      "inside_95_ellipse": 0.701,
+      "median_error_nm": 0.982,
+      "median_semi_major_nm": 3.657,
+      "p95_error_nm": 24.116
+    },
+    "300s": {
+      "checks": 12200,
+      "inside_95_ellipse": 0.613,
+      "median_error_nm": 7.815,
+      "median_semi_major_nm": 7.119,
+      "p95_error_nm": 42.434
+    },
+    "30s": {
+      "checks": 25600,
+      "inside_95_ellipse": 0.817,
+      "median_error_nm": 0.125,
+      "median_semi_major_nm": 0.48,
+      "p95_error_nm": 2.252
+    },
+    "60s": {
+      "checks": 24200,
+      "inside_95_ellipse": 0.779,
+      "median_error_nm": 0.229,
+      "median_semi_major_nm": 0.973,
+      "p95_error_nm": 6.527
+    }
+  },
+  "by_profile": {
+    "approach": {
+      "120s": {
+        "checks": 1272,
+        "inside_95_ellipse": 0.792,
+        "median_error_nm": 0.592,
+        "median_semi_major_nm": 2.066,
+        "p95_error_nm": 7.063
+      },
+      "180s": {
+        "checks": 1092,
+        "inside_95_ellipse": 0.664,
+        "median_error_nm": 2.069,
+        "median_semi_major_nm": 3.497,
+        "p95_error_nm": 11.353
+      },
+      "300s": {
+        "checks": 732,
+        "inside_95_ellipse": 0.396,
+        "median_error_nm": 11.107,
+        "median_semi_major_nm": 6.996,
+        "p95_error_nm": 20.176
+      },
+      "30s": {
+        "checks": 1536,
+        "inside_95_ellipse": 0.94,
+        "median_error_nm": 0.114,
+        "median_semi_major_nm": 0.438,
+        "p95_error_nm": 0.911
+      },
+      "60s": {
+        "checks": 1452,
+        "inside_95_ellipse": 0.898,
+        "median_error_nm": 0.226,
+        "median_semi_major_nm": 0.902,
+        "p95_error_nm": 2.771
+      }
+    },
+    "s_turns": {
+      "120s": {
+        "checks": 3710,
+        "inside_95_ellipse": 0.292,
+        "median_error_nm": 10.796,
+        "median_semi_major_nm": 8.174,
+        "p95_error_nm": 19.387
+      },
+      "180s": {
+        "checks": 3185,
+        "inside_95_ellipse": 0.427,
+        "median_error_nm": 14.793,
+        "median_semi_major_nm": 14.322,
+        "p95_error_nm": 27.77
+      },
+      "300s": {
+        "checks": 2135,
+        "inside_95_ellipse": 0.612,
+        "median_error_nm": 24.189,
+        "median_semi_major_nm": 29.512,
+        "p95_error_nm": 41.197
+      },
+      "30s": {
+        "checks": 4480,
+        "inside_95_ellipse": 0.271,
+        "median_error_nm": 1.707,
+        "median_semi_major_nm": 1.403,
+        "p95_error_nm": 3.081
+      },
+      "60s": {
+        "checks": 4235,
+        "inside_95_ellipse": 0.204,
+        "median_error_nm": 4.85,
+        "median_semi_major_nm": 3.261,
+        "p95_error_nm": 8.805
+      }
+    },
+    "speed_change": {
+      "120s": {
+        "checks": 2650,
+        "inside_95_ellipse": 0.977,
+        "median_error_nm": 0.385,
+        "median_semi_major_nm": 2.098,
+        "p95_error_nm": 1.639
+      },
+      "180s": {
+        "checks": 2275,
+        "inside_95_ellipse": 0.976,
+        "median_error_nm": 0.626,
+        "median_semi_major_nm": 3.484,
+        "p95_error_nm": 2.899
+      },
+      "300s": {
+        "checks": 1525,
+        "inside_95_ellipse": 0.976,
+        "median_error_nm": 1.474,
+        "median_semi_major_nm": 6.799,
+        "p95_error_nm": 5.589
+      },
+      "30s": {
+        "checks": 3200,
+        "inside_95_ellipse": 0.994,
+        "median_error_nm": 0.105,
+        "median_semi_major_nm": 0.464,
+        "p95_error_nm": 0.276
+      },
+      "60s": {
+        "checks": 3025,
+        "inside_95_ellipse": 0.985,
+        "median_error_nm": 0.186,
+        "median_semi_major_nm": 0.937,
+        "p95_error_nm": 0.607
+      }
+    },
+    "straight": {
+      "120s": {
+        "checks": 5406,
+        "inside_95_ellipse": 1.0,
+        "median_error_nm": 0.301,
+        "median_semi_major_nm": 2.079,
+        "p95_error_nm": 0.688
+      },
+      "180s": {
+        "checks": 4641,
+        "inside_95_ellipse": 1.0,
+        "median_error_nm": 0.436,
+        "median_semi_major_nm": 3.459,
+        "p95_error_nm": 0.992
+      },
+      "300s": {
+        "checks": 3111,
+        "inside_95_ellipse": 1.0,
+        "median_error_nm": 0.707,
+        "median_semi_major_nm": 6.776,
+        "p95_error_nm": 1.591
+      },
+      "30s": {
+        "checks": 6528,
+        "inside_95_ellipse": 1.0,
+        "median_error_nm": 0.097,
+        "median_semi_major_nm": 0.455,
+        "p95_error_nm": 0.222
+      },
+      "60s": {
+        "checks": 6171,
+        "inside_95_ellipse": 1.0,
+        "median_error_nm": 0.165,
+        "median_semi_major_nm": 0.926,
+        "p95_error_nm": 0.375
+      }
+    },
+    "turn": {
+      "120s": {
+        "checks": 8162,
+        "inside_95_ellipse": 0.683,
+        "median_error_nm": 0.563,
+        "median_semi_major_nm": 2.13,
+        "p95_error_nm": 15.128
+      },
+      "180s": {
+        "checks": 7007,
+        "inside_95_ellipse": 0.545,
+        "median_error_nm": 3.589,
+        "median_semi_major_nm": 3.576,
+        "p95_error_nm": 26.011
+      },
+      "300s": {
+        "checks": 4697,
+        "inside_95_ellipse": 0.273,
+        "median_error_nm": 20.473,
+        "median_semi_major_nm": 6.99,
+        "p95_error_nm": 50.586
+      },
+      "30s": {
+        "checks": 9856,
+        "inside_95_ellipse": 0.868,
+        "median_error_nm": 0.113,
+        "median_semi_major_nm": 0.456,
+        "p95_error_nm": 1.833
+      },
+      "60s": {
+        "checks": 9317,
+        "inside_95_ellipse": 0.808,
+        "median_error_nm": 0.215,
+        "median_semi_major_nm": 0.934,
+        "p95_error_nm": 5.554
+      }
+    }
+  },
+  "model": {
+    "ellipse_chi2_95": 5.991,
+    "horizons_s": [
+      30,
+      60,
+      120,
+      180,
+      300
+    ],
+    "method": "IMM constant-velocity extrapolation, continuous white-acceleration noise",
+    "min_hits": 3,
+    "model": "edge-trajectory-extrapolation",
+    "predict_q_nm2_s3": [
+      2.5e-7,
+      0.000016
+    ],
+    "stale_ms": 6000,
+    "version": "1.0.0"
+  },
+  "seeds": "801-1000"
+}

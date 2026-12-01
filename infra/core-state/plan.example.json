@@ -1,0 +1,100 @@
+{
+  "cluster": "nad-core",
+  "sites": [
+    {
+      "id": "east",
+      "role": "operating",
+      "servers": [
+        {
+          "name": "core-east-1",
+          "listen": "10.10.1.11:4222",
+          "route_listen": "10.10.1.11:6222",
+          "monitor_port": 8222,
+          "store_dir": "/var/lib/nexus/core-state",
+          "tls": {
+            "cert_file": "/etc/nexus/tls/core-east-1.cert.pem",
+            "key_file": "/etc/nexus/tls/core-east-1.key.pem",
+            "ca_file": "/etc/nexus/tls/ca.cert.pem"
+          }
+        },
+        {
+          "name": "core-east-2",
+          "listen": "10.10.1.12:4222",
+          "route_listen": "10.10.1.12:6222",
+          "monitor_port": 8222,
+          "store_dir": "/var/lib/nexus/core-state",
+          "tls": {
+            "cert_file": "/etc/nexus/tls/core-east-2.cert.pem",
+            "key_file": "/etc/nexus/tls/core-east-2.key.pem",
+            "ca_file": "/etc/nexus/tls/ca.cert.pem"
+          }
+        }
+      ]
+    },
+    {
+      "id": "west",
+      "role": "operating",
+      "servers": [
+        {
+          "name": "core-west-1",
+          "listen": "10.20.1.11:4222",
+          "route_listen": "10.20.1.11:6222",
+          "monitor_port": 8222,
+          "store_dir": "/var/lib/nexus/core-state",
+          "tls": {
+            "cert_file": "/etc/nexus/tls/core-west-1.cert.pem",
+            "key_file": "/etc/nexus/tls/core-west-1.key.pem",
+            "ca_file": "/etc/nexus/tls/ca.cert.pem"
+          }
+        },
+        {
+          "name": "core-west-2",
+          "listen": "10.20.1.12:4222",
+          "route_listen": "10.20.1.12:6222",
+          "monitor_port": 8222,
+          "store_dir": "/var/lib/nexus/core-state",
+          "tls": {
+            "cert_file": "/etc/nexus/tls/core-west-2.cert.pem",
+            "key_file": "/etc/nexus/tls/core-west-2.key.pem",
+            "ca_file": "/etc/nexus/tls/ca.cert.pem"
+          }
+        }
+      ]
+    },
+    {
+      "id": "third",
+      "role": "witness",
+      "servers": [
+        {
+          "name": "core-third-1",
+          "listen": "10.30.1.11:4222",
+          "route_listen": "10.30.1.11:6222",
+          "monitor_port": 8222,
+          "store_dir": "/var/lib/nexus/core-state",
+          "tls": {
+            "cert_file": "/etc/nexus/tls/core-third-1.cert.pem",
+            "key_file": "/etc/nexus/tls/core-third-1.key.pem",
+            "ca_file": "/etc/nexus/tls/ca.cert.pem"
+          }
+        }
+      ]
+    }
+  ],
+  "rtt_ms": [
+    [
+      "east",
+      "west",
+      35.0
+    ],
+    [
+      "east",
+      "third",
+      12.0
+    ],
+    [
+      "west",
+      "third",
+      24.0
+    ]
+  ]
+}

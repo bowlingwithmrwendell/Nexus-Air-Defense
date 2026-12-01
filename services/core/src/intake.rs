@@ -138,17 +138,46 @@ pub fn run() -> Result<(), String> {
         edges: n,
     } = prepare()?;
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get());
+    // CORR-1: one system track per aircraft across edges. Its local frame is centred on
+    // NAD_CORE_REF_LAT/NAD_CORE_REF_LON, or on the first accepted track.
+    let fixed_ref = match (
+        std::env::var("NAD_CORE_REF_LAT")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok()),
+        std::env::var("NAD_CORE_REF_LON")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok()),
+    ) {
+        (Some(a), Some(b)) => Some((a, b)),
+        _ => None,
+    };
+    let picture: Arc<Mutex<Option<nexus_system_picture::Picture>>> = Arc::new(Mutex::new(
+        fixed_ref.map(|(a, b)| nexus_system_picture::Picture::new(a, b)),
+    ));
+    let pic = picture.clone();
     let intake = Intake::start(
         &bus,
         store,
         receiver,
         workers,
-        |t| {
+        move |t| {
+            let system = {
+                let mut g = pic.lock().unwrap_or_else(|e| e.into_inner());
+                let p = g.get_or_insert_with(|| {
+                    let k = &t["kinematics"];
+                    nexus_system_picture::Picture::new(
+                        k["latitude_deg"].as_f64().unwrap_or(0.0),
+                        k["longitude_deg"].as_f64().unwrap_or(0.0),
+                    )
+                });
+                p.update(&t).ok()
+            };
             line(json!({
                 "event": "track_accepted",
                 "edge_node_id": t["edge_node_id"],
                 "track_id": t["track_id"],
                 "event_id": t["event_id"],
+                "system_track": system.map(|id| format!("SYS-{id:06}")),
             }))
         },
         |a| line(json!({"event": "track_refused", "audit": a})),
@@ -160,6 +189,24 @@ pub fn run() -> Result<(), String> {
     loop {
         std::thread::sleep(COUNTS_EVERY);
         let c = intake.counts();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let (system_tracks, joined, split) = {
+            let mut g = picture.lock().unwrap_or_else(|e| e.into_inner());
+            match g.as_mut() {
+                Some(p) => {
+                    p.tick(now);
+                    (p.len(), p.counts.joined, p.counts.split)
+                }
+                None => (0, 0, 0),
+            }
+        };
+        line(
+            json!({"event": "system_picture", "system_tracks": system_tracks,
+                    "joined": joined, "split": split}),
+        );
         line(json!({"event": "intake_counts", "received": c.received,
                     "accepted": c.accepted, "refused": c.refused, "tracks": c.tracks,
                     "backlog": c.backlog, "backlog_max": c.backlog_max,

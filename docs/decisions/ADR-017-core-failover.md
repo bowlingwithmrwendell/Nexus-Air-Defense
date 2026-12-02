@@ -81,10 +81,11 @@ After an outage the other core keeps the lease. Traffic returns to the primary o
 5. Both outcomes are `security.audit.v1` records under the supervisor's name (ALLOW `CONTROLLED_FAILBACK`, or DENY `FAILBACK_REFUSED <reason>`).
 6. An accepted failback is the orderly handover above: the active core keeps serving until the primary serves, so the operator's screen never goes blank.
 
-Measured on real cores (local three-server store):
-- refused before the primary was back;
-- 320 records copied in 223 ms, 0 missing;
-- primary serving 95 ms after the failback was accepted (cluster test) and 102 ms (services harness, 501 records copied);
+Measured on real cores (local three-server store), 20 runs each:
+- refused while the primary was down, and again when it had resynced and then gone down (its readiness went stale within 500 ms);
+- 320 records copied in 149–258 ms, 0 missing;
+- primary serving 77–186 ms after the failback was accepted (cluster test), with writes still flowing;
+- services harness (TC-4.3-08): 501 records copied, 0 missing, failback 52–177 ms;
 - no acknowledged write lost.
 
 The harness's TC-4.3-08 passes against real services; it ran only on the simulator before.

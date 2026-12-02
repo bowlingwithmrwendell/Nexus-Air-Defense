@@ -87,6 +87,7 @@ fn run_harness() -> ExitCode {
                 "node_mode",
                 "health_forecast",
                 "core_failover",
+                "predictive_failover",
             ]
         }
         fn handle(&mut self, op: &str, req: &Value) -> Option<Result<Value, String>> {
@@ -297,6 +298,29 @@ fn run_harness() -> ExitCode {
                     Some(n) => n
                         .open_session(text("token"), text("operator"))
                         .map(|_| json!({})),
+                    None => Err("failover not started".into()),
+                },
+                // CORE-4: the active core's predicted failure score, its metrics, and the
+                // operator's "Fail over now".
+                "predicted_score" => match &self.failover {
+                    Some(n) => {
+                        n.set_predicted_score(req["score"].as_f64().unwrap_or(0.0));
+                        Ok(json!({}))
+                    }
+                    None => Err("failover not started".into()),
+                },
+                "core_metric" => match &self.failover {
+                    Some(n) => {
+                        n.set_metric(text("metric"), req["value"].as_f64().unwrap_or(0.0));
+                        Ok(json!({}))
+                    }
+                    None => Err("failover not started".into()),
+                },
+                "fail_over_now" => match &self.failover {
+                    Some(n) => {
+                        n.fail_over_now(text("principal"));
+                        Ok(json!({}))
+                    }
                     None => Err("failover not started".into()),
                 },
                 "session_valid" => match &self.failover {

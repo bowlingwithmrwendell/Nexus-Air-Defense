@@ -100,7 +100,7 @@ def make_target(request: pytest.FixtureRequest):
             case = m.args[0] if m else ""
             # CORE-3: the 4.3 cases get the two cores over the three-server state store.
             t = ServicesTarget(tracks=tracks, cluster=case.startswith("TC-4.2-"),
-                               core_pair=case.startswith("TC-4.3-"))
+                               core_pair=case.startswith("TC-4.3-") or case in ("TC-G-07", "TC-G-08"))
             started.append(t)
             return t
         from nexus_harness.sim import SimTarget

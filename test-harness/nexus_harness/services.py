@@ -287,6 +287,7 @@ class ServicesTarget(Target):
         self._nats_dir: str | None = None
         self._core_dead: set[str] = set()
         self._core_acked: dict[str, list[str]] = {}
+        self._core_audit: list[dict] = []      # CORE-4: failover decisions (security.audit.v1)
         try:
             if cluster or core_pair:
                 # Both hosts count from one clock origin, so their times compare.
@@ -636,6 +637,27 @@ class ServicesTarget(Target):
             return core
         raise ServiceError("no serving core knows the operator's session (re-login needed)")
 
+    # ---- CORE-4: predictive failover and "Fail over now" ---------------------------------
+    def inject_predicted_score(self, score: float) -> None:
+        """The active core's predicted failure score; it acts only at its 10 s evaluations."""
+        self._need_core_pair("predictor score injection")
+        self._core(self.active_core).call("predicted_score", score=score)
+
+    def raise_core_metric(self, core: str | None, metric: str, value: float) -> None:
+        self._need_core_pair("core metric injection")
+        self._core(core or self.active_core).call("core_metric", metric=metric, value=value)
+
+    def operator_failover(self, principal: str = "sup.okafor") -> None:
+        """The single-action "Fail over now" control on the Caution alert (FR-4.2)."""
+        self._need_core_pair("'Fail over now' control")
+        self._core(self.active_core).call("fail_over_now", principal=principal)
+
+    def audit_log(self) -> list[dict[str, Any]]:
+        """The cores' failover decisions (security.audit.v1); other audit records are WORM-1."""
+        self._need_core_pair("WORM log export")
+        self._pull_events()
+        return list(self._core_audit)
+
     def _pull_core_events(self) -> None:
         if not getattr(self, "_core_pair", False):
             return
@@ -647,6 +669,8 @@ class ServicesTarget(Target):
                 batch.append((int(ev["t_ms"]), c, ev))
         batch.sort(key=lambda b: b[0])
         for t_ms, c, ev in batch:
+            if ev["kind"] == "audit":
+                self._core_audit.append(ev["payload"])
             data = {k: v for k, v in ev.items() if k not in ("kind", "t_ms", "source")}
             self.log.emit(t_ms, c, ev["kind"], **data)
 

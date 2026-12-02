@@ -56,7 +56,8 @@ def test_predictive_trigger(make_target, cfg, ev):
     t0 = t.now
     t.inject_predicted_score(0.86)
     t.raise_core_metric(None, "cpu_utilization_pct", 95)       # independent corroboration
-    t.wait(90_000, step=50)
+    for _ in range(2):                               # 90 s in two waits (the services
+        t.wait(45_000, step=50)                      # target allows 60 s per wait)
     started = t.log.first("core_failover_started", after=t0)
     evals = t.log.select("predictor_eval", after=t0)
     decision = next((a for a in t.audit_log() if a["action"] == "CORE_FAILOVER_DECISION"

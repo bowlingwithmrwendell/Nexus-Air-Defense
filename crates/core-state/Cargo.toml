@@ -10,6 +10,9 @@ publish.workspace = true
 nexus-bus = { path = "../bus" }
 serde = { version = "1", features = ["derive"] }
 futures-util = "0.3"
+# CORE-4: the 4.3 predictive-failover gate (G-5) and security.audit.v1 records.
+nexus-model-governance = { path = "../model-governance" }
+nexus-security.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt", "time", "macros", "sync"] }
 

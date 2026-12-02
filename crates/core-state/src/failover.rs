@@ -91,6 +91,8 @@ pub struct Failover {
     quiet_since_ms: u64,
     /// When this core began handing over.
     handover_ms: u64,
+    /// Last heartbeat from the other core, in any role (it is running).
+    peer_heard_ms: Option<u64>,
 }
 
 impl Failover {
@@ -104,7 +106,17 @@ impl Failover {
                 now_ms + STARTUP_GRACE_MS - HEARTBEAT_SILENCE_MS
             },
             handover_ms: 0,
+            peer_heard_ms: None,
         }
+    }
+
+    /// True if the other core was heard within [`HEARTBEAT_SILENCE_MS`]: there is someone to
+    /// hand over to. Handing over to a core that is not running would only stop service:
+    /// both cores share one store, so the other core could not be better off (CORE-5 found
+    /// this: 12 s into a site outage the surviving core handed over to nobody).
+    pub fn peer_alive(&self, at_ms: u64) -> bool {
+        self.peer_heard_ms
+            .is_some_and(|t| at_ms.saturating_sub(t) <= HEARTBEAT_SILENCE_MS)
     }
 
     pub fn role(&self) -> Role {
@@ -128,6 +140,7 @@ impl Failover {
         use Action::*;
         match (self.role, e) {
             (me, Event::Heartbeat { at_ms, role }) => {
+                self.peer_heard_ms = Some(at_ms);
                 if role.serves() {
                     self.quiet_since_ms = at_ms;
                 }
@@ -186,6 +199,10 @@ impl Failover {
                 self.role = Role::Standby;
                 self.quiet_since_ms = at_ms;
                 vec![StopServing]
+            }
+            (Role::Active, Event::SelfDegraded { at_ms }) if !self.peer_alive(at_ms) => {
+                // Nobody to hand over to: stay active (serving and writing).
+                vec![]
             }
             (Role::Active, Event::SelfDegraded { at_ms }) => {
                 // Keep serving; the other core takes over on seeing HANDING_OVER.
@@ -276,6 +293,10 @@ mod tests {
         let mut a = Failover::new(true, 0);
         let mut b = Failover::new(false, 0);
         hb(&mut b, 0);
+        a.on(Event::Heartbeat {
+            at_ms: 50,
+            role: Role::Standby,
+        });
         assert!(a.on(Event::SelfDegraded { at_ms: 100 }).is_empty());
         assert_eq!(a.role(), Role::HandingOver);
         assert!(
@@ -309,8 +330,24 @@ mod tests {
     }
 
     #[test]
+    fn a_degraded_core_with_no_other_core_running_stays_active() {
+        let mut a = Failover::new(true, 0);
+        assert!(a.on(Event::SelfDegraded { at_ms: 100 }).is_empty());
+        assert_eq!(a.role(), Role::Active, "never heard the other core");
+        a.on(Event::Heartbeat {
+            at_ms: 1_000,
+            role: Role::Standby,
+        });
+        assert!(a.on(Event::SelfDegraded { at_ms: 1_501 }).is_empty());
+        assert_eq!(a.role(), Role::Active, "other core silent 501 ms");
+        assert!(a.on(Event::SelfDegraded { at_ms: 1_500 }).is_empty());
+        assert_eq!(a.role(), Role::HandingOver, "heard 500 ms ago: hand over");
+    }
+
+    #[test]
     fn handing_over_with_nobody_to_take_over_releases_after_1_s() {
         let mut a = Failover::new(true, 0);
+        hb(&mut a, 100);
         a.on(Event::SelfDegraded { at_ms: 100 });
         assert!(a.on(Event::Tick { at_ms: 1_099 }).is_empty());
         assert_eq!(a.on(Event::Tick { at_ms: 1_100 }), vec![ReleaseLease]);

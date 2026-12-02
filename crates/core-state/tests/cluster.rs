@@ -1325,7 +1325,7 @@ async fn a_failback_waits_for_the_primary_to_resync_then_hands_back_in_order() {
 
     // A's site returns. A stands by (B holds the lease) and copies the store.
     c.up(0);
-    let a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    let mut a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
     let mut a_events = Vec::new();
     let resynced = collect_until(&a, &mut a_events, Duration::from_secs(40), |e| {
         e["kind"] == "core_resynced"
@@ -1342,10 +1342,56 @@ async fn a_failback_waits_for_the_primary_to_resync_then_hands_back_in_order() {
         "CORE5_RESYNC copied={} took_ms={}",
         resynced["copied_writes"], resynced["took_ms"]
     );
-    // B hears that A is ready; the failback is then accepted.
+    // B hears that A is ready.
     let deadline = Instant::now() + Duration::from_secs(5);
     while !b.peer_resynced() {
         assert!(Instant::now() < deadline, "B never heard A was resynced");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // A goes down again before anyone asks: "ready" goes stale within 500 ms, and a
+    // failback is refused, never handed to a core that is not there.
+    a.stop();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!b.peer_resynced(), "stale readiness still counted");
+    assert_eq!(
+        b.failback("sup.okafor"),
+        Err("PRIMARY_NOT_RESYNCED".into()),
+        "failback to a core that went away"
+    );
+    assert_eq!(b.role(), Some(Role::Active), "B keeps serving");
+    // A comes back again and resyncs; B keeps writing meanwhile.
+    let a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    let mut k = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while !b.peer_resynced() {
+        assert!(
+            Instant::now() < deadline,
+            "B never heard A was resynced again"
+        );
+        k += 1;
+        b.write("track", "T2", &format!("c{k:04}"), b"{}".to_vec())
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Writes still flowing: the failback is accepted while A keeps up.
+    for _ in 0..10 {
+        k += 1;
+        b.write("track", "T2", &format!("c{k:04}"), b"{}".to_vec())
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let resynced = collect_until(&a, &mut a_events, Duration::from_secs(5), |e| {
+        e["kind"] == "core_resynced"
+    })
+    .await
+    .unwrap_or_else(|| panic!("A never resynced the second time: {a_events:?}"));
+    assert_eq!(resynced["missing_after"], 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !b.peer_resynced() {
+        assert!(
+            Instant::now() < deadline,
+            "B lost A's readiness while writing"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let asked = a.now_ms();
@@ -1389,4 +1435,67 @@ async fn a_failback_waits_for_the_primary_to_resync_then_hands_back_in_order() {
     let stored: BTreeSet<String> = ids(&s.read_all().await.unwrap()).into_iter().collect();
     let lost: Vec<&String> = acked.iter().filter(|x| !stored.contains(*x)).collect();
     assert!(lost.is_empty(), "acknowledged but lost: {lost:?}");
+}
+
+/// CORE-5 found: 12 s into a site outage the surviving core went DEGRADED (a store node
+/// lost for more than 5 s) and handed over to the core that was down, leaving the screen
+/// unserved for about 550 ms and writes paused for about 1.6 s. The store is shared, so
+/// handing over cannot help: with no other core running, the core stays active.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_site_outage_never_hands_over_to_a_core_that_is_down() {
+    use nexus_core_state::failover::Role;
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let _ = open(&c).await;
+    let origin = origin_now();
+    let mut a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    let b = start_node(&c, "CORE-B", "CORE-A", false, 1, origin);
+    wait_roles(&a, &b, Role::Active, Role::Standby, Duration::from_secs(20)).await;
+    a.stop();
+    c.down(0);
+    let mut events = Vec::new();
+    collect_until(&b, &mut events, Duration::from_secs(30), |e| {
+        e["kind"] == "core_writes_resumed"
+    })
+    .await
+    .expect("B took over");
+    // The event can be seen a tick before the role it leads to.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while b.role() != Some(Role::Active) {
+        assert!(Instant::now() < deadline, "B never reported ACTIVE");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // From here on, B must stay active through the degraded rule's 5 s and beyond.
+    let mut k = 0;
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        k += 1;
+        b.write("track", "T1", &format!("p{k:05}"), b"{}".to_vec())
+            .unwrap();
+        if b.role() != Some(Role::Active) {
+            events.extend(b.drain_events());
+            let seen: Vec<_> = events
+                .iter()
+                .filter(|e| e["kind"] != "write_rejected")
+                .map(|e| format!("{} {} {}", e["t_ms"], e["kind"], e["cause"]))
+                .collect();
+            panic!("B left ACTIVE ({:?}): {seen:#?}", b.role());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    events.extend(b.drain_events());
+    let started: Vec<_> = events
+        .iter()
+        .filter(|e| e["kind"] == "core_failover_started")
+        .collect();
+    assert!(started.is_empty(), "handed over to nobody: {started:?}");
+    let held = events
+        .iter()
+        .find(|e| e["kind"] == "core_handover_held")
+        .unwrap_or_else(|| panic!("degraded rule did not fire: {events:?}"));
+    assert_eq!(held["reason"], "NO_OTHER_CORE");
+    assert!(
+        events.iter().any(|e| e["code"] == "CORE_DEGRADED"),
+        "the DEGRADED alert still stands"
+    );
 }

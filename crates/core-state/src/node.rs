@@ -39,8 +39,12 @@ pub const METRIC_ALARMS: [(&str, f64); 2] = [
     ("memory_utilization_pct", 90.0),
 ];
 
-/// CORE-5: a failback is accepted only if the primary said it was resynced this recently.
+/// CORE-5: a failback is accepted only if the primary said this recently that its copy
+/// reached the store sequence this core knew this long ago (writes may still be flowing).
 pub const RESYNC_FRESH_MS: u64 = 500;
+/// CORE-5: the active core re-reads the store's range (through its own connection) this
+/// often, so the sequence it announces covers writes it did not make itself.
+pub const STORE_SEQ_EVERY_MS: u64 = 1_000;
 /// CORE-5: time a standing-by core spends copying the store per tick, at most.
 pub const COPY_BUDGET: Duration = Duration::from_millis(60);
 /// CORE-5: once its copy is complete, a standby checks the store for new records this often.
@@ -87,7 +91,17 @@ struct Shared {
     core_id: String,
     primary: bool,
     resynced: bool,
-    peer_resynced_at: Option<u64>,
+    /// The sequence this core's copy is complete up to (when `resynced`).
+    resynced_to: u64,
+    /// The highest store sequence this core knows of (its confirmed writes, its copy, and,
+    /// while active, the store's range read through its own connection), with recent
+    /// values (time, sequence) for the failback check.
+    store_seq: u64,
+    store_seq_history: VecDeque<(u64, u64)>,
+    /// The other core's latest "resynced" heartbeat (time, sequence reached), and the
+    /// highest store sequence it announced.
+    peer_resynced: Option<(u64, u64)>,
+    peer_store_seq: u64,
     failback: Option<String>,
     origin: f64,
     /// The pair is ready: this core is active, or it has seen the other core holding the
@@ -95,6 +109,36 @@ struct Shared {
     ready: bool,
     stored: Option<Result<Vec<String>, String>>,
     stop: bool,
+}
+
+impl Shared {
+    /// CORE-5: the other core said within [`RESYNC_FRESH_MS`] that its copy is complete up
+    /// to at least the sequence this core knew [`RESYNC_FRESH_MS`] ago.
+    fn peer_ready(&self, now: u64) -> bool {
+        let Some((at, to)) = self.peer_resynced else {
+            return false;
+        };
+        let needed = self
+            .store_seq_history
+            .iter()
+            .rev()
+            .find(|(t, _)| now.saturating_sub(*t) >= RESYNC_FRESH_MS)
+            .map(|(_, s)| *s)
+            .unwrap_or(self.store_seq);
+        now.saturating_sub(at) <= RESYNC_FRESH_MS && to >= needed
+    }
+
+    fn note_store_seq(&mut self, now: u64, seq: u64) {
+        self.store_seq = self.store_seq.max(seq);
+        self.store_seq_history.push_back((now, self.store_seq));
+        while self
+            .store_seq_history
+            .front()
+            .is_some_and(|(t, _)| now.saturating_sub(*t) > 2 * RESYNC_FRESH_MS)
+        {
+            self.store_seq_history.pop_front();
+        }
+    }
 }
 
 /// A running core node. Dropping it stops the loop.
@@ -262,11 +306,7 @@ impl Node {
             Some("NOT_ACTIVE")
         } else if g.primary {
             Some("ALREADY_ON_PRIMARY")
-        } else if !g
-            .peer_resynced_at
-            .is_some_and(|at| now.saturating_sub(at) <= RESYNC_FRESH_MS)
-        {
-            // Same rule as `peer_resynced` (that takes the lock itself).
+        } else if !g.peer_ready(now) {
             Some("PRIMARY_NOT_RESYNCED")
         } else if g.failback.is_some() {
             Some("FAILBACK_IN_PROGRESS")
@@ -312,13 +352,11 @@ impl Node {
         self.shared.lock().unwrap().resynced
     }
 
-    /// CORE-5: true if the other core said within [`RESYNC_FRESH_MS`] that its copy is
-    /// complete: what the operator's "ready for failback" indication shows.
+    /// CORE-5: true if the other core's copy has reached what this core knows of the store
+    /// (see [`RESYNC_FRESH_MS`]): what the operator's "ready for failback" indication shows.
     pub fn peer_resynced(&self) -> bool {
         let g = self.shared.lock().unwrap();
-        let now = now_ms(g.origin);
-        g.peer_resynced_at
-            .is_some_and(|at| now.saturating_sub(at) <= RESYNC_FRESH_MS)
+        g.peer_ready(now_ms(g.origin))
     }
 
     /// Opens an operator session: a state write every core sees.
@@ -417,7 +455,10 @@ where
                 let mut g = sh.lock().unwrap();
                 g.peer_beats.push((at, role));
                 if v["resynced"] == true {
-                    g.peer_resynced_at = Some(at);
+                    g.peer_resynced = Some((at, v["resynced_to"].as_u64().unwrap_or(0)));
+                }
+                if let Some(seq) = v["store_seq"].as_u64() {
+                    g.peer_store_seq = g.peer_store_seq.max(seq);
                 }
             }
         });
@@ -441,13 +482,14 @@ where
                 tokio::time::interval(Duration::from_millis(crate::failover::HEARTBEAT_EVERY_MS));
             loop {
                 every.tick().await;
-                let (role, resynced) = {
+                let (role, resynced, to, seq) = {
                     let g = sh.lock().unwrap();
-                    (g.role, g.resynced)
+                    (g.role, g.resynced, g.resynced_to, g.store_seq)
                 };
                 if let Some(r) = role {
-                    let body =
-                        json!({"core": me, "role": r.as_str(), "resynced": resynced}).to_string();
+                    let body = json!({"core": me, "role": r.as_str(), "resynced": resynced,
+                                      "resynced_to": to, "store_seq": seq})
+                    .to_string();
                     let _ = client.publish(HEARTBEAT_SUBJECT, body.into()).await;
                 }
             }
@@ -648,7 +690,18 @@ where
                 .check_health_with(check_at, &cfg.core_id, lease_nodes)
                 .await;
             if let Some(c) = c {
-                if c.to == crate::degraded::Status::Degraded && fo.role() == Role::Active {
+                if c.to == crate::degraded::Status::Degraded
+                    && fo.role() == Role::Active
+                    && !fo.peer_alive(t())
+                {
+                    // The store is shared: with the other core not running, handing over
+                    // would only stop service. Stay active; the DEGRADED alert stands.
+                    emit(
+                        json!({"kind": "core_handover_held", "t_ms": t(), "core": cfg.core_id,
+                                "cause": format!("CORE_DEGRADED {}", c.cause.as_str()),
+                                "reason": "NO_OTHER_CORE"}),
+                    );
+                } else if c.to == crate::degraded::Status::Degraded && fo.role() == Role::Active {
                     emit(
                         json!({"kind": "core_failover_started", "t_ms": t(), "core": cfg.core_id,
                                 "cause": format!("CORE_DEGRADED {}", c.cause.as_str())}),
@@ -665,7 +718,17 @@ where
                 let mut g = sh.lock().unwrap();
                 (g.predicted_score, g.metrics.clone(), g.fail_over_now.take())
             };
-            if let Some(principal) = operator {
+            if let Some(principal) = operator.as_ref().filter(|_| !fo.peer_alive(t())) {
+                emit(audit(
+                    t(),
+                    &cfg.core_id,
+                    principal,
+                    "ATC_SHIFT_SUPERVISOR",
+                    nexus_security::access::Decision::Deny,
+                    &[],
+                    "FAIL_OVER_REFUSED NO_OTHER_CORE",
+                ));
+            } else if let Some(principal) = operator {
                 emit(audit(
                     t(),
                     &cfg.core_id,
@@ -749,6 +812,11 @@ where
                             &response,
                         ));
                         match decision {
+                            G::RecommendFailover if !fo.peer_alive(t()) => {
+                                emit(json!({"kind": "core_handover_held", "t_ms": t(),
+                                            "core": cfg.core_id, "cause": "PREDICTED_FAILURE",
+                                            "reason": "NO_OTHER_CORE"}));
+                            }
                             G::RecommendFailover => {
                                 emit(json!({"kind": "core_failover_started", "t_ms": t(),
                                             "core": cfg.core_id,
@@ -789,9 +857,32 @@ where
             sh.lock().unwrap().failback = None;
         }
 
-        // CORE-5: standing by, this core keeps its own copy of the store and says (in its
-        // heartbeat) when nothing is missing; only then is a failback to it accepted.
-        if fo.role() == Role::Standby {
+        // CORE-5: the active core keeps announcing the highest store sequence it knows.
+        if fo.role() == Role::Active {
+            if now.saturating_sub(last_range_check) >= STORE_SEQ_EVERY_MS {
+                last_range_check = now;
+                if let Ok((_, last)) = store.range(Duration::from_millis(100)).await {
+                    sh.lock().unwrap().note_store_seq(now, last);
+                }
+            } else {
+                // Keeps the history moving even without writes.
+                let mut g = sh.lock().unwrap();
+                let seq = g.store_seq;
+                g.note_store_seq(now, seq);
+            }
+        }
+
+        // CORE-5: standing by (and, after a failback, serving until it has caught up), this
+        // core keeps its own copy of the store. It is resynced when the copy has no gap up to
+        // the highest sequence it can see: the store's range, and what the active core
+        // announced. The range alone is not trusted: a store server that has just come back
+        // can answer from its own stale copy.
+        let copying = match fo.role() {
+            Role::Standby => true,
+            Role::Serving | Role::Active => resync_since.is_some() && !picture.reported(),
+            Role::HandingOver => false,
+        };
+        if copying {
             let since = *resync_since.get_or_insert_with(|| {
                 picture.start_resync();
                 t()
@@ -800,32 +891,44 @@ where
             if catching_up || now.saturating_sub(last_range_check) >= RESYNC_CHECK_MS {
                 last_range_check = now;
                 if let Ok((first, last)) = store.range(Duration::from_millis(100)).await {
+                    let target = last.max(sh.lock().unwrap().peer_store_seq);
                     let from = picture.next_seq(first);
-                    if from <= last {
+                    if from <= target {
                         store
                             .copy_into(
                                 &mut picture,
                                 from,
-                                last,
+                                target,
                                 crate::resync::COPY_PER_TICK,
                                 COPY_BUDGET,
                             )
                             .await;
                     }
-                    let missing = picture.missing(first, last);
-                    sh.lock().unwrap().resynced = missing == 0;
-                    if picture.resynced_now(first, last) {
+                    let missing = picture.missing(first, target);
+                    {
+                        let mut g = sh.lock().unwrap();
+                        g.resynced = missing == 0 && fo.role() == Role::Standby;
+                        if missing == 0 {
+                            g.resynced_to = target;
+                            g.note_store_seq(now, target);
+                        }
+                    }
+                    if picture.resynced_now(first, target) {
                         emit(
                             json!({"kind": "core_resynced", "t_ms": t(), "core": cfg.core_id,
                                     "copied_writes": picture.copied(), "missing_after": missing,
-                                    "records": picture.len(), "last_seq": last,
+                                    "records": picture.len(), "last_seq": target,
                                     "took_ms": t().saturating_sub(since)}),
                         );
                     }
                 }
             }
-        } else if resync_since.take().is_some() {
+        }
+        if fo.role() != Role::Standby {
             sh.lock().unwrap().resynced = false;
+            if fo.role() == Role::Active && (picture.reported() || resync_since.is_none()) {
+                resync_since = None;
+            }
         }
 
         // Writes: only the lease holder, in order, each until confirmed.
@@ -833,10 +936,12 @@ where
             let next = sh.lock().unwrap().queue.front().cloned();
             let Some(p) = next else { break };
             match store.write(&p.kind, &p.key, &p.id, p.payload.clone()).await {
-                Ok(_) => {
+                Ok(w) => {
                     let mut s = sh.lock().unwrap();
                     s.queue.pop_front();
                     s.acked.push(p.id);
+                    let at = now_ms(origin);
+                    s.note_store_seq(at, w.seq);
                 }
                 Err(crate::WriteError::BadName(why)) => {
                     sh.lock().unwrap().queue.pop_front();

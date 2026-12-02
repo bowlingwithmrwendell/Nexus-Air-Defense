@@ -1,6 +1,6 @@
 # Sprint 7 — Planning, Review and Retrospective
 
-**Sprint:** 7 (from tested system to live operation) · **Dates:** Nov 29 – Dec 12, 2026 (Sprint 6 closed early, Nov 29) · **Status:** CLOSED EARLY on Dec 2 when the Product Owner merges this review · 48 of 48 committed, plus 85 built ahead of plan
+**Sprint:** 7 (from tested system to live operation) · **Dates:** Nov 29 – Dec 12, 2026 (Sprint 6 closed early, Nov 29) · **Status:** CLOSED EARLY on Dec 2 when the Product Owner merges this review · 48 of 48 committed, plus 76 built ahead of plan
 **Product Owner / Scrum Master:** Wendell Killette · **Board:** Nexus Air Defense — Delivery · **Planned:** Nov 29, 2026
 
 ## Sprint goal
@@ -127,7 +127,7 @@ On Nov 29 the backlog holds one sprint: Sprint 7, 48 points. **Sprint 8 refineme
 | G-5 (#56) | `crates/model-governance` and the model card template, lifecycle and failover rule | 5 | #326 |
 | SP-3 (#316) | Predictive model spike: methods, synthetic data plan, air-gapped running, G-5 applied; decisions approved Nov 29 (#328) | 3 | #328 |
 
-### Built ahead of plan (85 points)
+### Built ahead of plan (76 points)
 
 With the committed work done by day 3, the team carried on into the refined Sprint 8–10 backlog (#330). Under the Product Owner's rule of Dec 2, each story is recorded in the sprint it was **delivered**, with the sprint it was **planned** for noted on its card.
 
@@ -148,7 +148,7 @@ With the committed work done by day 3, the team carried on into the refined Spri
 | CORE-3 Failover in ≤ 5 s, no outage at the screen (#364) | Sprint 10 | 8 | #344 |
 | CORE-4 Corroborated predictive failover (#365) | Sprint 10 | 5 | #348 |
 | G-6 NIST AI RMF and DoD mapping (#57, slack since Sprint 6) | Sprint 9 | 3 | #332 |
-| **Total** | | **85** | |
+| **Total** | | **76** | |
 
 CORE-4's result on real cores: a corroborated score of 0.86 failed over 30.06 s after the first evaluation, and core B served 131 ms later. An uncorroborated 0.9 held for 45 s gave no failover and exactly one Caution with "Fail over now".
 
@@ -163,23 +163,23 @@ CORE-4's result on real cores: a corroborated score of 0.86 failed over 30.06 s 
 | 4 | 46 | 100% |
 | 5 | 49 | 100% |
 | 6 | 51 | 100% |
-| **7** | **48 committed + 85 built ahead = 133** | **100% (48 of 48)** |
+| **7** | **48 committed + 76 built ahead = 124** | **100% (48 of 48)** |
 
 ```mermaid
 xychart-beta
     title "Points completed per sprint (Dev + Test basis)"
     x-axis ["Sprint 0", "Sprint 1", "Sprint 2", "Sprint 3", "Sprint 4", "Sprint 5", "Sprint 6", "Sprint 7"]
     y-axis "Points" 0 --> 140
-    bar [36, 31, 31, 55, 46, 49, 51, 133]
+    bar [36, 31, 31, 55, 46, 49, 51, 124]
 ```
 
-**Planning velocity stays at the committed figures.** The 85 points built ahead were refined and sized before work started, but they were not committed at planning. Averaging 133 in would plan Sprint 8 at about 54 points from one unusual sprint. The planning average uses Sprints 0–6 plus Sprint 7's committed 48: **43.4**.
+**Planning velocity stays at the committed figures.** The 76 points built ahead were refined and sized before work started, but they were not committed at planning. Averaging 124 in would plan Sprint 8 at about 53 points from one unusual sprint. The planning average uses Sprints 0–6 plus Sprint 7's committed 48: **43.4**.
 
 ### Measures
 
 | Measure | Value |
 |---|---|
-| Points committed / completed | 48 / 48 (plus 85 built ahead) |
+| Points committed / completed | 48 / 48 (plus 76 built ahead) |
 | Stories completed | 9 of 9 committed, plus 15 built ahead |
 | Task sub-issues closed | 18 (#295–#319, Sprint 7 stories); 4 were left open after their stories closed and were closed on Dec 2 |
 | Pull requests merged | 28 between Nov 29 and Dec 2 (#320–#348), including planning, refinement and 2 CI fixes |
@@ -219,7 +219,7 @@ xychart-beta
 
 | Observation | Effect | Action |
 |---|---|---|
-| 15 stories were built from the refinement document before they had story cards | The board showed nothing for 85 points of work until Dec 2 | Create the story card, with its sprint, before a branch opens, even when building ahead |
+| 15 stories were built from the refinement document before they had story cards | The board showed nothing for 76 points of work until Dec 2 | Create the story card, with its sprint, before a branch opens, even when building ahead |
 | Delivery outran refinement: about 98 ready points fell to 10 in three days | Sprint 8 had no plan until this review | Refine again as soon as the ready backlog falls below two sprints, not only at the midpoint. Built-ahead work counts against the buffer |
 | Four tasks stayed open after their stories closed | "In Development" showed work that was finished | Close tasks with their story; the Sprint 1 item on automating parent status still applies |
 | Team labels were dealt in turn by story count | Sprint 7 dev load ran from 9 points (Shawm) to 19 (Ashok) | Assign by points from Sprint 8 |

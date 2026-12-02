@@ -1323,6 +1323,17 @@ async fn a_failback_waits_for_the_primary_to_resync_then_hands_back_in_order() {
     .await;
     assert!(refused.is_some(), "refusal audited: {b_events:?}");
 
+    // A's store server has been gone more than 5 s: B's degraded rule fires, and with no
+    // other core running B stays active (CORE-5 fix). Waiting for it here keeps the rule
+    // from firing at a random later point (then it would hand over to A, which is running).
+    let held = collect_until(&b, &mut b_events, Duration::from_secs(15), |e| {
+        e["kind"] == "core_handover_held"
+    })
+    .await
+    .unwrap_or_else(|| panic!("degraded rule never held: {b_events:?}"));
+    assert_eq!(held["reason"], "NO_OTHER_CORE");
+    assert_eq!(b.role(), Some(Role::Active), "B stays active");
+
     // A's site returns. A stands by (B holds the lease) and copies the store.
     c.up(0);
     let mut a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
@@ -1373,7 +1384,11 @@ async fn a_failback_waits_for_the_primary_to_resync_then_hands_back_in_order() {
     while !b.peer_resynced() {
         assert!(
             Instant::now() < deadline,
-            "B never heard A was resynced again"
+            "B never heard A was resynced again: A {:?} resynced={}, B {:?}, A events {:?}",
+            a.role(),
+            a.resynced(),
+            b.role(),
+            a.drain_events()
         );
         k += 1;
         b.write("track", "T2", &format!("c{k:04}"), b"{}".to_vec())

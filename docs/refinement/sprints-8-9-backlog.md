@@ -1,6 +1,6 @@
 # Backlog refinement — Sprints 8 and 9: no blind spots, operator control, hardening
 
-**Status:** proposed for the Product Owner (Dec 2, 2026). Tasks are created only at Sprint 8 Planning, for Sprint 8 stories.
+**Status:** approved by the Product Owner, Dec 2, 2026: all seven questions as recommended; Sprint 8 runs Dec 2 – 15 and Sprint 9 Dec 16 – 29 (see `docs/sprints/sprint-8.md`).
 **Why now:** Sprint 7 delivered its 48 committed points and 76 more from the Sprint 8–10 plan (#330) by Dec 2. The ready backlog fell to 10 points (CORE-5, CORE-6) against the two-sprint rule. The Product Owner asked on Dec 2 to refine, close Sprint 7 and start Sprint 8 as soon as possible.
 **Sources:** `Architecture.MD`, the test catalog (`test-harness/catalog/test_catalog.yaml`), and items deferred in earlier refinements (`sprints-5-6-backlog.md`: "read-only and card + co-sign screens, declutter filters and the NO COVERAGE display come in the next console refinement").
 

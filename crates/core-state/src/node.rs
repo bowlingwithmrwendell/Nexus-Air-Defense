@@ -39,6 +39,13 @@ pub const METRIC_ALARMS: [(&str, f64); 2] = [
     ("memory_utilization_pct", 90.0),
 ];
 
+/// CORE-5: a failback is accepted only if the primary said it was resynced this recently.
+pub const RESYNC_FRESH_MS: u64 = 500;
+/// CORE-5: time a standing-by core spends copying the store per tick, at most.
+pub const COPY_BUDGET: Duration = Duration::from_millis(60);
+/// CORE-5: once its copy is complete, a standby checks the store for new records this often.
+pub const RESYNC_CHECK_MS: u64 = 200;
+
 /// One core's settings.
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -74,6 +81,15 @@ struct Shared {
     predicted_score: Option<f64>,
     metrics: std::collections::BTreeMap<String, f64>,
     fail_over_now: Option<String>,
+    /// CORE-5: who this core is, whether it is the primary, whether its standby copy of the
+    /// store is complete, when the other core last said it was resynced, and an accepted
+    /// failback (principal) for the loop to carry out.
+    core_id: String,
+    primary: bool,
+    resynced: bool,
+    peer_resynced_at: Option<u64>,
+    failback: Option<String>,
+    origin: f64,
     /// The pair is ready: this core is active, or it has seen the other core holding the
     /// lease (its start-up grace is over).
     ready: bool,
@@ -103,7 +119,12 @@ impl Node {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<async_nats::Client, String>>,
     {
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let shared = Arc::new(Mutex::new(Shared {
+            core_id: cfg.core_id.clone(),
+            primary: cfg.primary,
+            origin: cfg.clock_origin_unix_ms,
+            ..Shared::default()
+        }));
         let sh = shared.clone();
         let origin = cfg.clock_origin_unix_ms;
         let thread = std::thread::spawn(move || {
@@ -229,6 +250,77 @@ impl Node {
         self.shared.lock().unwrap().fail_over_now = Some(principal.into());
     }
 
+    /// CORE-5: controlled failback (TC-4.3-08), asked of the active core by `principal`.
+    /// Accepted only when this core is active, is not the primary, and the primary has said
+    /// within [`RESYNC_FRESH_MS`] that its copy of the store is complete; then the loop hands
+    /// over to it (no outage: this core serves until the primary does). Either way the
+    /// decision is audited. `Err` gives the refusal reason.
+    pub fn failback(&self, principal: &str) -> Result<(), String> {
+        let mut g = self.shared.lock().unwrap();
+        let now = now_ms(g.origin);
+        let refused = if g.role != Some(Role::Active) {
+            Some("NOT_ACTIVE")
+        } else if g.primary {
+            Some("ALREADY_ON_PRIMARY")
+        } else if !g
+            .peer_resynced_at
+            .is_some_and(|at| now.saturating_sub(at) <= RESYNC_FRESH_MS)
+        {
+            // Same rule as `peer_resynced` (that takes the lock itself).
+            Some("PRIMARY_NOT_RESYNCED")
+        } else if g.failback.is_some() {
+            Some("FAILBACK_IN_PROGRESS")
+        } else {
+            None
+        };
+        let (decision, response) = match refused {
+            Some(why) => (
+                nexus_security::access::Decision::Deny,
+                format!("FAILBACK_REFUSED {why}"),
+            ),
+            None => (
+                nexus_security::access::Decision::Allow,
+                "CONTROLLED_FAILBACK".to_string(),
+            ),
+        };
+        let core = g.core_id.clone();
+        g.events.push(audit(
+            now,
+            &core,
+            principal,
+            "ATC_SHIFT_SUPERVISOR",
+            decision,
+            &[],
+            &response,
+        ));
+        match refused {
+            Some(why) => {
+                g.events
+                    .push(json!({"kind": "core_failback_refused", "t_ms": now,
+                                     "core": core, "reason": why, "by": principal}));
+                Err(why.into())
+            }
+            None => {
+                g.failback = Some(principal.into());
+                Ok(())
+            }
+        }
+    }
+
+    /// CORE-5: true while this standing-by core's copy of the store is complete.
+    pub fn resynced(&self) -> bool {
+        self.shared.lock().unwrap().resynced
+    }
+
+    /// CORE-5: true if the other core said within [`RESYNC_FRESH_MS`] that its copy is
+    /// complete: what the operator's "ready for failback" indication shows.
+    pub fn peer_resynced(&self) -> bool {
+        let g = self.shared.lock().unwrap();
+        let now = now_ms(g.origin);
+        g.peer_resynced_at
+            .is_some_and(|at| now.saturating_sub(at) <= RESYNC_FRESH_MS)
+    }
+
     /// Opens an operator session: a state write every core sees.
     pub fn open_session(&self, token: &str, operator: &str) -> Result<(), String> {
         let body = json!({"operator": operator}).to_string().into_bytes();
@@ -321,7 +413,12 @@ where
                     Some("HANDING_OVER") => Role::HandingOver,
                     _ => Role::Standby,
                 };
-                sh.lock().unwrap().peer_beats.push((now_ms(origin), role));
+                let at = now_ms(origin);
+                let mut g = sh.lock().unwrap();
+                g.peer_beats.push((at, role));
+                if v["resynced"] == true {
+                    g.peer_resynced_at = Some(at);
+                }
             }
         });
     }
@@ -344,9 +441,13 @@ where
                 tokio::time::interval(Duration::from_millis(crate::failover::HEARTBEAT_EVERY_MS));
             loop {
                 every.tick().await;
-                let role = sh.lock().unwrap().role;
+                let (role, resynced) = {
+                    let g = sh.lock().unwrap();
+                    (g.role, g.resynced)
+                };
                 if let Some(r) = role {
-                    let body = json!({"core": me, "role": r.as_str()}).to_string();
+                    let body =
+                        json!({"core": me, "role": r.as_str(), "resynced": resynced}).to_string();
                     let _ = client.publish(HEARTBEAT_SUBJECT, body.into()).await;
                 }
             }
@@ -404,6 +505,10 @@ where
     );
     let mut last_prediction = 0u64;
     let mut caution_raised = false;
+    // CORE-5: the standby's copy of the store, and when this standby period's resync began.
+    let mut picture = crate::resync::Picture::default();
+    let mut resync_since: Option<u64> = None;
+    let mut last_range_check = 0u64;
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -666,6 +771,61 @@ where
                     }
                 }
             }
+        }
+
+        // CORE-5: an accepted failback (checked when it was asked): hand over to the primary,
+        // the same orderly handover as "Fail over now", serving until the primary serves.
+        if fo.role() == Role::Active {
+            let by = sh.lock().unwrap().failback.take();
+            if let Some(principal) = by {
+                emit(
+                    json!({"kind": "core_failover_started", "t_ms": t(), "core": cfg.core_id,
+                            "cause": "CONTROLLED_FAILBACK", "to": cfg.peer_id, "by": principal}),
+                );
+                let acts = fo.on(Event::SelfDegraded { at_ms: t() });
+                apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
+            }
+        } else {
+            sh.lock().unwrap().failback = None;
+        }
+
+        // CORE-5: standing by, this core keeps its own copy of the store and says (in its
+        // heartbeat) when nothing is missing; only then is a failback to it accepted.
+        if fo.role() == Role::Standby {
+            let since = *resync_since.get_or_insert_with(|| {
+                picture.start_resync();
+                t()
+            });
+            let catching_up = !picture.reported();
+            if catching_up || now.saturating_sub(last_range_check) >= RESYNC_CHECK_MS {
+                last_range_check = now;
+                if let Ok((first, last)) = store.range(Duration::from_millis(100)).await {
+                    let from = picture.next_seq(first);
+                    if from <= last {
+                        store
+                            .copy_into(
+                                &mut picture,
+                                from,
+                                last,
+                                crate::resync::COPY_PER_TICK,
+                                COPY_BUDGET,
+                            )
+                            .await;
+                    }
+                    let missing = picture.missing(first, last);
+                    sh.lock().unwrap().resynced = missing == 0;
+                    if picture.resynced_now(first, last) {
+                        emit(
+                            json!({"kind": "core_resynced", "t_ms": t(), "core": cfg.core_id,
+                                    "copied_writes": picture.copied(), "missing_after": missing,
+                                    "records": picture.len(), "last_seq": last,
+                                    "took_ms": t().saturating_sub(since)}),
+                        );
+                    }
+                }
+            }
+        } else if resync_since.take().is_some() {
+            sh.lock().unwrap().resynced = false;
         }
 
         // Writes: only the lease holder, in order, each until confirmed.

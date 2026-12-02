@@ -88,6 +88,7 @@ fn run_harness() -> ExitCode {
                 "health_forecast",
                 "core_failover",
                 "predictive_failover",
+                "controlled_failback",
             ]
         }
         fn handle(&mut self, op: &str, req: &Value) -> Option<Result<Value, String>> {
@@ -321,6 +322,18 @@ fn run_harness() -> ExitCode {
                         n.fail_over_now(text("principal"));
                         Ok(json!({}))
                     }
+                    None => Err("failover not started".into()),
+                },
+                "core_failback" => match &self.failover {
+                    Some(n) => Ok(match n.failback(text("principal")) {
+                        Ok(()) => json!({"accepted": true}),
+                        Err(why) => json!({"accepted": false, "reason": why}),
+                    }),
+                    None => Err("failover not started".into()),
+                },
+                "core_resynced" => match &self.failover {
+                    Some(n) => Ok(json!({"resynced": n.resynced(),
+                                          "peer_resynced": n.peer_resynced()})),
                     None => Err("failover not started".into()),
                 },
                 "session_valid" => match &self.failover {

@@ -1326,11 +1326,18 @@ async fn a_failback_waits_for_the_primary_to_resync_then_hands_back_in_order() {
     // A's store server has been gone more than 5 s: B's degraded rule fires, and with no
     // other core running B stays active (CORE-5 fix). Waiting for it here keeps the rule
     // from firing at a random later point (then it would hand over to A, which is running).
-    let held = collect_until(&b, &mut b_events, Duration::from_secs(15), |e| {
-        e["kind"] == "core_handover_held"
-    })
-    .await
-    .unwrap_or_else(|| panic!("degraded rule never held: {b_events:?}"));
+    let already = b_events
+        .iter()
+        .find(|e| e["kind"] == "core_handover_held")
+        .cloned();
+    let held = match already {
+        Some(e) => e,
+        None => collect_until(&b, &mut b_events, Duration::from_secs(15), |e| {
+            e["kind"] == "core_handover_held"
+        })
+        .await
+        .unwrap_or_else(|| panic!("degraded rule never held: {b_events:?}")),
+    };
     assert_eq!(held["reason"], "NO_OTHER_CORE");
     assert_eq!(b.role(), Some(Role::Active), "B stays active");
 

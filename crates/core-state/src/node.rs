@@ -1027,3 +1027,47 @@ fn audit(
     );
     json!({"kind": "audit", "t_ms": t_ms, "payload": payload})
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active_with_history(points: &[(u64, u64)]) -> Shared {
+        let mut g = Shared::default();
+        for (t, seq) in points {
+            g.note_store_seq(*t, *seq);
+        }
+        g
+    }
+
+    #[test]
+    fn ready_needs_a_fresh_word_from_the_primary() {
+        let mut g = active_with_history(&[(0, 10), (1_000, 10)]);
+        assert!(!g.peer_ready(1_000), "never heard");
+        g.peer_resynced = Some((500, 10));
+        assert!(g.peer_ready(1_000), "said 500 ms ago");
+        assert!(!g.peer_ready(1_001), "501 ms ago is stale");
+    }
+
+    #[test]
+    fn ready_needs_the_copy_to_reach_what_this_core_knew_500_ms_ago() {
+        // Writes flowing: 10 at t=0, 20 at t=600, 30 at t=1000.
+        let mut g = active_with_history(&[(0, 10), (600, 20), (1_000, 30)]);
+        g.peer_resynced = Some((1_000, 19));
+        assert!(!g.peer_ready(1_100), "at 600 this core knew 20");
+        g.peer_resynced = Some((1_000, 20));
+        assert!(g.peer_ready(1_100), "a copy one heartbeat behind is fine");
+        // At 1000 the value from 0 ms (10) is the newest one at least 500 ms old.
+        g.peer_resynced = Some((1_000, 10));
+        assert!(g.peer_ready(1_000));
+    }
+
+    #[test]
+    fn without_history_old_enough_the_current_sequence_is_needed() {
+        let mut g = active_with_history(&[(1_000, 30)]);
+        g.peer_resynced = Some((1_000, 29));
+        assert!(!g.peer_ready(1_200));
+        g.peer_resynced = Some((1_000, 30));
+        assert!(g.peer_ready(1_200));
+    }
+}

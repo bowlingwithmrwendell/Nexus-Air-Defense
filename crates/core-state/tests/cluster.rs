@@ -1259,3 +1259,134 @@ async fn an_uncorroborated_prediction_waits_for_the_operator() {
         && e["payload"]["automated_response_taken"] == "OPERATOR_FAIL_OVER_NOW"));
     wait_roles(&a, &b, Role::Standby, Role::Active, Duration::from_secs(10)).await;
 }
+
+/// CORE-5 TC-4.3-08: core A's site goes dark, core B takes over and keeps writing. A
+/// failback asked before A is back is refused (audited). A returns, stands by, copies the
+/// store and reports nothing missing; only then is the failback accepted, and A serves
+/// after its resync, with no acknowledged write lost. A failback asked of the primary
+/// itself is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failback_waits_for_the_primary_to_resync_then_hands_back_in_order() {
+    use nexus_core_state::failover::Role;
+    let Some(bin) = server_binary() else { return };
+    let mut c = Cluster::start(bin);
+    let (mut s, _) = open(&c).await;
+    let origin = origin_now();
+    let mut a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    let b = start_node(&c, "CORE-B", "CORE-A", false, 1, origin);
+    wait_roles(&a, &b, Role::Active, Role::Standby, Duration::from_secs(20)).await;
+    assert_eq!(
+        a.failback("sup.okafor"),
+        Err("ALREADY_ON_PRIMARY".into()),
+        "already on the primary"
+    );
+    for i in 0..20 {
+        a.write("track", "T1", &format!("a{i:03}"), b"{}".to_vec())
+            .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while a.pending() > 0 {
+        assert!(Instant::now() < deadline, "A's writes not confirmed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut acked = a.acked();
+
+    // A's site goes dark; B takes over.
+    a.stop();
+    c.down(0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while b.role() != Some(Role::Active) {
+        assert!(Instant::now() < deadline, "B never took the lease");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for i in 0..300 {
+        b.write("track", "T1", &format!("b{i:03}"), b"{}".to_vec())
+            .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while b.pending() > 0 {
+        assert!(Instant::now() < deadline, "B's writes not confirmed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut b_events = Vec::new();
+    assert_eq!(
+        b.failback("sup.okafor"),
+        Err("PRIMARY_NOT_RESYNCED".into()),
+        "failback before A is back"
+    );
+    let refused = collect_until(&b, &mut b_events, Duration::from_secs(1), |e| {
+        e["kind"] == "audit"
+            && e["payload"]["automated_response_taken"]
+                .as_str()
+                .is_some_and(|r| r.contains("FAILBACK_REFUSED"))
+    })
+    .await;
+    assert!(refused.is_some(), "refusal audited: {b_events:?}");
+
+    // A's site returns. A stands by (B holds the lease) and copies the store.
+    c.up(0);
+    let a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    let mut a_events = Vec::new();
+    let resynced = collect_until(&a, &mut a_events, Duration::from_secs(40), |e| {
+        e["kind"] == "core_resynced"
+    })
+    .await
+    .unwrap_or_else(|| panic!("A never resynced: {a_events:?}"));
+    assert_eq!(a.role(), Some(Role::Standby), "A stands by while it copies");
+    assert_eq!(resynced["missing_after"], 0);
+    assert!(
+        resynced["copied_writes"].as_u64().unwrap() >= 320,
+        "copied everything: {resynced}"
+    );
+    eprintln!(
+        "CORE5_RESYNC copied={} took_ms={}",
+        resynced["copied_writes"], resynced["took_ms"]
+    );
+    // B hears that A is ready; the failback is then accepted.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !b.peer_resynced() {
+        assert!(Instant::now() < deadline, "B never heard A was resynced");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let asked = a.now_ms();
+    assert_eq!(b.failback("sup.okafor"), Ok(()));
+    let started = collect_until(&b, &mut b_events, Duration::from_secs(2), |e| {
+        e["kind"] == "core_failover_started"
+    })
+    .await
+    .expect("B started the failback");
+    assert_eq!(started["cause"], "CONTROLLED_FAILBACK");
+    assert_eq!(started["by"], "sup.okafor");
+    let served = collect_until(&a, &mut a_events, Duration::from_secs(10), |e| {
+        e["kind"] == "core_failover_complete"
+    })
+    .await
+    .unwrap_or_else(|| panic!("A never served again: {a_events:?}"));
+    let served_at = served["t_ms"].as_u64().unwrap();
+    assert!(
+        served_at > resynced["t_ms"].as_u64().unwrap(),
+        "traffic moved only after the resync"
+    );
+    eprintln!("CORE5_FAILBACK_MS {}", served_at - asked);
+    wait_roles(&a, &b, Role::Active, Role::Standby, Duration::from_secs(20)).await;
+    assert!(
+        b_events.iter().any(|e| e["kind"] == "audit"
+            && e["payload"]["automated_response_taken"] == "CONTROLLED_FAILBACK"),
+        "acceptance audited"
+    );
+    // A writes again; nothing acknowledged by either core is lost.
+    a.write("track", "T1", "a-after", b"{}".to_vec()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while a.pending() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "A's write after failback not confirmed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    acked.extend(b.acked());
+    acked.extend(a.acked());
+    let stored: BTreeSet<String> = ids(&s.read_all().await.unwrap()).into_iter().collect();
+    let lost: Vec<&String> = acked.iter().filter(|x| !stored.contains(*x)).collect();
+    assert!(lost.is_empty(), "acknowledged but lost: {lost:?}");
+}

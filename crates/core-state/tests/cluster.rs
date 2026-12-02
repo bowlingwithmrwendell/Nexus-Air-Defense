@@ -1351,6 +1351,13 @@ async fn a_failback_waits_for_the_primary_to_resync_then_hands_back_in_order() {
     // A goes down again before anyone asks: "ready" goes stale within 500 ms, and a
     // failback is refused, never handed to a core that is not there.
     a.stop();
+    // B's degraded rule (A's store server was lost for more than 5 s) may just have handed
+    // over to A, which was running then: B takes the lease back once A is silent.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while b.role() != Some(Role::Active) {
+        assert!(Instant::now() < deadline, "B never became active again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert!(!b.peer_resynced(), "stale readiness still counted");
     assert_eq!(

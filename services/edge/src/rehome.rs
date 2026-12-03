@@ -1,0 +1,601 @@
+//! RH-1 (#372; blueprint 4.5, TC-G-10): re-home a lost site's sensors to this edge.
+//!
+//! ```text
+//!  site host (primary or standby) ── beacon, 50 ms, HMAC (key store) ──► neighbour   [`beacon_start`]
+//!  neighbour [`watch_start`]: the site's signed configuration verified, this node in its list
+//!     both hosts gone (3 missed beacons each, or stood down) ─► site_edges_lost
+//!     rank 1 at once, rank 2 after the hold-off ─► claim the site's feed route (first wins)
+//!     won: the signed sensors registered and bound to their signed sources (LF-1 listener)
+//!          ─► sensors_rehomed (site, neighbor, at_ms) · security.audit.v1 · P1
+//!     lost the race: rehome_stood_back, nothing bound
+//! ```
+//!
+//! The sensors' secondary feed path and the route are simulated in the harness (as N-7's
+//! virtual IP); the decision logic is `nexus-rehome`. Settings come in the request; the key
+//! store settings and PIN from the environment, never the channel.
+
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use nexus_keystore::{KeyStore, SecretKey, SecretKind};
+use nexus_rehome::{
+    take_at_ms, FeedRoute, Kind, RouteError, SiteConfig, SiteLost, SiteWatch, P1_AUDIENCE,
+};
+use nexus_security::access::{audit_event, Decision, LoginRequest};
+use nexus_standby::{DetectorConfig, Heartbeat, Mac};
+use serde_json::{json, Value};
+
+use crate::cluster;
+use crate::link;
+
+/// A refused beacon raises at most one event a minute (every one is counted).
+const REFUSED_EVENT_EVERY_MS: u64 = 60_000;
+
+/// The beacon key's label in the key store: one per site, shared by the site's hosts and its
+/// signed neighbours (key ceremony, ADR-008).
+pub fn key_label(site: &str) -> String {
+    format!("nad-site-{site}-nbr-hmac")
+}
+
+struct StoreMac {
+    store: Mutex<KeyStore>,
+    key: SecretKey,
+}
+
+impl Mac for StoreMac {
+    fn tag(&self, m: &[u8]) -> Result<Vec<u8>, String> {
+        let s = self.store.lock().map_err(|_| "key store lock poisoned")?;
+        s.hmac_sha384(&self.key, m).map_err(|e| e.to_string())
+    }
+    fn check(&self, m: &[u8], t: &[u8]) -> Result<bool, String> {
+        let s = self.store.lock().map_err(|_| "key store lock poisoned")?;
+        s.hmac_sha384_verify(&self.key, m, t)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// The beacon's tags, in the key store the site host's N+1 pair already holds open.
+struct SharedMac {
+    store: Arc<cluster::StoreMac>,
+    key: SecretKey,
+}
+
+impl Mac for SharedMac {
+    fn tag(&self, m: &[u8]) -> Result<Vec<u8>, String> {
+        let s = self
+            .store
+            .store
+            .lock()
+            .map_err(|_| "key store lock poisoned")?;
+        s.hmac_sha384(&self.key, m).map_err(|e| e.to_string())
+    }
+    fn check(&self, m: &[u8], t: &[u8]) -> Result<bool, String> {
+        let s = self
+            .store
+            .store
+            .lock()
+            .map_err(|_| "key store lock poisoned")?;
+        s.hmac_sha384_verify(&self.key, m, t)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn s_of(req: &Value, k: &str) -> Result<String, String> {
+    req.get(k)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("{k} is required"))
+}
+
+fn label_of(req: &Value, site: &str) -> String {
+    req.get("key_label")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| key_label(site), str::to_string)
+}
+
+/// Opens the key store and the beacon key. `generate` (CI) makes it only if it is missing.
+fn open_mac(
+    shared: &Arc<Mutex<link::Shared>>,
+    label: &str,
+    generate: bool,
+) -> Result<StoreMac, String> {
+    use nexus_keystore::{pin_from_env, KeyStoreConfig};
+    let kcfg = KeyStoreConfig::from_env().map_err(|e| e.to_string())?;
+    let pin = pin_from_env("SOFTHSM_USER_PIN").map_err(|e| e.to_string())?;
+    let sh = shared.clone();
+    let store = KeyStore::open(&kcfg, &pin, link::NODE_ID, &mut |event| {
+        let mut s = sh.lock().unwrap();
+        let t = link::now_ms(&s);
+        link::audit(&mut s, t, event);
+    })
+    .map_err(|e| e.to_string())?;
+    let key = match store.secret_key(label, SecretKind::Hmac) {
+        Err(nexus_keystore::KeyStoreError::KeyNotFound(_)) if generate => {
+            store.generate_secret_key(label, SecretKind::Hmac)
+        }
+        other => other,
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(StoreMac {
+        store: Mutex::new(store),
+        key,
+    })
+}
+
+/// Harness only: makes (`"action": "generate"`) or destroys (`"destroy"`) a beacon key made for
+/// one test run. The token is shared, so the key is made before any host opens it and destroyed
+/// after; in the field it comes from the key ceremony.
+pub fn key_op(shared: &Arc<Mutex<link::Shared>>, req: &Value) -> Result<Value, String> {
+    let label = s_of(req, "key_label")?;
+    let action = s_of(req, "action")?;
+    let m = open_mac(shared, &label, action == "generate")?;
+    match action.as_str() {
+        "generate" => Ok(json!({"key_label": label})),
+        "destroy" => {
+            let store = m
+                .store
+                .into_inner()
+                .map_err(|_| "key store lock poisoned")?;
+            store.destroy_secret(m.key).map_err(|e| e.to_string())?;
+            Ok(json!({"destroyed": label}))
+        }
+        a => Err(format!("action must be generate or destroy, not {a}")),
+    }
+}
+
+fn rehome_audit(
+    s: &mut link::Shared,
+    t: u64,
+    node: &str,
+    site: &str,
+    decision: Decision,
+    indicators: &[&str],
+    response: &str,
+) {
+    let actor = LoginRequest {
+        principal: "svc:edge-rehome".into(),
+        role: "SERVICE".into(),
+        local: true,
+        device_fingerprint: node.into(),
+        source_ip: "site-local".into(),
+    };
+    let ev = audit_event(
+        &actor,
+        "EDGE_SENSORS_REHOME",
+        &format!("site/{site}/feeds"),
+        decision,
+        indicators,
+        response,
+        SystemTime::now(),
+    );
+    link::audit(s, t, ev);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Site side: the beacon
+// ---------------------------------------------------------------------------------------------
+
+/// The beacon a site host sends its neighbours while it runs.
+pub struct Beacon {
+    stop: Arc<AtomicBool>,
+}
+
+impl Beacon {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Starts this site host's beacon to its neighbours. It says the host can serve the site only
+/// while it is the primary or the standby with a good attestation; a host that stood down, was
+/// deposed or fenced says it cannot.
+pub fn beacon_start(
+    cluster: &cluster::Cluster,
+    started: Instant,
+    req: &Value,
+) -> Result<Beacon, String> {
+    let site = s_of(req, "site")?;
+    let to: Vec<SocketAddr> = req
+        .get("ports")
+        .and_then(Value::as_array)
+        .ok_or("ports is required")?
+        .iter()
+        .map(|p| {
+            p.as_u64()
+                .filter(|p| (1..=65_535).contains(p))
+                .map(|p| SocketAddr::from(([127, 0, 0, 1], p as u16)))
+                .ok_or_else(|| "ports: each must be 1-65535".to_string())
+        })
+        .collect::<Result<_, _>>()?;
+    let interval = req
+        .get("interval_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(DetectorConfig::BLUEPRINT.interval_ms)
+        .max(1);
+    // The site host's key store is already open for N-7: the beacon key is looked up there.
+    let mac = {
+        let label = label_of(req, &site);
+        let store = cluster
+            .mac
+            .store
+            .lock()
+            .map_err(|_| "key store lock poisoned")?;
+        let key = store
+            .secret_key(&label, SecretKind::Hmac)
+            .map_err(|e| e.to_string())?;
+        SharedMac {
+            store: cluster.mac.clone(),
+            key,
+        }
+    };
+    let sock = UdpSocket::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
+    let state = cluster.state.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    std::thread::spawn(move || {
+        let mut seq = 0u64;
+        let mut next = Instant::now();
+        while !flag.load(Ordering::Relaxed) {
+            let (node, serving) = {
+                let st = state.lock().unwrap();
+                let serving = matches!(st.role, cluster::Role::Primary | cluster::Role::Standby)
+                    && st.attestation_ok;
+                (st.node.clone(), serving)
+            };
+            seq += 1;
+            let hb = Heartbeat {
+                node,
+                seq,
+                sent_ms: started.elapsed().as_millis() as u64,
+                attestation_ok: serving,
+                rep_seq: 0,
+            };
+            if let Ok(wire) = hb.encode(&mac) {
+                for a in &to {
+                    let _ = sock.send_to(&wire, a);
+                }
+            }
+            next += Duration::from_millis(interval);
+            if let Some(d) = next.checked_duration_since(Instant::now()) {
+                std::thread::sleep(d);
+            } else {
+                next = Instant::now();
+            }
+        }
+    });
+    Ok(Beacon { stop })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Neighbour side: watch the site, and take its feeds
+// ---------------------------------------------------------------------------------------------
+
+/// This edge's watch on one site, once `watch_start` has run.
+pub struct Watch {
+    pub node: String,
+    pub cfg: SiteConfig,
+    pub rank: usize,
+    pub port: u16,
+    route: FeedRoute,
+    pub status: Arc<Mutex<Value>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Watch {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn status_json(&self) -> Value {
+        let mut v = self.status.lock().unwrap().clone();
+        v["node"] = json!(self.node);
+        v["site"] = json!(self.cfg.site_id);
+        v["rank"] = json!(self.rank);
+        v["beacon_port"] = json!(self.port);
+        v["neighbours"] = json!(self.cfg.neighbours);
+        v["route_owner"] = json!(self.route.owner().ok().flatten());
+        v
+    }
+}
+
+fn refuse(
+    shared: &Arc<Mutex<link::Shared>>,
+    node: &str,
+    site: &str,
+    code: &str,
+    why: &str,
+) -> String {
+    let mut s = shared.lock().unwrap();
+    let t = link::now_ms(&s);
+    s.events.push(
+        json!({"kind": "rehome_refused", "t_ms": t, "node": node, "site": site,
+        "reason": code, "detail": why}),
+    );
+    rehome_audit(
+        &mut s,
+        t,
+        node,
+        site,
+        Decision::Deny,
+        &[code],
+        &format!("{node} will never take {site}'s feeds: {why}"),
+    );
+    format!("{code}: {why}")
+}
+
+/// Starts watching a site as one of its neighbours. The site's configuration must verify with
+/// the configuration key (`NAD_MODE_KEY`, as OP-1) and name this node; otherwise this node
+/// refuses, audits it, and never takes the site's feeds.
+pub fn watch_start(
+    shared: Arc<Mutex<link::Shared>>,
+    started: Instant,
+    req: &Value,
+) -> Result<Watch, String> {
+    let node = s_of(req, "node")?;
+    let site = s_of(req, "site")?;
+    let cfg = match nexus_rehome::load(
+        req.get("config").and_then(Value::as_str),
+        std::env::var("NAD_MODE_KEY").ok().as_deref(),
+        &site,
+    )
+    .and_then(|c| c.listed(&node).map(|r| (c, r)))
+    {
+        Ok(x) => x,
+        Err(e) => return Err(refuse(&shared, &node, &site, e.code(), &e.to_string())),
+    };
+    let (cfg, rank) = cfg;
+    let route = FeedRoute::new(s_of(req, "route_file")?);
+    let num = |k: &str, d: u64| req.get(k).and_then(Value::as_u64).unwrap_or(d);
+    let b = DetectorConfig::BLUEPRINT;
+    let dcfg = DetectorConfig {
+        interval_ms: num("interval_ms", b.interval_ms).max(1),
+        misses: num("misses", u64::from(b.misses)).max(1) as u32,
+        grace_ms: num("grace_ms", b.grace_ms),
+    };
+    let generate = req.get("generate").and_then(Value::as_bool) == Some(true);
+    let mac = open_mac(&shared, &label_of(req, &site), generate)?;
+    let port = num("beacon_port", 0);
+    let sock = UdpSocket::bind(("127.0.0.1", port as u16))
+        .map_err(|e| format!("beacon port {port}: {e}"))?;
+    sock.set_read_timeout(Some(Duration::from_millis(5)))
+        .map_err(|e| e.to_string())?;
+    let port = sock.local_addr().map_err(|e| e.to_string())?.port();
+    let status = Arc::new(Mutex::new(
+        json!({"lost": null, "rehomed": null, "stood_back": null,
+        "beacons": 0, "refused_beacons": 0}),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let w = Watch {
+        node: node.clone(),
+        cfg: cfg.clone(),
+        rank,
+        port,
+        route: route.clone(),
+        status: status.clone(),
+        stop: stop.clone(),
+    };
+    {
+        let mut s = shared.lock().unwrap();
+        let t = link::now_ms(&s);
+        s.events.push(
+            json!({"kind": "rehome_watching", "t_ms": t, "node": node, "site": site,
+            "rank": rank, "neighbours": cfg.neighbours, "set_by": cfg.set_by}),
+        );
+    }
+    std::thread::spawn(move || {
+        let run = Run {
+            shared,
+            started,
+            node,
+            cfg,
+            rank,
+            route,
+            status,
+        };
+        run.watch(sock, mac, dcfg, stop);
+    });
+    Ok(w)
+}
+
+struct Run {
+    shared: Arc<Mutex<link::Shared>>,
+    started: Instant,
+    node: String,
+    cfg: SiteConfig,
+    rank: usize,
+    route: FeedRoute,
+    status: Arc<Mutex<Value>>,
+}
+
+impl Run {
+    fn now(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn watch(&self, sock: UdpSocket, mac: StoreMac, dcfg: DetectorConfig, stop: Arc<AtomicBool>) {
+        let mut w = SiteWatch::new(&self.cfg, dcfg);
+        let mut buf = [0u8; 512];
+        let mut refused_event_ms: Option<u64> = None;
+        let lost = loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok((n, _)) = sock.recv_from(&mut buf) {
+                let rx = self.now();
+                let verdict = match Heartbeat::decode(&buf[..n], &mac) {
+                    Ok(Ok(hb)) => w.on_beacon(&hb, rx).map_err(|r| r.code()),
+                    Ok(Err(r)) => Err(r.code()),
+                    Err(_) => Err("BEACON_KEY_STORE"),
+                };
+                let key = if verdict.is_ok() {
+                    "beacons"
+                } else {
+                    "refused_beacons"
+                };
+                {
+                    let mut st = self.status.lock().unwrap();
+                    st[key] = json!(st[key].as_u64().unwrap_or(0) + 1);
+                }
+                if let Err(code) = verdict {
+                    if refused_event_ms.is_none_or(|t| rx >= t + REFUSED_EVENT_EVERY_MS) {
+                        refused_event_ms = Some(rx);
+                        let mut s = self.shared.lock().unwrap();
+                        s.events
+                            .push(json!({"kind": "rehome_beacon_refused", "t_ms": rx,
+                            "site": self.cfg.site_id, "reason": code}));
+                    }
+                }
+            }
+            if let Some(l) = w.poll(self.now()) {
+                break l;
+            }
+        };
+        self.on_lost(&lost);
+        // Rank 1 at once; a lower rank leaves the ones above it the hold-off first.
+        let due = take_at_ms(lost.observed_ms, self.rank);
+        while self.now() < due {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.take(&lost);
+    }
+
+    fn on_lost(&self, l: &SiteLost) {
+        let hosts: Vec<Value> = l
+            .hosts
+            .iter()
+            .map(|(h, c)| json!({"host": h, "cause": c.code()}))
+            .collect();
+        self.status.lock().unwrap()["lost"] =
+            json!({"at_ms": l.at_ms, "observed_ms": l.observed_ms, "hosts": hosts});
+        let mut s = self.shared.lock().unwrap();
+        s.events
+            .push(json!({"kind": "site_edges_lost", "t_ms": l.observed_ms,
+            "site": self.cfg.site_id, "at_ms": l.at_ms, "hosts": hosts, "neighbor": self.node,
+            "rank": self.rank}));
+    }
+
+    /// Registers the site's signed sensors here, or nothing: a sensor that clashes with one
+    /// this edge already has, or a source already bound, stops the whole move (fail closed).
+    fn prepare(&self, s: &mut link::Shared, t: u64) -> Result<(), String> {
+        let bound: std::collections::BTreeSet<SocketAddr> =
+            s.feeds.bound().map(|(a, _)| *a).collect();
+        if let Some(x) = self.cfg.sensors.iter().find(|x| bound.contains(&x.source)) {
+            return Err(format!("source {} is already bound here", x.source));
+        }
+        for x in &self.cfg.sensors {
+            let sensor = nexus_ingest::Sensor {
+                id: nexus_ingest::SensorId {
+                    sac: x.sac,
+                    sic: x.sic,
+                },
+                kind: match x.kind {
+                    Kind::Radar => nexus_ingest::SensorKind::Radar,
+                    Kind::Adsb => nexus_ingest::SensorKind::Adsb,
+                },
+                name: format!("{} ({})", x.name, self.cfg.site_id),
+                lat: x.lat,
+                lon: x.lon,
+            };
+            s.ingest.add_sensor(sensor, t)?;
+        }
+        Ok(())
+    }
+
+    fn take(&self, lost: &SiteLost) {
+        let site = self.cfg.site_id.clone();
+        // All under the tracking lock: the feed route moves while it is held, so the first
+        // datagram on the new path waits for it and finds its source already bound.
+        let mut s = self.shared.lock().unwrap();
+        let t = link::now_ms(&s);
+        if let Err(why) = self.prepare(&mut s, t) {
+            drop(s);
+            self.failed(t, "REHOME_SENSOR_CONFLICT", &why);
+            return;
+        }
+        match self.route.claim(&self.cfg, &self.node) {
+            Ok(()) => {}
+            Err(RouteError::Taken(owner)) => {
+                self.status.lock().unwrap()["stood_back"] = json!({"owner": owner, "t_ms": t});
+                s.events
+                    .push(json!({"kind": "rehome_stood_back", "t_ms": t, "site": site,
+                    "node": self.node, "rank": self.rank, "owner": owner}));
+                return;
+            }
+            Err(e) => {
+                drop(s);
+                self.failed(t, e.code(), &e.to_string());
+                return;
+            }
+        }
+        let mut sensors = Vec::new();
+        for x in &self.cfg.sensors {
+            let id = nexus_ingest::SensorId {
+                sac: x.sac,
+                sic: x.sic,
+            };
+            // Checked free in `prepare`, under the same lock.
+            if let Err(e) = s.feeds.bind(id, x.source) {
+                drop(s);
+                self.failed(t, "REHOME_BIND_FAILED", &e.to_string());
+                return;
+            }
+            sensors.push(id.to_string());
+        }
+        self.status.lock().unwrap()["rehomed"] = json!({"at_ms": t, "sensors": sensors});
+        let msg = format!(
+            "Site {site} lost both edge hosts; its {} sensors re-homed to {} (neighbour {} of {}) \
+             over the secondary feed path, {} ms after the site was lost",
+            sensors.len(),
+            self.node,
+            self.rank,
+            self.cfg.neighbours.len(),
+            t.saturating_sub(lost.at_ms)
+        );
+        s.events.push(
+            json!({"kind": "sensors_rehomed", "t_ms": t, "at_ms": t, "site": site,
+            "neighbor": self.node, "rank": self.rank, "path": "secondary", "sensors": sensors,
+            "lost_at_ms": lost.at_ms}),
+        );
+        s.events.push(
+            json!({"kind": "alert", "t_ms": t, "level": "WARNING", "priority": "P1",
+            "audience": P1_AUDIENCE, "message": msg}),
+        );
+        rehome_audit(
+            &mut s,
+            t,
+            &self.node,
+            &site,
+            Decision::Allow,
+            &["SITE_EDGES_LOST"],
+            &msg,
+        );
+    }
+
+    fn failed(&self, t: u64, code: &str, why: &str) {
+        let site = &self.cfg.site_id;
+        self.status.lock().unwrap()["failed"] = json!({"reason": code, "t_ms": t});
+        let mut s = self.shared.lock().unwrap();
+        s.events
+            .push(json!({"kind": "rehome_failed", "t_ms": t, "site": site,
+            "node": self.node, "reason": code, "detail": why}));
+        s.events.push(json!({"kind": "alert", "t_ms": t, "level": "WARNING", "priority": "P1",
+            "audience": P1_AUDIENCE,
+            "message": format!("Site {site} lost both edge hosts; {} could not take its sensors: {why}", self.node)}));
+        rehome_audit(
+            &mut s,
+            t,
+            &self.node,
+            site,
+            Decision::Deny,
+            &["SITE_EDGES_LOST", code],
+            &format!("re-home of {site} to {} failed: {why}", self.node),
+        );
+    }
+}

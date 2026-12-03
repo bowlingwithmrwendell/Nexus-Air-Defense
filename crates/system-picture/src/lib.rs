@@ -270,6 +270,9 @@ pub struct Picture {
     tracks: HashMap<u64, SystemTrack>,
     /// (edge, edge track id) → system track id.
     index: HashMap<(String, String), u64>,
+    /// CORE-6: edges of sites with no coverage. A system track held only by these edges is
+    /// shown stale, never live.
+    lost_edges: std::collections::HashSet<String>,
     pub counts: Counts,
 }
 
@@ -286,8 +289,28 @@ impl Picture {
             next: 1,
             tracks: HashMap::new(),
             index: HashMap::new(),
+            lost_edges: Default::default(),
             counts: Counts::default(),
         }
+    }
+
+    /// CORE-6: the edges whose site is lost (from the core's coverage rule). Replaces the set.
+    pub fn set_lost_edges<I: IntoIterator<Item = String>>(&mut self, edges: I) {
+        self.lost_edges = edges.into_iter().collect();
+    }
+
+    /// True when every member of the track comes from a lost site: its last-known position is
+    /// shown stale, never as live.
+    pub fn is_stale(&self, id: u64) -> bool {
+        self.tracks
+            .get(&id)
+            .is_some_and(|st| st.members.keys().all(|e| self.lost_edges.contains(e)))
+    }
+
+    /// (live, stale) system tracks.
+    pub fn live_and_stale(&self) -> (usize, usize) {
+        let stale = self.tracks.keys().filter(|id| self.is_stale(**id)).count();
+        (self.tracks.len() - stale, stale)
     }
 
     pub fn len(&self) -> usize {
@@ -458,7 +481,7 @@ impl Picture {
                     json!({"id": format!("SYS-{id:06}"), "east_nm": e, "north_nm": n,
                            "speed_kt": r.speed_kt, "heading_deg": r.heading_deg,
                            "altitude_baro_ft": r.alt_ft, "squawk": r.squawk,
-                           "members": st.members()})
+                           "members": st.members(), "stale": self.is_stale(*id)})
                 })
                 .collect(),
         )

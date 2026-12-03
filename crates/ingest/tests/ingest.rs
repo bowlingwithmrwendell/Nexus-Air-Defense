@@ -323,3 +323,32 @@ fn wrong_category_blocks_from_a_registered_sensor_do_not_keep_it_alive() {
         .iter()
         .any(|e| matches!(e, SensorEvent::Silent { sensor: RADAR, .. })));
 }
+
+#[test]
+fn a_re_homed_sensor_is_added_once_and_a_conflicting_one_is_refused() {
+    // RH-1 (#372): a neighbour takes over another site's sensors. The same sensor is fine
+    // (nothing changes); the same SAC/SIC somewhere else is refused, never re-placed.
+    let other = SensorId { sac: 0, sic: 9 };
+    let mut ingest = Ingest::new(sensors(), 0);
+    let radar_b = Sensor {
+        id: other,
+        kind: SensorKind::Radar,
+        name: "radar-b (re-homed)".into(),
+        lat: 33.2,
+        lon: -97.3,
+    };
+    assert_eq!(ingest.add_sensor(radar_b.clone(), 500), Ok(true));
+    assert_eq!(ingest.add_sensor(radar_b.clone(), 600), Ok(false));
+    assert_eq!(ingest.add_sensor(sensors()[0].clone(), 600), Ok(false));
+    let moved = Sensor {
+        lat: 34.0,
+        ..radar_b
+    };
+    assert!(ingest.add_sensor(moved, 700).is_err());
+    let as_adsb = Sensor {
+        kind: SensorKind::Adsb,
+        ..sensors()[0].clone()
+    };
+    assert!(ingest.add_sensor(as_adsb, 700).is_err());
+    assert_eq!(ingest.is_silent(other), Some(false));
+}

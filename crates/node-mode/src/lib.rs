@@ -144,8 +144,10 @@ pub fn mode_key(hex: &str) -> Result<VerifyingKey, ModeError> {
     VerifyingKey::from_sec1_bytes(&bytes).map_err(|_| ModeError::BadKey)
 }
 
-/// Verifies a configuration file's bytes for `node_id`, with the mode key `key`.
-pub fn verify(file: &[u8], key: &VerifyingKey, node_id: &str) -> Result<ModeConfig, ModeError> {
+/// The signed text of a configuration file `{"config": "<text>", "signature": "<hex>"}`, once
+/// its signature verifies with `key`. Only verified text is ever returned (RH-1 reuses this for
+/// the site's ranked neighbours).
+pub fn signed_text(file: &[u8], key: &VerifyingKey) -> Result<String, ModeError> {
     let v: Value =
         serde_json::from_slice(file).map_err(|e| ModeError::Malformed(format!("not JSON: {e}")))?;
     let text = v
@@ -162,8 +164,14 @@ pub fn verify(file: &[u8], key: &VerifyingKey, node_id: &str) -> Result<ModeConf
         .map_err(|_| ModeError::BadSignature)?;
     key.verify(text.as_bytes(), &sig)
         .map_err(|_| ModeError::BadSignature)?;
+    Ok(text.to_string())
+}
+
+/// Verifies a configuration file's bytes for `node_id`, with the mode key `key`.
+pub fn verify(file: &[u8], key: &VerifyingKey, node_id: &str) -> Result<ModeConfig, ModeError> {
+    let text = signed_text(file, key)?;
     // Only a verified text is read.
-    let c: Value = serde_json::from_str(text)
+    let c: Value = serde_json::from_str(&text)
         .map_err(|e| ModeError::Malformed(format!("signed text is not JSON: {e}")))?;
     let field = |k: &str| {
         c.get(k)

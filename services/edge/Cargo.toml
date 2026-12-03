@@ -57,15 +57,19 @@ nexus-incursion = { path = "../../crates/incursion", optional = true }
 nexus-node-health = { path = "../../crates/node-health", optional = true }
 # N-7 harness builds: the N+1 pair (signed heartbeats, replication, virtual IP).
 nexus-standby = { path = "../../crates/standby", optional = true }
+# RH-1 harness builds: re-home a lost site's sensors to its signed neighbour.
+nexus-rehome = { path = "../../crates/rehome", optional = true }
 
 [features]
 # Test-only control channel for the Python harness (F-5). OFF by default: a normal build
 # refuses `--harness` and exits, so the channel can never be switched on in the field.
-harness = ["dep:nexus-harness-control", "nexus-security/test-ca", "dep:p256", "dep:nexus-signin", "dep:nexus-revocation", "dep:nexus-bus", "dep:tokio", "dep:nexus-containment", "dep:nexus-console-server", "dep:nexus-aero-import", "dep:nexus-incursion", "dep:nexus-node-health", "dep:nexus-standby"]
+harness = ["dep:nexus-harness-control", "nexus-security/test-ca", "dep:p256", "dep:nexus-signin", "dep:nexus-revocation", "dep:nexus-bus", "dep:tokio", "dep:nexus-containment", "dep:nexus-console-server", "dep:nexus-aero-import", "dep:nexus-incursion", "dep:nexus-node-health", "dep:nexus-standby", "dep:nexus-rehome"]
 
 [dev-dependencies]
 # WIRE-1 tests run the shipped binary against a real mTLS NATS server, fed by UDP.
 nexus-test-net = { path = "../../crates/test-net" }
 nexus-test-pki.workspace = true
 nexus-bus = { path = "../../crates/bus" }
+# CORE-6: the core's coverage rule, run against the shipped edges' presence.
+nexus-core-state = { path = "../../crates/core-state" }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }

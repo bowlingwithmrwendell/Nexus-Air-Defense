@@ -21,7 +21,9 @@
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use nexus_core_state::coverage::{parse_sites, CoverageRule, SiteConfig};
 
 use nexus_keystore::{pin_from_env, KeyStore, KeyStoreConfig};
 use nexus_node_mode::Mode;
@@ -34,6 +36,8 @@ pub const CORE_NODE_ID: &str = "CORE-01";
 
 /// How often the running core reports its counts.
 const COUNTS_EVERY: Duration = Duration::from_secs(10);
+/// CORE-6: how often the coverage rule is ticked (its deadlines keep 100 ms in hand).
+const COVERAGE_TICK: Duration = Duration::from_millis(50);
 
 /// `EDGE-ID:key-id[,EDGE-ID:key-id…]` → pairs. Empty or malformed is an error, never "trust all".
 pub fn trusted_edges(text: &str) -> Result<Vec<(String, String)>, String> {
@@ -56,6 +60,14 @@ pub fn trusted_edges(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(pairs)
 }
 
+/// CORE-6: core-state names its lines by `kind`; the core's log names them by `event`.
+fn named(mut v: Value) -> Value {
+    if let Some(k) = v.as_object_mut().and_then(|o| o.remove("kind")) {
+        v["event"] = k;
+    }
+    v
+}
+
 fn line(v: Value) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{v}");
@@ -69,6 +81,8 @@ struct Ready {
     store: SharedStore,
     receiver: Receiver,
     edges: usize,
+    /// CORE-6: the sites from `NAD_SITES`, if set.
+    sites: Option<Vec<SiteConfig>>,
 }
 
 /// Everything before the first subscription; any error here means the core does not start.
@@ -102,6 +116,15 @@ fn prepare() -> Result<Ready, String> {
         ),
     }));
     let bus = BusConfig::from_env().map_err(|e| e.to_string())?;
+    // CORE-6: `SECTOR=EDGE-A+EDGE-B;…`. Malformed refuses to start; every edge named must be
+    // a trusted edge, so a site can never be watched through messages the core would refuse.
+    let sites = match std::env::var("NAD_SITES")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        Some(text) => Some(parse_sites(&text)?),
+        None => None,
+    };
     let edges = trusted_edges(&std::env::var("NAD_TRUSTED_EDGES").unwrap_or_default())?;
     let cfg = KeyStoreConfig::from_env().map_err(|e| e.to_string())?;
     let pin = pin_from_env("SOFTHSM_USER_PIN").map_err(|e| e.to_string())?;
@@ -119,12 +142,23 @@ fn prepare() -> Result<Ready, String> {
         })?;
         receiver.trust(keys);
     }
+    if let Some(sites) = &sites {
+        CoverageRule::new(sites.clone(), 0)?;
+        for e in sites.iter().flat_map(|s| &s.edges) {
+            if !edges.iter().any(|(t, _)| t == e) {
+                return Err(format!(
+                    "SITE_EDGE_NOT_TRUSTED: {e} is in NAD_SITES but not in NAD_TRUSTED_EDGES"
+                ));
+            }
+        }
+    }
     Ok(Ready {
         mode: mode.mode,
         bus,
         store: Arc::new(Mutex::new(store)),
         receiver,
         edges: edges.len(),
+        sites,
     })
 }
 
@@ -136,6 +170,7 @@ pub fn run() -> Result<(), String> {
         store,
         receiver,
         edges: n,
+        sites,
     } = prepare()?;
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get());
     // CORR-1: one system track per aircraft across edges. Its local frame is centred on
@@ -186,26 +221,77 @@ pub fn run() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     line(json!({"event": "intake_started", "mode": mode.as_str(), "trusted_edges": n}));
-    loop {
-        std::thread::sleep(COUNTS_EVERY);
-        let c = intake.counts();
-        let now = std::time::SystemTime::now()
+    let epoch_ms = || {
+        std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_millis() as u64;
-        let (system_tracks, joined, split) = {
+            .as_millis() as u64
+    };
+    // CORE-6: the coverage rule over the sites in NAD_SITES (checked in prepare()).
+    let mut coverage = sites
+        .map(|s| CoverageRule::new(s, epoch_ms()))
+        .transpose()?;
+    match &coverage {
+        Some(c) => line(json!({"event": "coverage_watch", "sectors": c.to_json()})),
+        None => line(
+            json!({"event": "alert", "level": "CAUTION", "priority": "P3",
+            "code": "COVERAGE_WATCH_OFF", "origin": "core",
+            "message": "NAD_SITES is not set: the core cannot declare NO COVERAGE for any sector"}),
+        ),
+    }
+    let mut last_counts = Instant::now();
+    loop {
+        std::thread::sleep(COVERAGE_TICK);
+        let now = epoch_ms();
+        if let Some(cov) = coverage.as_mut() {
+            let mut changes = Vec::new();
+            for (edge, at) in intake.last_seen() {
+                changes.extend(cov.seen(&edge, at));
+            }
+            changes.extend(cov.tick(now));
+            if !changes.is_empty() {
+                let stale = {
+                    let mut g = picture.lock().unwrap_or_else(|e| e.into_inner());
+                    match g.as_mut() {
+                        Some(p) => {
+                            p.set_lost_edges(cov.lost_edges());
+                            p.live_and_stale().1
+                        }
+                        None => 0,
+                    }
+                };
+                for c in changes {
+                    // The core's log names every line by `event` (alerts as `event: alert`).
+                    for v in std::iter::once(c.event(stale)).chain(c.alerts()) {
+                        line(named(v));
+                    }
+                }
+                line(json!({"event": "coverage", "sectors": cov.to_json()}));
+            }
+        }
+        if last_counts.elapsed() < COUNTS_EVERY {
+            continue;
+        }
+        last_counts = Instant::now();
+        let c = intake.counts();
+        let (system_tracks, joined, split, stale) = {
             let mut g = picture.lock().unwrap_or_else(|e| e.into_inner());
             match g.as_mut() {
                 Some(p) => {
                     p.tick(now);
-                    (p.len(), p.counts.joined, p.counts.split)
+                    (
+                        p.len(),
+                        p.counts.joined,
+                        p.counts.split,
+                        p.live_and_stale().1,
+                    )
                 }
-                None => (0, 0, 0),
+                None => (0, 0, 0, 0),
             }
         };
         line(
             json!({"event": "system_picture", "system_tracks": system_tracks,
-                    "joined": joined, "split": split}),
+                    "joined": joined, "split": split, "stale": stale}),
         );
         line(json!({"event": "intake_counts", "received": c.received,
                     "accepted": c.accepted, "refused": c.refused, "tracks": c.tracks,

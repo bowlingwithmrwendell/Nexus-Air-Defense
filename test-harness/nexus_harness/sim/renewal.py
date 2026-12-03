@@ -1,6 +1,6 @@
 """HZ-2 (#380) reference model: certificate renewal while the CA is down (TC-G-05).
 
-Mirrors `crates/cert-renewal` (ADR-018) on a virtual clock, with the same scenario input and
+Mirrors `crates/cert-renewal` (ADR-019) on a virtual clock, with the same scenario input and
 event output as the Rust drill `nexus-renewal-drill`, so one test runs against both:
 
     pytest tests/test_hz2_ca_down.py                    # this model

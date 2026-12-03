@@ -56,7 +56,7 @@ dual_edge_loss:                 # Section 4.5; DD-04
 security:                       # FR-3.2, Section 4.4
   token_ttl_minutes: 15
 
-cert_renewal:                   # HZ-2 (#380), TC-G-05, ADR-018 (proposed values, PO to confirm)
+cert_renewal:                   # HZ-2 (#380), TC-G-05, ADR-019 (proposed values, PO to confirm)
   renew_before_days: 30         # renewal starts 30 days before expiry ...
   spread_days: 7                # ... spread over 7 days by certificate id
   first_warning_days_min: 21    # nothing renewed 21 days ahead -> ADVISORY at the latest

@@ -1,6 +1,6 @@
 # ADR-018 — Re-homing a lost site's sensors to its neighbour
 
-**Story:** RH-1 (#372) · **Status:** Proposed (built; for Product Owner review) · **Date:** 2026-12-03
+**Story:** RH-1 (#372), amended by RH-2 (#373) · **Status:** Proposed (built; for Product Owner review) · **Date:** 2026-12-03
 **Blueprint:** 4.5 (re-home within 2 s) · **Builds on:** ADR-010 (N+1 standby, signed heartbeats), ADR-013 (signed configuration), Q1 (Product Owner, 2026-12-02: ranked list of up to two neighbours in the site's signed configuration) · **Tests:** `crates/rehome` (14 unit tests), `test-harness/tests/test_rh1_rehome_services.py` (TC-G-10 neighbour path)
 
 ## Context
@@ -42,4 +42,49 @@ In every run, the sensors' datagrams were tracks at the neighbour within 2 s.
 - **A cut between a healthy site and its neighbour** looks like a lost site to that neighbour. It would take the feeds, and the site would lose them. No picture goes dark, and RH-3 (return home) moves them back. A second witness, such as the core also hearing nothing from the site, would prevent this. That is a Product Owner choice for RH-2 or RH-3.
 - **The beacon key is shared** by the site's hosts and its signed neighbours (key ceremony). A neighbour could forge "alive" beacons, which would only delay its own re-home. It cannot move the feeds anywhere except to itself, and only if it is listed.
 - **The signing key is the configuration key** (`NAD_MODE_KEY`), the same authority that signs each node's mode.
-- **Not in RH-1:** capacity and all-or-none (RH-2), return home (RH-3), and applying `carry_ids` in the core's picture (with CORE-6).
+- **Not in RH-1:** capacity and all-or-none (RH-2, below), return home (RH-3), and applying `carry_ids` in the core's picture (with CORE-6).
+
+## Amendment 1 — RH-2 (#373): the neighbour's capacity rule
+
+**Date:** 2026-12-03 · **Blueprint:** 3.4 (750 tracks per edge, SC-1), 4.5 · **Tests:** `crates/rehome` (7 more unit tests), `test-harness/tests/test_rh2_capacity_services.py`
+
+A neighbour takes a lost site's feeds only if all of the site's tracks fit within its rated 750, on top of the tracks it already holds. Otherwise it takes none of them.
+
+```text
+ site host beacon (every 50 ms, HMAC): ... · can serve · tracks held now (new)
+ site lost ─► incoming = the largest count a serving host last sent
+ neighbour, at its turn, under its tracking lock:
+    own = tracks it holds now (SC-1's measure)
+    own + incoming <= 750 ─► CLAIM: rehome_decision, then RH-1's claim (all the signed sensors)
+    otherwise              ─► DECLINE: rehome_decision, audit DENY, decline written by the route;
+                              nothing registered, nothing bound, no own track touched
+ rank 2 goes at its 500 ms turn, or AT ONCE when rank 1 has declined
+ every signed neighbour declined ─► rehome_no_neighbour_room + P1 (once); nobody claims;
+                                    CORE-6 marks NO COVERAGE within 1 s of the site being lost
+
+ worked example:  own 600 + incoming 200 = 800 > 750 ─► declines
+                  own 550 + incoming 200 = 750 = 750 ─► claims (the rating itself is room)
+```
+
+1. **Where the lost site's count comes from: its own signed beacon.** The N-7 heartbeat that RH-1 uses as the beacon has a last field for replication progress that a beacon never used (it was always 0). In the beacon it now carries the host's track count, with the top bit set to say a count is there. The field sits inside the beacon's HMAC, so only a holder of the site's beacon key can state it; a changed count fails the tag and the beacon is refused. The wire format and length are unchanged, so N-7 itself is untouched.
+2. **Last-known, safe side.** The neighbour keeps, per host, the count from that host's last beacon that said "can serve". The site's count is the larger of the hosts' counts (primary and standby hold the same tracks). A host that stands down keeps the count it last served with.
+3. **Missing information never becomes a re-home.** If no host has served, or a host served without a count (an RH-1 beacon), the count is unknown and the neighbour declines with `REHOME_LOAD_UNKNOWN`. Nobody claims, so the core waits for CORE-6's deadline and declares NO COVERAGE. There is never a false "re-homed".
+4. **All or none; own tracks are never dropped.** The check runs before anything is registered or bound, under the same lock that holds the neighbour's tracks. A decline touches nothing; a claim takes every signed sensor, as RH-1. After a claim, the site's sky may grow past 750; N-9's overload rule then applies (an alarm; every report still processed, no track dropped).
+5. **No waiting on a neighbour that said no.** A decline is written next to the feed route (`<route>.declined.<node>`; on staging, held by the site's feed switch with the route). A lower-ranked neighbour goes as soon as every neighbour above it has declined, instead of waiting its 500 ms. Only a signed neighbour may decline. A forged decline could only make rank 2 try earlier: rank 2 still checks its own room, and the claim stays atomic.
+6. **Logged with the counts.** Every decision is a `rehome_decision` event: decision, reason, own, incoming, limit, total and the sum in words ("own 743 + incoming 8 = 751 > 750"). `sensors_rehomed` and its audit carry the same counts. A decline is audited (DENY, `REHOME_NO_ROOM` or `REHOME_LOAD_UNKNOWN`). When every signed neighbour has declined, exactly one of them (the first to see it, by an atomic create next to the route) raises `rehome_no_neighbour_room` and a P1.
+
+### Measured (services target, 20 runs in a row, all passed)
+
+| Case (neighbour's own tracks from the edge's simulated feed; the site held 8) | Result |
+|---|---|
+| Rank 1 holds 743 (743 + 8 = 751 > 750): declines; rank 2 takes | rank 2's `sensors_rehomed` 141–179 ms after the second host was lost; 0–26 ms after it saw the loss (RH-1's wait for rank 1 is 631–680 ms) |
+| Both too full (totals 751 and 755): both decline | nobody claims; exactly one `rehome_no_neighbour_room` and P1; every own track kept |
+| Rank 1 holds 742 (742 + 8 = 750): claims | `sensors_rehomed` 131–180 ms after the loss; every own track kept |
+
+In every run nothing was bound at a neighbour that declined, and none of its own tracks was dropped.
+
+### Open points for the Product Owner
+
+- **Telling the core "no neighbour has room".** The core's coverage rule (CORE-6) already has a "no neighbour available" input that declares NO COVERAGE at once. Nothing feeds it yet, and nothing tells the core about RH-1's `sensors_rehomed` either: neighbours and the core are not connected for re-homing. RH-2 relies on CORE-6's deadline (fail safe: NO COVERAGE within 1 s of the core declaring the site lost). The proposed signal for a follow-up story: the neighbour that raises `rehome_no_neighbour_room` puts a "no neighbour has room" note inside its next sealed batch to the core (AES-GCM and HMAC in the key store, N-4/SC-2). The core accepts it only from an edge listed as that sector's neighbour, and only for a sector it already holds LOST. A missing or unproven note changes nothing: the deadline still applies.
+- **A cut between a healthy site and its neighbour** (RH-1's open point) is unchanged by RH-2. A neighbour with no room never takes the feeds, so a cut cannot move them to a full neighbour.
+- **Stale declines.** The decline markers belong to one loss of the site. Clearing them (with the route) when the site returns is RH-3's controlled return.

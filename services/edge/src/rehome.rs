@@ -5,8 +5,13 @@
 //!  neighbour [`watch_start`]: the site's signed configuration verified, this node in its list
 //!     both hosts gone (3 missed beacons each, or stood down) ─► site_edges_lost
 //!     rank 1 at once, rank 2 after the hold-off ─► claim the site's feed route (first wins)
+//!     RH-2, first: own tracks + the site's last-known count (from its beacons) <= 750?
+//!          no (or the count is unknown) ─► rehome_decision DECLINE, audit DENY, the decline
+//!             written by the feed route; nothing registered or bound, no own track touched;
+//!             the next neighbour goes at once; all declined ─► rehome_no_neighbour_room, P1 (once)
+//!          yes ─► rehome_decision CLAIM, then:
 //!     won: the signed sensors registered and bound to their signed sources (LF-1 listener)
-//!          ─► sensors_rehomed (site, neighbor, at_ms) · security.audit.v1 · P1
+//!          ─► sensors_rehomed (site, neighbor, at_ms, counts) · security.audit.v1 · P1
 //!     lost the race: rehome_stood_back, nothing bound
 //! ```
 //!
@@ -21,7 +26,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nexus_keystore::{KeyStore, SecretKey, SecretKind};
 use nexus_rehome::{
-    take_at_ms, FeedRoute, Kind, RouteError, SiteConfig, SiteLost, SiteWatch, P1_AUDIENCE,
+    beacon_tracks, may_claim_now, FeedRoute, Kind, Room, RouteError, SiteConfig, SiteLost,
+    SiteWatch, P1_AUDIENCE,
 };
 use nexus_security::access::{audit_event, Decision, LoginRequest};
 use nexus_standby::{DetectorConfig, Heartbeat, Mac};
@@ -192,9 +198,11 @@ impl Beacon {
 
 /// Starts this site host's beacon to its neighbours. It says the host can serve the site only
 /// while it is the primary or the standby with a good attestation; a host that stood down, was
-/// deposed or fenced says it cannot.
+/// deposed or fenced says it cannot. RH-2: it also carries the tracks this host holds (SC-1's
+/// measure), so a neighbour knows the site's load when the site is lost.
 pub fn beacon_start(
     cluster: &cluster::Cluster,
+    shared: &Arc<Mutex<link::Shared>>,
     started: Instant,
     req: &Value,
 ) -> Result<Beacon, String> {
@@ -234,6 +242,7 @@ pub fn beacon_start(
     };
     let sock = UdpSocket::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     let state = cluster.state.clone();
+    let tracking = shared.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     std::thread::spawn(move || {
@@ -246,13 +255,14 @@ pub fn beacon_start(
                     && st.attestation_ok;
                 (st.node.clone(), serving)
             };
+            let tracks = tracking.lock().unwrap().tracker.len();
             seq += 1;
             let hb = Heartbeat {
                 node,
                 seq,
                 sent_ms: started.elapsed().as_millis() as u64,
                 attestation_ok: serving,
-                rep_seq: 0,
+                rep_seq: beacon_tracks(tracks),
             };
             if let Ok(wire) = hb.encode(&mac) {
                 for a in &to {
@@ -365,8 +375,8 @@ pub fn watch_start(
         .map_err(|e| e.to_string())?;
     let port = sock.local_addr().map_err(|e| e.to_string())?.port();
     let status = Arc::new(Mutex::new(
-        json!({"lost": null, "rehomed": null, "stood_back": null,
-        "beacons": 0, "refused_beacons": 0}),
+        json!({"lost": null, "rehomed": null, "stood_back": null, "decision": null,
+        "site_tracks": null, "beacons": 0, "refused_beacons": 0}),
     ));
     let stop = Arc::new(AtomicBool::new(false));
     let w = Watch {
@@ -439,6 +449,7 @@ impl Run {
                 {
                     let mut st = self.status.lock().unwrap();
                     st[key] = json!(st[key].as_u64().unwrap_or(0) + 1);
+                    st["site_tracks"] = json!(w.site_tracks());
                 }
                 if let Err(code) = verdict {
                     if refused_event_ms.is_none_or(|t| rx >= t + REFUSED_EVENT_EVERY_MS) {
@@ -455,9 +466,11 @@ impl Run {
             }
         };
         self.on_lost(&lost);
-        // Rank 1 at once; a lower rank leaves the ones above it the hold-off first.
-        let due = take_at_ms(lost.observed_ms, self.rank);
-        while self.now() < due {
+        // Rank 1 at once; a lower rank leaves the ones above it the hold-off first, unless
+        // every one of them has already declined (RH-2: no waiting on a neighbour that said no).
+        while !may_claim_now(&self.cfg, self.rank, lost.observed_ms, self.now(), |n| {
+            self.route.declined(n)
+        }) {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
@@ -472,13 +485,13 @@ impl Run {
             .iter()
             .map(|(h, c)| json!({"host": h, "cause": c.code()}))
             .collect();
-        self.status.lock().unwrap()["lost"] =
-            json!({"at_ms": l.at_ms, "observed_ms": l.observed_ms, "hosts": hosts});
+        self.status.lock().unwrap()["lost"] = json!({"at_ms": l.at_ms,
+            "observed_ms": l.observed_ms, "hosts": hosts, "site_tracks": l.tracks});
         let mut s = self.shared.lock().unwrap();
         s.events
             .push(json!({"kind": "site_edges_lost", "t_ms": l.observed_ms,
             "site": self.cfg.site_id, "at_ms": l.at_ms, "hosts": hosts, "neighbor": self.node,
-            "rank": self.rank}));
+            "rank": self.rank, "site_tracks": l.tracks}));
     }
 
     /// Registers the site's signed sensors here, or nothing: a sensor that clashes with one
@@ -514,6 +527,22 @@ impl Run {
         // datagram on the new path waits for it and finds its source already bound.
         let mut s = self.shared.lock().unwrap();
         let t = link::now_ms(&s);
+        // RH-2: room for all of the site's tracks, or take none. Own tracks are counted as
+        // they are held now (SC-1's measure) and never dropped to make room.
+        let room = Room::new(s.tracker.len(), lost.tracks, link::RATED_TRACKS);
+        let decision = if room.fits() { "CLAIM" } else { "DECLINE" };
+        s.events
+            .push(json!({"kind": "rehome_decision", "t_ms": t, "site": site,
+            "node": self.node, "rank": self.rank, "decision": decision, "reason": room.code(),
+            "own_tracks": room.own, "incoming_tracks": room.incoming, "limit": room.limit,
+            "total": room.total(), "sum": room.sum()}));
+        self.status.lock().unwrap()["decision"] = json!({"decision": decision,
+            "reason": room.code(), "own_tracks": room.own, "incoming_tracks": room.incoming,
+            "limit": room.limit, "t_ms": t});
+        if !room.fits() {
+            self.decline(&mut s, t, &room);
+            return;
+        }
         if let Err(why) = self.prepare(&mut s, t) {
             drop(s);
             self.failed(t, "REHOME_SENSOR_CONFLICT", &why);
@@ -551,17 +580,19 @@ impl Run {
         self.status.lock().unwrap()["rehomed"] = json!({"at_ms": t, "sensors": sensors});
         let msg = format!(
             "Site {site} lost both edge hosts; its {} sensors re-homed to {} (neighbour {} of {}) \
-             over the secondary feed path, {} ms after the site was lost",
+             over the secondary feed path, {} ms after the site was lost; room: {}",
             sensors.len(),
             self.node,
             self.rank,
             self.cfg.neighbours.len(),
-            t.saturating_sub(lost.at_ms)
+            t.saturating_sub(lost.at_ms),
+            room.sum()
         );
         s.events.push(
             json!({"kind": "sensors_rehomed", "t_ms": t, "at_ms": t, "site": site,
             "neighbor": self.node, "rank": self.rank, "path": "secondary", "sensors": sensors,
-            "lost_at_ms": lost.at_ms}),
+            "lost_at_ms": lost.at_ms, "own_tracks": room.own,
+            "incoming_tracks": room.incoming, "limit": room.limit}),
         );
         s.events.push(
             json!({"kind": "alert", "t_ms": t, "level": "WARNING", "priority": "P1",
@@ -576,6 +607,51 @@ impl Run {
             &["SITE_EDGES_LOST"],
             &msg,
         );
+    }
+
+    /// RH-2: no room (or the site's load unknown): nothing registered, nothing bound, no own
+    /// track touched. The decline is written next to the feed route so the next neighbour goes
+    /// at once. When every signed neighbour has declined, one of them says nobody will take the
+    /// site, and CORE-6 marks the sector NO COVERAGE.
+    fn decline(&self, s: &mut link::Shared, t: u64, room: &Room) {
+        let site = &self.cfg.site_id;
+        let why = room.sum();
+        let written = self.route.decline(&self.cfg, &self.node, &why);
+        rehome_audit(
+            s,
+            t,
+            &self.node,
+            site,
+            Decision::Deny,
+            &["SITE_EDGES_LOST", room.code()],
+            &format!(
+                "{} (neighbour {} of {}) takes none of {site}'s sensors: {why}; its own tracks \
+                 are kept",
+                self.node,
+                self.rank,
+                self.cfg.neighbours.len()
+            ),
+        );
+        if let Err(e) = written {
+            // The next neighbour then waits its hold-off as in RH-1: slower, never wrong.
+            s.events.push(
+                json!({"kind": "rehome_decline_unrecorded", "t_ms": t, "site": site,
+                "node": self.node, "reason": e.code(), "detail": e.to_string()}),
+            );
+            return;
+        }
+        if self.route.first_to_see_none(&self.cfg) {
+            s.events
+                .push(json!({"kind": "rehome_no_neighbour_room", "t_ms": t,
+                "site": site, "neighbours": self.cfg.neighbours, "reported_by": self.node}));
+            s.events
+                .push(json!({"kind": "alert", "t_ms": t, "level": "WARNING",
+                "priority": "P1", "audience": P1_AUDIENCE,
+                "message": format!("Site {site} lost both edge hosts and no signed neighbour \
+                    has room for its tracks (all {} declined; {}: {why}); nobody takes its \
+                    sensors, so its sector shows NO COVERAGE", self.cfg.neighbours.len(),
+                    self.node)}));
+        }
     }
 
     fn failed(&self, t: u64, code: &str, why: &str) {

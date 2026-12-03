@@ -754,10 +754,12 @@ impl nexus_harness_control::Service for Svc {
             if self.beacon.is_some() {
                 return Some(Err("beacon already started".into()));
             }
-            return Some(rehome::beacon_start(c, self.started, req).map(|b| {
-                self.beacon = Some(b);
-                json!({"started": true})
-            }));
+            return Some(
+                rehome::beacon_start(c, &self.shared, self.started, req).map(|b| {
+                    self.beacon = Some(b);
+                    json!({"started": true})
+                }),
+            );
         }
         if op == "rehome_watch" {
             if self.watch.is_some() {

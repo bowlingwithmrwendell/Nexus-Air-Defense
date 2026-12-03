@@ -18,9 +18,20 @@
 //!  and the old one is shown stale (CORE-6).
 //! ```
 //!
+//! RH-2 (#373; blueprint 3.4): the neighbour's capacity rule.
+//!
+//! ```text
+//!  site host beacon also carries its track count (the N-7 heartbeat's last field, [`beacon_tracks`])
+//!  site lost ─► incoming = the site's last-known track count (largest a serving host reported)
+//!  neighbour, under its tracking lock: own = the tracks it holds (SC-1's measure)
+//!     own + incoming <= rated 750 ─► claim (all the site's sensors) ......... [`Room::fits`]
+//!     otherwise, or incoming unknown ─► decline: nothing registered, nothing bound, none of its
+//!        own tracks touched; the decline is written next to the feed route ([`FeedRoute::decline`])
+//!  the next neighbour goes at once when every one above it has declined ([`may_claim_now`]);
+//!  every signed neighbour declined ─► nobody claims, CORE-6 marks the sector NO COVERAGE
+//! ```
+//!
 //! Pure logic and std only (plus OP-1's signature check); the edge service runs the threads.
-//! "Room" at the neighbour (its 750-track capacity, all or none) is RH-2 (#373), not here: in
-//! RH-1 the first reachable neighbour takes the feeds.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -365,10 +376,23 @@ pub struct SiteLost {
     pub observed_ms: u64,
     /// Each host and why it was lost.
     pub hosts: Vec<(String, Cause)>,
+    /// RH-2: the site's last-known track count (see [`SiteWatch::site_tracks`]); `None` when it
+    /// is not known, and then no neighbour takes the feeds.
+    pub tracks: Option<usize>,
 }
 
-/// One site host as a neighbour sees it: its detector, and when and why it was lost.
-type Host = (String, Detector, Option<(u64, Cause)>);
+/// One site host as a neighbour sees it.
+#[derive(Debug, Clone)]
+struct Host {
+    name: String,
+    detector: Detector,
+    /// When and why it was lost.
+    failed: Option<(u64, Cause)>,
+    /// Its beacon has said "can serve" at least once.
+    served: bool,
+    /// RH-2: the track count in its last "can serve" beacon (`None`: that beacon had none).
+    tracks: Option<usize>,
+}
 
 /// A neighbour's watch on one site.
 #[derive(Debug, Clone)]
@@ -383,7 +407,13 @@ impl SiteWatch {
             hosts: cfg
                 .hosts
                 .iter()
-                .map(|h| (h.clone(), Detector::new(d, h), None))
+                .map(|h| Host {
+                    name: h.clone(),
+                    detector: Detector::new(d, h),
+                    failed: None,
+                    served: false,
+                    tracks: None,
+                })
                 .collect(),
             reported: false,
         }
@@ -393,28 +423,50 @@ impl SiteWatch {
     pub fn armed(&self) -> usize {
         self.hosts
             .iter()
-            .filter(|(_, d, _)| d.last_heartbeat_ms().is_some())
+            .filter(|h| h.detector.last_heartbeat_ms().is_some())
             .count()
     }
 
     /// A decoded beacon arrived at `rx_ms`. From a host that is not the site's: refused.
     pub fn on_beacon(&mut self, hb: &Heartbeat, rx_ms: u64) -> Result<(), Refused> {
-        let Some((_, d, failed)) = self.hosts.iter_mut().find(|(h, _, _)| *h == hb.node) else {
+        let Some(h) = self.hosts.iter_mut().find(|h| h.name == hb.node) else {
             return Err(Refused::WrongNode);
         };
-        if let Some(Verdict::Failed { cause, at_ms, .. }) = d.on_heartbeat(hb, rx_ms)? {
-            failed.get_or_insert((at_ms, cause));
+        if let Some(Verdict::Failed { cause, at_ms, .. }) = h.detector.on_heartbeat(hb, rx_ms)? {
+            h.failed.get_or_insert((at_ms, cause));
+        }
+        // Only an accepted beacon (tag, host and sequence checked) says anything about load.
+        // A host that stands down keeps the count it last served with.
+        if hb.attestation_ok {
+            h.served = true;
+            h.tracks = tracks_in(hb);
         }
         Ok(())
+    }
+
+    /// RH-2: the site's last-known track count: the largest count any of its serving hosts
+    /// last reported (the primary and its standby hold the same tracks; the larger is the safe
+    /// side). `None` when no host has served yet, or a host that served sent no count (an
+    /// RH-1 beacon): the neighbour cannot know it has room, so it takes nothing.
+    pub fn site_tracks(&self) -> Option<usize> {
+        let served: Vec<&Host> = self.hosts.iter().filter(|h| h.served).collect();
+        if served.is_empty() {
+            return None;
+        }
+        served
+            .iter()
+            .map(|h| h.tracks)
+            .collect::<Option<Vec<usize>>>()
+            .and_then(|v| v.into_iter().max())
     }
 
     /// Reports the site lost once, when it is. A host never heard from is not serving either,
     /// but a site none of whose hosts was ever heard is not reported (nothing to take over).
     pub fn poll(&mut self, now_ms: u64) -> Option<SiteLost> {
-        for (_, d, failed) in &mut self.hosts {
-            for v in d.poll(now_ms) {
+        for h in &mut self.hosts {
+            for v in h.detector.poll(now_ms) {
                 if let Verdict::Failed { cause, at_ms, .. } = v {
-                    failed.get_or_insert((at_ms, cause));
+                    h.failed.get_or_insert((at_ms, cause));
                 }
             }
         }
@@ -424,7 +476,7 @@ impl SiteWatch {
         let all_lost = self
             .hosts
             .iter()
-            .all(|(_, d, f)| f.is_some() || d.last_heartbeat_ms().is_none());
+            .all(|h| h.failed.is_some() || h.detector.last_heartbeat_ms().is_none());
         if !all_lost {
             return None;
         }
@@ -432,20 +484,118 @@ impl SiteWatch {
         let hosts: Vec<(String, Cause)> = self
             .hosts
             .iter()
-            .filter_map(|(h, _, f)| f.map(|(_, c)| (h.clone(), c)))
+            .filter_map(|h| h.failed.map(|(_, c)| (h.name.clone(), c)))
             .collect();
         let at_ms = self
             .hosts
             .iter()
-            .filter_map(|(_, _, f)| f.map(|(t, _)| t))
+            .filter_map(|h| h.failed.map(|(t, _)| t))
             .max()
             .unwrap_or(now_ms);
         Some(SiteLost {
             at_ms,
             observed_ms: now_ms,
             hosts,
+            tracks: self.site_tracks(),
         })
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// RH-2: the neighbour's capacity rule (blueprint 3.4: rated 750 tracks per edge)
+// ---------------------------------------------------------------------------------------------
+
+/// In a neighbour beacon the N-7 heartbeat's last field (`rep_seq`, a replication count the
+/// beacon never used and always sent as 0) carries the site host's track count, with this bit
+/// set to say a count is there. The field is inside the beacon's HMAC, so only a holder of the
+/// site's beacon key can state it. An RH-1 beacon (0) carries no count.
+pub const TRACKS_PRESENT: u64 = 1 << 63;
+
+/// The beacon field for a host holding `tracks` tracks.
+pub fn beacon_tracks(tracks: usize) -> u64 {
+    TRACKS_PRESENT | (tracks as u64 & !TRACKS_PRESENT)
+}
+
+/// The track count a beacon carries, if it carries one.
+pub fn tracks_in(hb: &Heartbeat) -> Option<usize> {
+    (hb.rep_seq & TRACKS_PRESENT != 0)
+        .then(|| usize::try_from(hb.rep_seq & !TRACKS_PRESENT).ok())
+        .flatten()
+}
+
+/// One neighbour's room check: all of the lost site's tracks or none of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    /// Tracks the neighbour holds now (its own; never dropped to make room).
+    pub own: usize,
+    /// The lost site's last-known track count; `None` when unknown.
+    pub incoming: Option<usize>,
+    /// The neighbour's rated capacity (blueprint 3.4: 750).
+    pub limit: usize,
+}
+
+impl Room {
+    pub fn new(own: usize, incoming: Option<usize>, limit: usize) -> Self {
+        Room {
+            own,
+            incoming,
+            limit,
+        }
+    }
+
+    /// Own plus incoming, if the incoming count is known.
+    pub fn total(&self) -> Option<usize> {
+        self.incoming.map(|n| self.own.saturating_add(n))
+    }
+
+    /// The neighbour may take the site: own + incoming <= limit. Unknown incoming never fits.
+    pub fn fits(&self) -> bool {
+        self.total().is_some_and(|t| t <= self.limit)
+    }
+
+    /// The decision's code, for the log and the audit's threat indicators.
+    pub fn code(&self) -> &'static str {
+        match (self.incoming, self.fits()) {
+            (_, true) => "REHOME_ROOM",
+            (None, false) => "REHOME_LOAD_UNKNOWN",
+            (Some(_), false) => "REHOME_NO_ROOM",
+        }
+    }
+
+    /// The arithmetic in words, e.g. "own 600 + incoming 200 = 800 > 750".
+    pub fn sum(&self) -> String {
+        match self.total() {
+            Some(t) => format!(
+                "own {} + incoming {} = {t} {} {}",
+                self.own,
+                self.incoming.unwrap_or(0),
+                if self.fits() { "<=" } else { ">" },
+                self.limit
+            ),
+            None => format!(
+                "own {} + incoming unknown (the site sent no track count); limit {}",
+                self.own, self.limit
+            ),
+        }
+    }
+}
+
+/// Whether the neighbour of `rank` may claim now: at its time ([`take_at_ms`]), or at once
+/// when every neighbour ranked above it has declined (it never waits for one that has said
+/// no). `declined` says whether a neighbour has declined this site.
+pub fn may_claim_now(
+    cfg: &SiteConfig,
+    rank: usize,
+    lost_observed_ms: u64,
+    now_ms: u64,
+    declined: impl Fn(&str) -> bool,
+) -> bool {
+    now_ms >= take_at_ms(lost_observed_ms, rank)
+        || cfg
+            .neighbours
+            .iter()
+            .take(rank.saturating_sub(1))
+            .all(|n| declined(n))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -527,6 +677,60 @@ impl FeedRoute {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// RH-2: where `node`'s decline is written, next to the route (on staging: held by the
+    /// site's feed switch with the route).
+    fn decline_path(&self, node: &str) -> PathBuf {
+        let safe: String = node
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let mut p = self.path.clone().into_os_string();
+        p.push(format!(".declined.{safe}"));
+        PathBuf::from(p)
+    }
+
+    /// RH-2: `node` has no room for the site's tracks and takes none of its feeds. Only a
+    /// signed neighbour may say so. A decline lets the next neighbour go at once; it never
+    /// moves the feeds and never stops another neighbour's claim.
+    pub fn decline(&self, cfg: &SiteConfig, node: &str, why: &str) -> Result<(), RouteError> {
+        if cfg.rank_of(node).is_none() {
+            return Err(RouteError::NotListed);
+        }
+        std::fs::write(self.decline_path(node), why.as_bytes()).map_err(RouteError::Io)
+    }
+
+    /// Whether `node` has declined this site.
+    pub fn declined(&self, node: &str) -> bool {
+        self.decline_path(node).exists()
+    }
+
+    /// Every signed neighbour has declined: nobody will take the feeds.
+    pub fn all_declined(&self, cfg: &SiteConfig) -> bool {
+        cfg.neighbours.iter().all(|n| self.declined(n))
+    }
+
+    /// Every signed neighbour has declined, and the caller is the first to see it (an atomic
+    /// create, as the claim): exactly one neighbour says "nobody has room", even when two
+    /// decline at the same moment.
+    pub fn first_to_see_none(&self, cfg: &SiteConfig) -> bool {
+        if !self.all_declined(cfg) {
+            return false;
+        }
+        let mut p = self.path.clone().into_os_string();
+        p.push(".no-room");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(PathBuf::from(p))
+            .is_ok()
     }
 }
 

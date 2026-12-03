@@ -11,7 +11,7 @@ import pytest
 from nexus_harness.config import catalog, implemented_ids
 
 EXPECTED_TOTAL = 59
-EXPECTED_MODES = {"auto": 33, "hybrid": 21, "manual": 5}
+EXPECTED_MODES = {"auto": 33, "hybrid": 22, "manual": 4}
 EXPECTED_SECTIONS = {"4.1": 10, "4.2": 8, "4.3": 8, "4.4": 9, "G": 16, "S": 8}
 
 

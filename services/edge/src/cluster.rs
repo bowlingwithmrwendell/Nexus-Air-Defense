@@ -23,21 +23,27 @@
 //!
 //! The BMC is simulated by the harness (power off kills the host's process). The fence list it
 //! keeps is the only way a host is fenced or unfenced; no host can unfence itself.
+//!
+//! HZ-5 (#384): a key store that fails (removed, locked, missing at start) makes the host
+//! untrusted (`crate::trust`). Every heartbeat and frame tag goes through the key store, so a
+//! primary finds out within one heartbeat and stands down; with no signed heartbeat the standby
+//! sees 3 misses, fences it and takes over. A standby whose key store fails stands down and never
+//! takes over: it checks its own key store before it fences anyone.
 
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-use nexus_keystore::{KeyStore, SecretKey, SecretKind};
+use nexus_keystore::{KeyStore, KeyStoreError, SecretKey, SecretKind};
 use nexus_security::access::{audit_event, Decision, LoginRequest};
 use nexus_standby::{
     frame, Cause, Detector, DetectorConfig, FrameReader, Heartbeat, Mac, Op, Verdict, Vip,
 };
 use serde_json::{json, Value};
 
-use crate::link;
+use crate::{link, trust};
 
 /// Replication frames the primary may queue for a standby that is slow or not yet connected.
 /// Past this the standby is out of step: the primary says so and stops replicating.
@@ -87,19 +93,47 @@ impl Role {
 /// RH-1: the beacon to the neighbours uses this same open key store (a second one in the
 /// process would log the token out and in again, invalidating this one's key handles).
 pub(crate) struct StoreMac {
-    pub(crate) store: Mutex<KeyStore>,
+    pub(crate) store: TrustedStore,
     key: SecretKey,
+}
+
+/// HZ-5: the open key store, handed out only while this host is trusted. Once any key store
+/// call has failed, nothing more is signed or checked with it, even if the store comes back.
+pub(crate) struct TrustedStore(Mutex<KeyStore>);
+
+impl TrustedStore {
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, KeyStore>, String> {
+        trust::node().check()?;
+        self.0
+            .lock()
+            .map_err(|_| "key store lock poisoned".to_string())
+    }
+}
+
+/// What a probe tags: nothing secret, only proof that the key store still answers.
+const PROBE: &[u8] = b"nad-hz5-key-store-probe";
+
+impl StoreMac {
+    /// HZ-5: the key store still works (one tag). A failure makes this host untrusted.
+    fn probe(&self) -> Result<(), String> {
+        self.tag(PROBE).map(|_| ())
+    }
+}
+
+fn failed(during: &'static str, e: &KeyStoreError) -> String {
+    trust::node().failed(during, e)
 }
 
 impl Mac for StoreMac {
     fn tag(&self, m: &[u8]) -> Result<Vec<u8>, String> {
-        let s = self.store.lock().map_err(|_| "key store lock poisoned")?;
-        s.hmac_sha384(&self.key, m).map_err(|e| e.to_string())
+        let s = self.store.lock()?;
+        s.hmac_sha384(&self.key, m)
+            .map_err(|e| failed("heartbeat or replication tag", &e))
     }
     fn check(&self, m: &[u8], t: &[u8]) -> Result<bool, String> {
-        let s = self.store.lock().map_err(|_| "key store lock poisoned")?;
+        let s = self.store.lock()?;
         s.hmac_sha384_verify(&self.key, m, t)
-            .map_err(|e| e.to_string())
+            .map_err(|e| failed("heartbeat or replication check", &e))
     }
 }
 
@@ -124,6 +158,8 @@ pub struct State {
     pub detected: bool,
     /// N-8: this host has marked itself DEGRADED (harness fault): it will not take the site.
     pub degraded: bool,
+    /// HZ-5: this host's key store failed and it has stood down (it stays down).
+    pub untrusted: bool,
     /// N-8: where the heartbeats go (the other host).
     peer_hb: SocketAddr,
     /// N-8: the site's BMC (simulated by the harness).
@@ -251,12 +287,19 @@ pub fn start(
     let kcfg = KeyStoreConfig::from_env().map_err(|e| e.to_string())?;
     let pin = pin_from_env("SOFTHSM_USER_PIN").map_err(|e| e.to_string())?;
     let sh = shared.clone();
+    // HZ-5: a host that starts without a working key store (removed, missing, locked) is
+    // untrusted: it takes no part in the pair, and says so.
+    let untrusted = |e: KeyStoreError| {
+        trust::node().record("start", &e);
+        trust::node().announce(&shared, &node, "this host takes no part in the site's pair");
+        format!("NODE_UNTRUSTED: {e}")
+    };
     let store = KeyStore::open(&kcfg, &pin, link::NODE_ID, &mut |event| {
         let mut s = sh.lock().unwrap();
         let t = link::now_ms(&s);
         link::audit(&mut s, t, event);
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(untrusted)?;
     let label = key_label();
     // `generate` (CI) makes the key only if it is missing: a second key with the same label
     // would make it unusable (AmbiguousKey). In the field it comes from the key ceremony.
@@ -266,11 +309,12 @@ pub fn start(
         }
         other => other,
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(untrusted)?;
     let mac = Arc::new(StoreMac {
-        store: Mutex::new(store),
+        store: TrustedStore(Mutex::new(store)),
         key,
     });
+    trust::node().check()?;
 
     let sock = UdpSocket::bind(("127.0.0.1", hb_port))
         .map_err(|e| format!("heartbeat port {hb_port}: {e}"))?;
@@ -297,6 +341,7 @@ pub fn start(
             vip,
             detected: false,
             degraded: false,
+            untrusted: false,
             peer_hb,
             bmc,
             cfg,
@@ -369,6 +414,7 @@ impl Cluster {
             "refused": c.refused,
             "attestation_ok": c.attestation_ok,
             "degraded": c.degraded,
+            "trusted": !c.untrusted && trust::node().failure().is_none(),
             "fenced": c.vip.fenced(&c.node),
             "rep_written": self.rep_written.load(Ordering::SeqCst),
             "rep_applied": self.rep_applied.load(Ordering::SeqCst),
@@ -395,7 +441,8 @@ impl Cluster {
             }
             "restore_attestation" => {
                 // The fault is cleared; the role does not change (re-admission is a person's step).
-                c.attestation_ok = true;
+                // HZ-5: an untrusted host stays untrusted.
+                c.attestation_ok = !c.untrusted;
             }
             "degrade" => {
                 c.degraded = true;
@@ -480,9 +527,19 @@ impl Cluster {
                 }
             }
             let mut events = vec![];
+            let mut stood_down = None;
             {
                 let mut c = self.state.lock().unwrap();
                 let now = ms(self.started);
+                // HZ-5: the key store failed (here or anywhere in this host): stand down now.
+                if !c.untrusted && trust::node().failure().is_some() {
+                    c.untrusted = true;
+                    c.attestation_ok = false;
+                    stood_down = Some(c.role);
+                    if matches!(c.role, Role::Primary | Role::Standby) {
+                        c.role = Role::Failed;
+                    }
+                }
                 if c.role == Role::Primary {
                     if let Ok(Some(owner)) = c.vip.owner() {
                         if owner != c.node {
@@ -495,7 +552,9 @@ impl Cluster {
                         }
                     }
                 }
-                let sends = matches!(c.role, Role::Primary | Role::Failed) && !c.suppressed;
+                // An untrusted host sends nothing: it has no key to sign with, and no other.
+                let sends =
+                    matches!(c.role, Role::Primary | Role::Failed) && !c.suppressed && !c.untrusted;
                 if sends && c.drop_next > 0 && timer {
                     c.drop_next -= 1;
                 } else if sends {
@@ -519,6 +578,12 @@ impl Cluster {
                                                      "reason": e})),
                     }
                 }
+            }
+            if let Some(was) = stood_down {
+                self.stand_down_untrusted(was);
+            } else if !self.state.lock().unwrap().untrusted && trust::node().failure().is_some() {
+                // This heartbeat's own tag failed: stand down now, not at the next tick.
+                let _ = self.wake.try_send(());
             }
             if !events.is_empty() {
                 let deposed = events.iter().any(|e| e["kind"] == "vip_lost");
@@ -555,6 +620,12 @@ impl Cluster {
                 .map(|(n, _)| buf[..n].to_vec());
             let rx = ms(self.started);
             let decoded = got.map(|w| Heartbeat::decode(&w, &*self.mac));
+            if trust::node().failure().is_some() {
+                // HZ-5: this standby's key store failed. It cannot tell a live primary from a
+                // dead one, so it never takes over; the heartbeat thread stands it down now.
+                let _ = self.wake.try_send(());
+                return;
+            }
             let mut events = vec![];
             let mut failed = None;
             let mut alert_refused = None;
@@ -643,6 +714,8 @@ impl Cluster {
             std::thread::sleep(Duration::from_millis(1));
         }
         let applied = self.rep_applied.load(Ordering::SeqCst);
+        // HZ-5: a standby that cannot sign must not take the site: check its key store first.
+        let key_store_ok = self.mac.probe().is_ok();
         let (node, peer, attested, degraded, bmc) = {
             let c = self.state.lock().unwrap();
             (
@@ -653,14 +726,19 @@ impl Cluster {
                 c.bmc,
             )
         };
-        if !attested || degraded {
+        if !key_store_ok || !attested || degraded {
             // A standby that is not healthy itself must not take the site (fail closed). The
             // site is not hidden: P1 to the operators, and the core hears it in a health report.
-            let indicator = if attested {
+            let indicator = if !key_store_ok {
+                "KEYSTORE_FAILED"
+            } else if attested {
                 "STANDBY_DEGRADED"
             } else {
                 "HSM_ATTESTATION_FAILED"
             };
+            if !key_store_ok {
+                let _ = self.wake.try_send(()); // stand down (heartbeat thread)
+            }
             self.refuse(
                 &node,
                 &peer,
@@ -746,6 +824,28 @@ impl Cluster {
                                link::EDGE_NODE_ID, cause.code())}));
         // The core hears that the site now runs on one host.
         link::report_health(&mut s, t, "FAILOVER_ACTIVE");
+    }
+
+    /// HZ-5: this host's key store failed. It has stopped signing and sealing (the trust latch),
+    /// takes no sensor input and replicates nothing; logged, audited and a P1 raised.
+    fn stand_down_untrusted(&self, was: Role) {
+        let node = self.state.lock().unwrap().node.clone();
+        let consequence = match was {
+            Role::Primary => "primary stood down; the standby takes over",
+            Role::Standby => "standby stood down; it will not take over (the site has no standby)",
+            _ => "this host cannot serve the site",
+        };
+        {
+            let mut s = self.shared.lock().unwrap();
+            let t = link::now_ms(&s);
+            if was == Role::Primary {
+                s.replicate = None;
+            }
+            s.events
+                .push(json!({"kind": "stood_down", "t_ms": t, "node": node,
+                                 "role": was.as_str(), "reason": "KEYSTORE_FAILED"}));
+        }
+        trust::node().announce(&self.shared, &node, consequence);
     }
 
     /// No takeover: logged, audited, a P1 to the operators and a health report to the core.
@@ -849,11 +949,15 @@ impl Cluster {
             let c = self.state.lock().unwrap();
             (c.node.clone(), c.attestation_ok && !c.degraded, c.role)
         };
+        // HZ-5: the host's key store is checked again (one tag); it must work to come back.
+        let key_store_ok = role != Role::Candidate || self.mac.probe().is_ok();
         let mut s = self.shared.lock().unwrap();
         let t = link::now_ms(&s);
-        if role != Role::Candidate || !ok {
+        if role != Role::Candidate || !ok || !key_store_ok {
             let reason = if role != Role::Candidate {
                 "NOT_A_CANDIDATE"
+            } else if !key_store_ok {
+                "KEYSTORE_FAILED"
             } else {
                 "ATTESTATION_INVALID"
             };
@@ -902,6 +1006,7 @@ impl Cluster {
             if !c.attestation_ok {
                 return Err("attestation failed".into());
             }
+            trust::node().check()?;
             c.peer = peer.clone();
             c.detector = Detector::new(c.cfg, &peer);
             c.role = Role::Standby;

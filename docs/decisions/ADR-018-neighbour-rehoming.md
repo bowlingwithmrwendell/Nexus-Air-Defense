@@ -88,3 +88,32 @@ In every run nothing was bound at a neighbour that declined, and none of its own
 - **Telling the core "no neighbour has room".** The core's coverage rule (CORE-6) already has a "no neighbour available" input that declares NO COVERAGE at once. Nothing feeds it yet, and nothing tells the core about RH-1's `sensors_rehomed` either: neighbours and the core are not connected for re-homing. RH-2 relies on CORE-6's deadline (fail safe: NO COVERAGE within 1 s of the core declaring the site lost). The proposed signal for a follow-up story: the neighbour that raises `rehome_no_neighbour_room` puts a "no neighbour has room" note inside its next sealed batch to the core (AES-GCM and HMAC in the key store, N-4/SC-2). The core accepts it only from an edge listed as that sector's neighbour, and only for a sector it already holds LOST. A missing or unproven note changes nothing: the deadline still applies.
 - **A cut between a healthy site and its neighbour** (RH-1's open point) is unchanged by RH-2. A neighbour with no room never takes the feeds, so a cut cannot move them to a full neighbour.
 - **Stale declines.** The decline markers belong to one loss of the site. Clearing them (with the route) when the site returns is RH-3's controlled return.
+
+## Amendment 3 — RH-3 (#374): return home
+
+**Date:** 2026-12-03 · **Blueprint:** 4.5 · **Decision:** Q2 (Product Owner, 2026-12-02: a supervisor approves after the site's edge is healthy for 60 s, as N-8) · **Tests:** `crates/rehome` (6 more unit tests), `crates/ingest` (2), `crates/system-picture/tests/return_home.rs`, `test-harness/tests/test_rh3_return_services.py`
+
+```text
+ neighbour holds the feeds ─► keeps reading the site hosts' beacons (SiteHealth)
+    a beacon must be newer than any seen before the loss: the beacon sequence now starts
+    from the clock, so a restarted host counts on above its old numbers and a replay is refused
+ site healthy (a host serving, never 3 missed beacons) for 60 s ─► return_ready
+ rehome_return by a named ATC_SHIFT_SUPERVISOR ─► return_approved + audit ALLOW (by name)
+    anyone else, no name, not ready, not the holder ─► return_refused + audit DENY (by name)
+ still healthy? ─► release the route (RH-2's decline markers cleared with it) ─► sensors go home
+    the neighbour keeps the sensors bound (make before break); it stops watching the
+    sensors the re-home added (only those), so they are not reported silent there
+ healthy for RETURN_CONFIRM_MS (2 s) ─► unbind ─► sensors_returned (approved_by)
+    + audit ALLOW + ADVISORY
+ the edge drops before the switch ─► the 60 s start again; approval refused (not ready)
+ the edge drops during the confirmation ─► the sensors are registered again and the route is
+    claimed back at once; bindings were never dropped ─► return_aborted + audit DENY + CAUTION; the feeds stay on the neighbour
+ other neighbours (declined, stood back): once nobody holds the feeds for a confirmation
+    window and the site is healthy for 60 s ─► clear RH-2's markers, watch the site again
+```
+
+1. **Who approves:** only `ATC_SHIFT_SUPERVISOR`, the same role as CORE-5's failback. Every answer is audited with the person's name as the actor (`EDGE_SENSORS_RETURN`). In the harness the request arrives as `rehome_return`; on staging it comes from the supervisor's console.
+2. **No track break:** at the edges, the neighbour keeps the site's sensors bound until the site has carried its feeds for the confirmation window. At the core, CORR-1 joins the site's new tracks to the system tracks the neighbour's reports hold, so every aircraft keeps its system ID.
+3. **Beacon sequence from the clock.** Before RH-3, a restarted host began again at sequence 1, so its beacons looked like replays (or a replay looked like a restart). The sequence now starts from the clock in microseconds. The format is unchanged and still inside the HMAC.
+4. **Only the sensors the re-home added are removed** at the neighbour. A sensor the neighbour already had stays. A neighbour that lost the race to claim no longer keeps the site's sensors registered (they would only be reported silent there).
+5. **The watch starts again** after a return, so a second loss re-homes as the first did.

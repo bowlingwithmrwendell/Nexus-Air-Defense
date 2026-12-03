@@ -263,6 +263,12 @@ impl Ingest {
         Ok(true)
     }
 
+    /// RH-3 (#374): a re-homed sensor went home; this edge no longer watches it (so it is
+    /// never reported silent here). Returns whether it was registered.
+    pub fn remove_sensor(&mut self, id: SensorId) -> bool {
+        self.sensors.remove(&id).is_some()
+    }
+
     /// Take one ASTERIX data block that arrived at `now_ms`.
     pub fn block(&mut self, bytes: &[u8], now_ms: u64) -> Result<Vec<Measurement>, Refusal> {
         let reports = match decode_block(bytes) {

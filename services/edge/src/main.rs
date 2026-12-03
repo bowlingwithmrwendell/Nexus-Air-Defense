@@ -674,6 +674,7 @@ impl nexus_harness_control::Service for Svc {
             "node_mode",
             "clock_watch",
             "rehome",
+            "rehome_return",
         ]
     }
     fn handle(
@@ -792,6 +793,20 @@ impl nexus_harness_control::Service for Svc {
                 .watch
                 .as_ref()
                 .map_or(json!(null), rehome::Watch::status_json)));
+        }
+        // RH-3: a supervisor asks for the site's feeds to go home (in the field, from the
+        // console; here the harness stands in). Refused unless the rules hold; audited by name.
+        if op == "rehome_return" {
+            let Some(w) = &self.watch else {
+                return Some(Err("not watching a site".into()));
+            };
+            let s = |k: &str| {
+                req.get(k)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
+            return Some(w.request_return(&self.shared, &s("by"), &s("role")));
         }
         if op == "rehome_key" {
             return Some(rehome::key_op(&self.shared, req));

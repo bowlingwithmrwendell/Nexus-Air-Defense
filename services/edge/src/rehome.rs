@@ -15,6 +15,19 @@
 //!     lost the race: rehome_stood_back, nothing bound
 //! ```
 //!
+//! RH-3 (#374): return home, after the neighbour holds the site's feeds.
+//!
+//! ```text
+//!  holder: keeps reading the site's beacons (SiteHealth) ─► healthy 60 s ─► return_ready
+//!  supervisor (by name, ATC_SHIFT_SUPERVISOR) ─► rehome_return ─► return_approved + audit
+//!     still healthy? no ─► return_aborted (feeds stay here)
+//!     release the route (declines cleared) ─► the sensors go home; bindings kept here
+//!     healthy for RETURN_CONFIRM_MS? no ─► route claimed back ─► return_aborted (feeds stay)
+//!     yes ─► the site's sensors unbound and removed here ─► sensors_returned + audit + advisory
+//!  every other neighbour: waits until nobody holds the feeds and the site is healthy again,
+//!     clears RH-2's markers, then watches the site again (as the holder does after a return)
+//! ```
+//!
 //! The sensors' secondary feed path and the route are simulated in the harness (as N-7's
 //! virtual IP); the decision logic is `nexus-rehome`. Settings come in the request; the key
 //! store settings and PIN from the environment, never the channel.
@@ -26,8 +39,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nexus_keystore::{KeyStore, SecretKey, SecretKind};
 use nexus_rehome::{
-    beacon_tracks, may_claim_now, FeedRoute, Kind, Room, RouteError, SiteConfig, SiteLost,
-    SiteWatch, P1_AUDIENCE,
+    beacon_seq_start, beacon_tracks, may_claim_now, may_return, FeedRoute, Kind, Room, RouteError,
+    SiteConfig, SiteHealth, SiteLost, SiteWatch, P1_AUDIENCE, RETURN_CONFIRM_MS, RETURN_STABLE_MS,
 };
 use nexus_security::access::{audit_event, Decision, LoginRequest};
 use nexus_standby::{DetectorConfig, Heartbeat, Mac};
@@ -181,6 +194,38 @@ fn rehome_audit(
     link::audit(s, t, ev);
 }
 
+/// RH-3: a return home, audited under the name of the person who asked for it.
+#[allow(clippy::too_many_arguments)]
+fn return_audit(
+    s: &mut link::Shared,
+    t: u64,
+    node: &str,
+    site: &str,
+    by: &str,
+    role: &str,
+    decision: Decision,
+    indicators: &[&str],
+    response: &str,
+) {
+    let actor = LoginRequest {
+        principal: by.into(),
+        role: role.into(),
+        local: true,
+        device_fingerprint: node.into(),
+        source_ip: "site-local".into(),
+    };
+    let ev = audit_event(
+        &actor,
+        "EDGE_SENSORS_RETURN",
+        &format!("site/{site}/feeds"),
+        decision,
+        indicators,
+        response,
+        SystemTime::now(),
+    );
+    link::audit(s, t, ev);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Site side: the beacon
 // ---------------------------------------------------------------------------------------------
@@ -246,7 +291,14 @@ pub fn beacon_start(
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     std::thread::spawn(move || {
-        let mut seq = 0u64;
+        // RH-3: from the clock, so a host that starts again continues above every beacon it
+        // sent before (a neighbour refuses an old one replayed).
+        let mut seq = beacon_seq_start(
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros() as u64,
+        );
         let mut next = Instant::now();
         while !flag.load(Ordering::Relaxed) {
             let (node, serving) = {
@@ -293,11 +345,86 @@ pub struct Watch {
     route: FeedRoute,
     pub status: Arc<Mutex<Value>>,
     stop: Arc<AtomicBool>,
+    ret: Arc<Mutex<ReturnSlot>>,
+}
+
+/// RH-3: what the harness op (a supervisor's request) and the watch thread share.
+#[derive(Debug, Default)]
+struct ReturnSlot {
+    held: bool,
+    busy: bool,
+    healthy_ms: u64,
+    need_ms: u64,
+    approved: Option<(String, String)>,
 }
 
 impl Watch {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// RH-3 (Q2): `by`, in `role`, asks for the site's feeds to go home. Only a named ATC
+    /// Shift Supervisor, only while this neighbour holds the feeds, and only after the site's
+    /// edge has been healthy for the stable period. Every answer is audited by name.
+    pub fn request_return(
+        &self,
+        shared: &Arc<Mutex<link::Shared>>,
+        by: &str,
+        role: &str,
+    ) -> Result<Value, String> {
+        let site = &self.cfg.site_id;
+        let decided = {
+            let mut r = self.ret.lock().unwrap();
+            let d = may_return(by, role, r.held, r.busy, r.healthy_ms, r.need_ms);
+            if d.is_ok() {
+                r.busy = true;
+                r.approved = Some((by.to_string(), role.to_string()));
+            }
+            d.map(|()| r.healthy_ms)
+        };
+        let mut s = shared.lock().unwrap();
+        let t = link::now_ms(&s);
+        match decided {
+            Ok(healthy_ms) => {
+                s.events
+                    .push(json!({"kind": "return_approved", "t_ms": t, "site": site,
+                    "node": self.node, "by": by, "role": role, "healthy_ms": healthy_ms}));
+                return_audit(
+                    &mut s,
+                    t,
+                    &self.node,
+                    site,
+                    by,
+                    role,
+                    Decision::Allow,
+                    &[],
+                    &format!(
+                        "return of {site}'s sensors from {} approved by {by} ({role}); the \
+                         site's edge healthy for {healthy_ms} ms",
+                        self.node
+                    ),
+                );
+                Ok(json!({"approved": true, "by": by, "healthy_ms": healthy_ms}))
+            }
+            Err(e) => {
+                s.events
+                    .push(json!({"kind": "return_refused", "t_ms": t, "site": site,
+                    "node": self.node, "by": by, "role": role, "reason": e.code(),
+                    "detail": e.to_string()}));
+                return_audit(
+                    &mut s,
+                    t,
+                    &self.node,
+                    site,
+                    by,
+                    role,
+                    Decision::Deny,
+                    &[e.code()],
+                    &format!("return of {site}'s sensors refused: {e}"),
+                );
+                Err(format!("{}: {e}", e.code()))
+            }
+        }
     }
 
     pub fn status_json(&self) -> Value {
@@ -366,6 +493,9 @@ pub fn watch_start(
         misses: num("misses", u64::from(b.misses)).max(1) as u32,
         grace_ms: num("grace_ms", b.grace_ms),
     };
+    // RH-3: Q2's 60 s and the confirmation window; shorter only in harness tests.
+    let stable_ms = num("return_stable_ms", RETURN_STABLE_MS);
+    let confirm_ms = num("return_confirm_ms", RETURN_CONFIRM_MS);
     let generate = req.get("generate").and_then(Value::as_bool) == Some(true);
     let mac = open_mac(&shared, &label_of(req, &site), generate)?;
     let port = num("beacon_port", 0);
@@ -376,9 +506,11 @@ pub fn watch_start(
     let port = sock.local_addr().map_err(|e| e.to_string())?.port();
     let status = Arc::new(Mutex::new(
         json!({"lost": null, "rehomed": null, "stood_back": null, "decision": null,
-        "site_tracks": null, "beacons": 0, "refused_beacons": 0}),
+        "site_tracks": null, "beacons": 0, "refused_beacons": 0, "phase": "watching",
+        "return": null, "returned": null}),
     ));
     let stop = Arc::new(AtomicBool::new(false));
+    let ret = Arc::new(Mutex::new(ReturnSlot::default()));
     let w = Watch {
         node: node.clone(),
         cfg: cfg.clone(),
@@ -387,6 +519,7 @@ pub fn watch_start(
         route: route.clone(),
         status: status.clone(),
         stop: stop.clone(),
+        ret: ret.clone(),
     };
     {
         let mut s = shared.lock().unwrap();
@@ -405,6 +538,9 @@ pub fn watch_start(
             rank,
             route,
             status,
+            ret,
+            stable_ms,
+            confirm_ms,
         };
         run.watch(sock, mac, dcfg, stop);
     });
@@ -419,6 +555,17 @@ struct Run {
     rank: usize,
     route: FeedRoute,
     status: Arc<Mutex<Value>>,
+    ret: Arc<Mutex<ReturnSlot>>,
+    stable_ms: u64,
+    confirm_ms: u64,
+}
+
+/// How a phase after the loss ended.
+enum After {
+    /// Watch the site again.
+    Rearm,
+    /// The watch was stopped.
+    Stop,
 }
 
 impl Run {
@@ -427,56 +574,385 @@ impl Run {
     }
 
     fn watch(&self, sock: UdpSocket, mac: StoreMac, dcfg: DetectorConfig, stop: Arc<AtomicBool>) {
-        let mut w = SiteWatch::new(&self.cfg, dcfg);
-        let mut buf = [0u8; 512];
         let mut refused_event_ms: Option<u64> = None;
-        let lost = loop {
-            if stop.load(Ordering::Relaxed) {
+        loop {
+            let mut w = SiteWatch::new(&self.cfg, dcfg);
+            let lost = loop {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                self.beacon(&sock, &mac, &mut refused_event_ms, &mut |hb, rx| {
+                    let v = w.on_beacon(hb, rx).map_err(|r| r.code());
+                    self.status.lock().unwrap()["site_tracks"] = json!(w.site_tracks());
+                    v
+                });
+                if let Some(l) = w.poll(self.now()) {
+                    break l;
+                }
+            };
+            self.on_lost(&lost);
+            // Rank 1 at once; a lower rank leaves the ones above it the hold-off first, unless
+            // every one of them has already declined (RH-2: no waiting on a neighbour that said
+            // no).
+            while !may_claim_now(&self.cfg, self.rank, lost.observed_ms, self.now(), |n| {
+                self.route.declined(n)
+            }) {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let held = self.take(&lost);
+            // RH-3: from now on, the site's health (a beacon must be newer than any before).
+            let mut h = SiteHealth::new(&self.cfg, dcfg, self.stable_ms, &w.last_seqs());
+            let after = match held {
+                Some(added) => self.hold(&sock, &mac, &mut h, &stop, &added),
+                None => self.wait_back(&sock, &mac, &mut h, &stop),
+            };
+            if matches!(after, After::Stop) {
                 return;
             }
-            if let Ok((n, _)) = sock.recv_from(&mut buf) {
-                let rx = self.now();
-                let verdict = match Heartbeat::decode(&buf[..n], &mac) {
-                    Ok(Ok(hb)) => w.on_beacon(&hb, rx).map_err(|r| r.code()),
-                    Ok(Err(r)) => Err(r.code()),
-                    Err(_) => Err("BEACON_KEY_STORE"),
-                };
-                let key = if verdict.is_ok() {
-                    "beacons"
+            let t = self.now();
+            {
+                let mut st = self.status.lock().unwrap();
+                st["phase"] = json!("watching");
+                st["return"] = json!(null);
+            }
+            let mut s = self.shared.lock().unwrap();
+            s.events.push(
+                json!({"kind": "rehome_watching", "t_ms": t, "node": self.node,
+                "site": self.cfg.site_id, "rank": self.rank, "neighbours": self.cfg.neighbours,
+                "set_by": self.cfg.set_by, "again": true}),
+            );
+        }
+    }
+
+    /// Reads one beacon (or times out after 5 ms) and gives it to `accept` once its tag is
+    /// checked. Counts accepted and refused beacons; a refusal raises at most one event a
+    /// minute.
+    fn beacon(
+        &self,
+        sock: &UdpSocket,
+        mac: &StoreMac,
+        refused_event_ms: &mut Option<u64>,
+        accept: &mut dyn FnMut(&Heartbeat, u64) -> Result<(), &'static str>,
+    ) {
+        let mut buf = [0u8; 512];
+        let Ok((n, _)) = sock.recv_from(&mut buf) else {
+            return;
+        };
+        let rx = self.now();
+        let verdict = match Heartbeat::decode(&buf[..n], mac) {
+            Ok(Ok(hb)) => accept(&hb, rx),
+            Ok(Err(r)) => Err(r.code()),
+            Err(_) => Err("BEACON_KEY_STORE"),
+        };
+        let key = if verdict.is_ok() {
+            "beacons"
+        } else {
+            "refused_beacons"
+        };
+        {
+            let mut st = self.status.lock().unwrap();
+            st[key] = json!(st[key].as_u64().unwrap_or(0) + 1);
+        }
+        if let Err(code) = verdict {
+            if refused_event_ms.is_none_or(|t| rx >= t + REFUSED_EVENT_EVERY_MS) {
+                *refused_event_ms = Some(rx);
+                let mut s = self.shared.lock().unwrap();
+                s.events
+                    .push(json!({"kind": "rehome_beacon_refused", "t_ms": rx,
+                    "site": self.cfg.site_id, "reason": code}));
+            }
+        }
+    }
+
+    /// Reads beacons into `h` and updates the status. Returns whether the site is healthy.
+    fn health_step(
+        &self,
+        sock: &UdpSocket,
+        mac: &StoreMac,
+        h: &mut SiteHealth,
+        refused: &mut Option<u64>,
+    ) -> (bool, u64) {
+        self.beacon(sock, mac, refused, &mut |hb, rx| {
+            h.on_beacon(hb, rx).map_err(|r| r.code())
+        });
+        let now = self.now();
+        let healthy = h.poll(now);
+        let (ms, ready) = (h.healthy_ms(now), h.ready(now));
+        {
+            let mut r = self.ret.lock().unwrap();
+            r.healthy_ms = ms;
+            r.need_ms = h.stable_ms();
+        }
+        self.status.lock().unwrap()["return"] = json!({"healthy": healthy, "healthy_ms": ms,
+            "ready": ready, "need_ms": h.stable_ms(), "site_tracks": h.tracks(now)});
+        (healthy, now)
+    }
+
+    /// RH-3: this neighbour holds the site's feeds. It watches the site's health, says when
+    /// a return may be approved, and carries out an approved return.
+    fn hold(
+        &self,
+        sock: &UdpSocket,
+        mac: &StoreMac,
+        h: &mut SiteHealth,
+        stop: &AtomicBool,
+        added: &[nexus_ingest::SensorId],
+    ) -> After {
+        {
+            let mut r = self.ret.lock().unwrap();
+            *r = ReturnSlot {
+                held: true,
+                need_ms: h.stable_ms(),
+                ..ReturnSlot::default()
+            };
+        }
+        self.status.lock().unwrap()["phase"] = json!("holding");
+        let site = &self.cfg.site_id;
+        let mut refused = None;
+        let mut announced = false;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return After::Stop;
+            }
+            // One time for the check, the shared figures and the event.
+            let (_, now) = self.health_step(sock, mac, h, &mut refused);
+            let ready = h.ready(now);
+            if ready != announced {
+                announced = ready;
+                let kind = if ready {
+                    "return_ready"
                 } else {
-                    "refused_beacons"
+                    "return_not_ready"
                 };
-                {
-                    let mut st = self.status.lock().unwrap();
-                    st[key] = json!(st[key].as_u64().unwrap_or(0) + 1);
-                    st["site_tracks"] = json!(w.site_tracks());
-                }
-                if let Err(code) = verdict {
-                    if refused_event_ms.is_none_or(|t| rx >= t + REFUSED_EVENT_EVERY_MS) {
-                        refused_event_ms = Some(rx);
+                let mut s = self.shared.lock().unwrap();
+                s.events
+                    .push(json!({"kind": kind, "t_ms": now, "site": site,
+                    "node": self.node, "healthy_ms": h.healthy_ms(now),
+                    "need_ms": h.stable_ms()}));
+            }
+            let approved = self.ret.lock().unwrap().approved.take();
+            let Some((by, role)) = approved else {
+                continue;
+            };
+            let done = self.give_back(sock, mac, h, stop, added, &by, &role);
+            let mut r = self.ret.lock().unwrap();
+            r.busy = false;
+            if done {
+                r.held = false;
+                return After::Rearm;
+            }
+            drop(r);
+            announced = false;
+            self.status.lock().unwrap()["phase"] = json!("holding");
+        }
+    }
+
+    /// RH-3: the approved return. Returns true when the site carries its own feeds again;
+    /// false when the feeds stayed (or came back) here.
+    #[allow(clippy::too_many_arguments)]
+    fn give_back(
+        &self,
+        sock: &UdpSocket,
+        mac: &StoreMac,
+        h: &mut SiteHealth,
+        stop: &AtomicBool,
+        added: &[nexus_ingest::SensorId],
+        by: &str,
+        role: &str,
+    ) -> bool {
+        let site = &self.cfg.site_id;
+        self.status.lock().unwrap()["phase"] = json!("returning");
+        let mut refused = None;
+        // The edge must still be healthy as the route moves.
+        if !self.health_step(sock, mac, h, &mut refused).0 {
+            self.aborted(by, role, "before_switch", true);
+            return false;
+        }
+        if let Err(e) = self.route.release(&self.cfg, &self.node) {
+            let t = self.now();
+            let mut s = self.shared.lock().unwrap();
+            s.events
+                .push(json!({"kind": "return_aborted", "t_ms": t, "site": site,
+                "node": self.node, "by": by, "phase": "switch", "reason": e.code(),
+                "detail": e.to_string(), "feeds": "neighbour"}));
+            return false;
+        }
+        let switched = self.now();
+        {
+            let mut s = self.shared.lock().unwrap();
+            // The feeds now go home, so this edge stops watching the sensors it added (they
+            // would be reported silent here). Their bindings stay until the return is done.
+            for id in added {
+                s.ingest.remove_sensor(*id);
+            }
+            s.events.push(
+                json!({"kind": "return_switched", "t_ms": switched, "site": site,
+                "node": self.node, "by": by, "path": "primary"}),
+            );
+        }
+        // Make before break: this edge keeps the site's sensors bound until the site has
+        // stayed healthy with its feeds for the confirmation window.
+        while self.now().saturating_sub(switched) < self.confirm_ms {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            if !self.health_step(sock, mac, h, &mut refused).0 {
+                // Registered again before the route comes back, under the tracking lock, so
+                // the first datagram back finds its sensor (as RH-1's take).
+                let back = {
+                    let mut s = self.shared.lock().unwrap();
+                    let t = link::now_ms(&s);
+                    for x in self.cfg.sensors.iter() {
+                        let sensor = self.sensor_of(x);
+                        if added.contains(&sensor.id) {
+                            let _ = s.ingest.add_sensor(sensor, t);
+                        }
+                    }
+                    self.route.claim(&self.cfg, &self.node).is_ok()
+                };
+                self.aborted(by, role, "during_return", back);
+                return false;
+            }
+        }
+        let t = self.now();
+        let tracks = h.tracks(t);
+        let mut s = self.shared.lock().unwrap();
+        let mut sensors = Vec::new();
+        for x in &self.cfg.sensors {
+            let id = nexus_ingest::SensorId {
+                sac: x.sac,
+                sic: x.sic,
+            };
+            s.feeds.unbind(id);
+            sensors.push(id.to_string());
+        }
+        let msg = format!(
+            "Site {site}'s {} sensors returned home from {}, approved by {by} ({role}); the \
+             site's edge was healthy for {} ms and carried its feeds for {} ms with no break",
+            sensors.len(),
+            self.node,
+            h.healthy_ms(t),
+            t.saturating_sub(switched)
+        );
+        s.events
+            .push(json!({"kind": "sensors_returned", "t_ms": t, "site": site,
+            "neighbor": self.node, "approved_by": by, "role": role, "sensors": sensors,
+            "switched_at_ms": switched, "confirm_ms": self.confirm_ms, "site_tracks": tracks}));
+        s.events.push(
+            json!({"kind": "alert", "t_ms": t, "level": "ADVISORY", "priority": "P3",
+            "audience": P1_AUDIENCE, "message": msg}),
+        );
+        return_audit(
+            &mut s,
+            t,
+            &self.node,
+            site,
+            by,
+            role,
+            Decision::Allow,
+            &[],
+            &msg,
+        );
+        drop(s);
+        {
+            let mut st = self.status.lock().unwrap();
+            st["rehomed"] = json!(null);
+            st["returned"] = json!({"at_ms": t, "by": by, "switched_at_ms": switched});
+        }
+        true
+    }
+
+    /// RH-3: the edge dropped before or during the return. The feeds stay here (`back`: the
+    /// route is held here again); otherwise nobody holds them and CORE-6 sees the gap.
+    fn aborted(&self, by: &str, role: &str, phase: &str, back: bool) {
+        let site = &self.cfg.site_id;
+        let t = self.now();
+        self.status.lock().unwrap()["return_aborted"] = json!({"t_ms": t, "phase": phase,
+            "feeds": if back { "neighbour" } else { "none" }});
+        let mut s = self.shared.lock().unwrap();
+        s.events
+            .push(json!({"kind": "return_aborted", "t_ms": t, "site": site,
+            "node": self.node, "by": by, "phase": phase, "reason": "RETURN_EDGE_DROPPED",
+            "feeds": if back { "neighbour" } else { "none" }}));
+        let (level, priority, msg) = if back {
+            (
+                "CAUTION",
+                "P3",
+                format!(
+                    "Return of site {site}'s sensors (approved by {by}) \
+                stopped: the site's edge dropped {}; the feeds stay on {}",
+                    phase.replace('_', " "),
+                    self.node
+                ),
+            )
+        } else {
+            (
+                "WARNING",
+                "P1",
+                format!(
+                    "Return of site {site}'s sensors (approved by {by}) \
+                stopped: the site's edge dropped during the return and {} could not take the \
+                feeds back",
+                    self.node
+                ),
+            )
+        };
+        s.events.push(
+            json!({"kind": "alert", "t_ms": t, "level": level, "priority": priority,
+            "audience": P1_AUDIENCE, "message": msg.clone()}),
+        );
+        return_audit(
+            &mut s,
+            t,
+            &self.node,
+            site,
+            by,
+            role,
+            Decision::Deny,
+            &["RETURN_EDGE_DROPPED"],
+            &msg,
+        );
+    }
+
+    /// RH-3: this neighbour does not hold the feeds (it declined, or stood back). Once nobody
+    /// holds them and the site has been healthy for the stable period (and the route has been
+    /// free for a confirmation window), it clears RH-2's markers and watches the site again.
+    fn wait_back(
+        &self,
+        sock: &UdpSocket,
+        mac: &StoreMac,
+        h: &mut SiteHealth,
+        stop: &AtomicBool,
+    ) -> After {
+        self.status.lock().unwrap()["phase"] = json!("waiting_back");
+        let mut refused = None;
+        let mut free_since: Option<u64> = None;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return After::Stop;
+            }
+            self.health_step(sock, mac, h, &mut refused);
+            let now = self.now();
+            free_since = match self.route.owner() {
+                Ok(None) => Some(free_since.unwrap_or(now)),
+                _ => None,
+            };
+            let free = free_since.is_some_and(|f| now.saturating_sub(f) > self.confirm_ms);
+            if free && h.ready(now) {
+                if let Ok(n) = self.route.clear_marks(&self.cfg) {
+                    if n > 0 {
                         let mut s = self.shared.lock().unwrap();
                         s.events
-                            .push(json!({"kind": "rehome_beacon_refused", "t_ms": rx,
-                            "site": self.cfg.site_id, "reason": code}));
+                            .push(json!({"kind": "rehome_declines_cleared", "t_ms": now,
+                            "site": self.cfg.site_id, "node": self.node, "cleared": n}));
                     }
                 }
+                return After::Rearm;
             }
-            if let Some(l) = w.poll(self.now()) {
-                break l;
-            }
-        };
-        self.on_lost(&lost);
-        // Rank 1 at once; a lower rank leaves the ones above it the hold-off first, unless
-        // every one of them has already declined (RH-2: no waiting on a neighbour that said no).
-        while !may_claim_now(&self.cfg, self.rank, lost.observed_ms, self.now(), |n| {
-            self.route.declined(n)
-        }) {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(2));
         }
-        self.take(&lost);
     }
 
     fn on_lost(&self, l: &SiteLost) {
@@ -496,32 +972,43 @@ impl Run {
 
     /// Registers the site's signed sensors here, or nothing: a sensor that clashes with one
     /// this edge already has, or a source already bound, stops the whole move (fail closed).
-    fn prepare(&self, s: &mut link::Shared, t: u64) -> Result<(), String> {
+    /// One of the site's signed sensors, as this edge's ingest registers it.
+    fn sensor_of(&self, x: &nexus_rehome::SiteSensor) -> nexus_ingest::Sensor {
+        nexus_ingest::Sensor {
+            id: nexus_ingest::SensorId {
+                sac: x.sac,
+                sic: x.sic,
+            },
+            kind: match x.kind {
+                Kind::Radar => nexus_ingest::SensorKind::Radar,
+                Kind::Adsb => nexus_ingest::SensorKind::Adsb,
+            },
+            name: format!("{} ({})", x.name, self.cfg.site_id),
+            lat: x.lat,
+            lon: x.lon,
+        }
+    }
+
+    fn prepare(&self, s: &mut link::Shared, t: u64) -> Result<Vec<nexus_ingest::SensorId>, String> {
         let bound: std::collections::BTreeSet<SocketAddr> =
             s.feeds.bound().map(|(a, _)| *a).collect();
         if let Some(x) = self.cfg.sensors.iter().find(|x| bound.contains(&x.source)) {
             return Err(format!("source {} is already bound here", x.source));
         }
+        let mut added = Vec::new();
         for x in &self.cfg.sensors {
-            let sensor = nexus_ingest::Sensor {
-                id: nexus_ingest::SensorId {
-                    sac: x.sac,
-                    sic: x.sic,
-                },
-                kind: match x.kind {
-                    Kind::Radar => nexus_ingest::SensorKind::Radar,
-                    Kind::Adsb => nexus_ingest::SensorKind::Adsb,
-                },
-                name: format!("{} ({})", x.name, self.cfg.site_id),
-                lat: x.lat,
-                lon: x.lon,
-            };
-            s.ingest.add_sensor(sensor, t)?;
+            let sensor = self.sensor_of(x);
+            let id = sensor.id;
+            if s.ingest.add_sensor(sensor, t)? {
+                added.push(id);
+            }
         }
-        Ok(())
+        Ok(added)
     }
 
-    fn take(&self, lost: &SiteLost) {
+    /// Returns the sensors it added when it took the feeds (RH-3 removes exactly those when
+    /// they go home); `None` when it did not take them.
+    fn take(&self, lost: &SiteLost) -> Option<Vec<nexus_ingest::SensorId>> {
         let site = self.cfg.site_id.clone();
         // All under the tracking lock: the feed route moves while it is held, so the first
         // datagram on the new path waits for it and finds its source already bound.
@@ -541,26 +1028,37 @@ impl Run {
             "limit": room.limit, "t_ms": t});
         if !room.fits() {
             self.decline(&mut s, t, &room);
-            return;
+            return None;
         }
-        if let Err(why) = self.prepare(&mut s, t) {
-            drop(s);
-            self.failed(t, "REHOME_SENSOR_CONFLICT", &why);
-            return;
-        }
+        let added = match self.prepare(&mut s, t) {
+            Ok(a) => a,
+            Err(why) => {
+                drop(s);
+                self.failed(t, "REHOME_SENSOR_CONFLICT", &why);
+                return None;
+            }
+        };
         match self.route.claim(&self.cfg, &self.node) {
             Ok(()) => {}
             Err(RouteError::Taken(owner)) => {
+                // RH-3: a neighbour that did not take the feeds keeps none of the site's
+                // sensors (they would only be reported silent here).
+                for id in &added {
+                    s.ingest.remove_sensor(*id);
+                }
                 self.status.lock().unwrap()["stood_back"] = json!({"owner": owner, "t_ms": t});
                 s.events
                     .push(json!({"kind": "rehome_stood_back", "t_ms": t, "site": site,
                     "node": self.node, "rank": self.rank, "owner": owner}));
-                return;
+                return None;
             }
             Err(e) => {
+                for id in &added {
+                    s.ingest.remove_sensor(*id);
+                }
                 drop(s);
                 self.failed(t, e.code(), &e.to_string());
-                return;
+                return None;
             }
         }
         let mut sensors = Vec::new();
@@ -573,7 +1071,7 @@ impl Run {
             if let Err(e) = s.feeds.bind(id, x.source) {
                 drop(s);
                 self.failed(t, "REHOME_BIND_FAILED", &e.to_string());
-                return;
+                return None;
             }
             sensors.push(id.to_string());
         }
@@ -607,6 +1105,7 @@ impl Run {
             &["SITE_EDGES_LOST"],
             &msg,
         );
+        Some(added)
     }
 
     /// RH-2: no room (or the site's load unknown): nothing registered, nothing bound, no own

@@ -928,6 +928,7 @@ name = "nexus-core"
 version = "0.1.0"
 dependencies = [
  "nexus-bus",
+ "nexus-console-server",
  "nexus-core-state",
  "nexus-harness-control",
  "nexus-health-forecast",

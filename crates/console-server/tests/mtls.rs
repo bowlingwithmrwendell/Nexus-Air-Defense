@@ -5,6 +5,7 @@
 //! |---|---|
 //! | Served only over mTLS; a browser without a client certificate gets nothing | `no_card_gets_nothing`, `plain_http_gets_nothing`, the refused-card tests |
 //! | No login or token kept between sessions | `the_page_says_store_nothing_and_clears_the_site` (+ console/test for the code) |
+//! | C-7: the failover controls get the name and role from the card, never the request | `failover_controls_take_name_and_role_from_the_card` |
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -38,6 +39,26 @@ const PICTURE: &str = r#"{"frame_ms":100,"picture_ms":90,"link":"ISOLATED","trac
 impl nexus_console_server::TrackFeed for TestFeed {
     fn latest(&self) -> Option<Arc<str>> {
         Some(Arc::from(PICTURE))
+    }
+}
+
+/// C-7: stands in for the core: answers with the name and role it was given.
+struct TestCore;
+impl nexus_console_server::FailoverControl for TestCore {
+    fn state(&self, principal: &str, role: &str) -> String {
+        format!(r#"{{"state":"{principal}|{role}"}}"#)
+    }
+    fn act(
+        &self,
+        action: nexus_console_server::FailoverAction,
+        principal: &str,
+        role: &str,
+    ) -> (bool, String) {
+        let ok = role == nexus_console_server::SHIFT_SUPERVISOR_ROLE;
+        (
+            ok,
+            format!(r#"{{"act":"{}|{principal}|{role}"}}"#, action.as_str()),
+        )
     }
 }
 
@@ -94,7 +115,12 @@ fn start_site(pki: TestPki, crl: Option<String>, files_from: Option<&std::path::
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let stop = Arc::new(AtomicBool::new(false));
-    let site = Arc::new(Site::load(&dir).unwrap().with_feed(Arc::new(TestFeed)));
+    let site = Arc::new(
+        Site::load(&dir)
+            .unwrap()
+            .with_feed(Arc::new(TestFeed))
+            .with_failover(Arc::new(TestCore)),
+    );
     let s = stop.clone();
     std::thread::spawn(move || serve(listener, config, site, s));
     Console {
@@ -111,6 +137,15 @@ fn start() -> Console {
 
 /// One GET over TLS. `Err` = the connection was refused or produced no reply.
 fn get(c: &Console, card: Option<&TestCert>, path: &str) -> Result<String, String> {
+    send(
+        c,
+        card,
+        &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+    )
+}
+
+/// One request over TLS, as given. `Err` = the connection was refused or produced no reply.
+fn send(c: &Console, card: Option<&TestCert>, request: &str) -> Result<String, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = RootCertStore::empty();
     roots
@@ -136,10 +171,8 @@ fn get(c: &Console, card: Option<&TestCert>, path: &str) -> Result<String, Strin
     let conn = ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap())
         .unwrap();
     let mut tls = StreamOwned::new(conn, tcp);
-    tls.write_all(
-        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes(),
-    )
-    .map_err(|e| e.to_string())?;
+    tls.write_all(request.as_bytes())
+        .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     match tls.read_to_end(&mut out) {
         Ok(_) if !out.is_empty() => Ok(String::from_utf8_lossy(&out).into_owned()),
@@ -356,4 +389,47 @@ fn one_connection_carries_many_polls() {
         per_poll < Duration::from_millis(20),
         "{per_poll:?} per poll"
     );
+}
+
+#[test]
+fn failover_controls_take_name_and_role_from_the_card() {
+    let c = start();
+    let post = |card: Option<&TestCert>, path: &str, extra: &str| {
+        send(
+            &c,
+            card,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-Nexus-Ack: 1\r\n{extra}Connection: close\r\n\r\n"
+            ),
+        )
+    };
+    let r = get(&c, Some(&c.pki.operator), "/failover").unwrap();
+    assert!(
+        r.ends_with(r#"{"state":"Test Operator 01|operator"}"#),
+        "{r}"
+    );
+    let r = get(&c, Some(&c.pki.supervisor), "/failover").unwrap();
+    assert!(
+        r.ends_with(r#"{"state":"Test Supervisor 01|ATC_SHIFT_SUPERVISOR"}"#),
+        "{r}"
+    );
+    let r = post(Some(&c.pki.supervisor), "/failover/now", "").unwrap();
+    assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+    assert!(r.ends_with(r#"{"act":"FAIL_OVER_NOW|Test Supervisor 01|ATC_SHIFT_SUPERVISOR"}"#));
+    // An operator's card claiming the role in the request is still an operator.
+    let r = post(
+        Some(&c.pki.operator),
+        "/failover/failback",
+        "X-Role: ATC_SHIFT_SUPERVISOR\r\nX-Principal: Test Supervisor 01\r\n",
+    )
+    .unwrap();
+    assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+    assert!(
+        r.ends_with(r#"{"act":"FAILBACK|Test Operator 01|operator"}"#),
+        "{r}"
+    );
+    // No card, or a revoked one: nothing at all.
+    assert!(post(None, "/failover/now", "").is_err());
+    assert!(post(Some(&c.pki.revoked), "/failover/now", "").is_err());
+    assert!(get(&c, None, "/failover").is_err());
 }

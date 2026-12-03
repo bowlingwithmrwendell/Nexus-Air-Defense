@@ -196,6 +196,21 @@ impl Sender {
             .map_err(|e| (e, Some(bytes)))
     }
 
+    /// RH-4 (#420): seals `notes` (and any `tracks`) into one batch envelope (N-4) and
+    /// publishes it; returns once the server has it. A note is never sent unsealed.
+    pub fn send_notes(
+        &mut self,
+        store: &KeyStore,
+        keys: &LinkKeys,
+        batch_id: &str,
+        tracks: Vec<Value>,
+        notes: Vec<Value>,
+    ) -> Result<(), UplinkError> {
+        let env = nexus_track_link::seal_batch_with_notes(store, keys, batch_id, tracks, notes)
+            .map_err(|e| UplinkError::Seal(e.to_string()))?;
+        self.replay([env.to_string().into_bytes()]).map(|_| ())
+    }
+
     /// Publishes envelopes already sealed (the N-5 buffer on rejoin, N-6) in the order given,
     /// on this one connection, and waits for the server to confirm them (at most
     /// [`SEND_TIMEOUT`]). `Ok(n)`: all `n` reached the server. `Err`: treat none as delivered and
@@ -275,7 +290,25 @@ struct Shared {
     refused_by: BTreeMap<&'static str, u64>,
     /// CORE-6: when each edge's last envelope (track batch or presence) was accepted.
     last_seen: BTreeMap<String, u64>,
+    /// RH-4: notes from accepted batches, until the core takes them.
+    notes: Vec<ReceivedNote>,
 }
+
+/// RH-4 (#420): a note that arrived inside an accepted sealed batch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReceivedNote {
+    /// The edge whose keys sealed the batch (the subject was checked against it): the sender.
+    pub edge: String,
+    pub note: Value,
+    /// The batch's own time (its UUIDv7), Unix ms.
+    pub batch_ms: u64,
+    /// When the core accepted the batch, Unix ms.
+    pub at_ms: u64,
+}
+
+/// RH-4: the most notes the intake keeps waiting for the core (more are dropped and counted in
+/// `refused_by` as `NOTES_OVERFLOW`; the core takes them every 50 ms).
+pub const NOTES_WAITING_MAX: usize = 1_000;
 
 fn epoch_ms() -> u64 {
     SystemTime::now()
@@ -374,12 +407,26 @@ impl Intake {
                             .take(256)
                             .any(|w| w == BATCH_MARK);
                         let mut audit = None;
+                        let mut notes = Vec::new();
                         let opened: Result<Vec<Value>, _> = {
                             let g = store.lock().unwrap_or_else(|p| p.into_inner());
                             if batch {
-                                receiver.open_batch_from(&g, &subject, &payload, now, &mut |e| {
-                                    audit = Some(e)
-                                })
+                                receiver
+                                    .open_batch_with_notes_from(
+                                        &g,
+                                        &subject,
+                                        &payload,
+                                        now,
+                                        &mut |e| audit = Some(e),
+                                    )
+                                    .map(|b| {
+                                        notes = b
+                                            .notes
+                                            .into_iter()
+                                            .map(|n| (n, b.batch_ms))
+                                            .collect();
+                                        b.tracks
+                                    })
                             } else {
                                 receiver
                                     .open_from(&g, &subject, &payload, now, &mut |e| {
@@ -407,6 +454,20 @@ impl Intake {
                                     // subject was checked against its edge (EdgeMismatch).
                                     if let Some(edge) = subject.strip_prefix("nad.track.") {
                                         sh.last_seen.insert(edge.to_string(), now);
+                                        for (note, batch_ms) in notes {
+                                            if sh.notes.len() >= NOTES_WAITING_MAX {
+                                                *sh.refused_by
+                                                    .entry("NOTES_OVERFLOW")
+                                                    .or_default() += 1;
+                                                continue;
+                                            }
+                                            sh.notes.push(ReceivedNote {
+                                                edge: edge.to_string(),
+                                                note,
+                                                batch_ms,
+                                                at_ms: now,
+                                            });
+                                        }
                                     }
                                 }
                                 Err(why) => {
@@ -497,6 +558,13 @@ impl Intake {
     pub fn last_seen(&self) -> BTreeMap<String, u64> {
         let sh = self.shared.lock().unwrap_or_else(|p| p.into_inner());
         sh.last_seen.clone()
+    }
+
+    /// RH-4 (#420): every note accepted since the last call, oldest first. Each note passed
+    /// the N-4 checks of the batch it came in; what it may change is the core's rule.
+    pub fn take_notes(&self) -> Vec<ReceivedNote> {
+        let mut sh = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut sh.notes)
     }
 
     /// Counts so far, with the lag of what was opened since the last call.

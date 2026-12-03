@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nexus_bus::TlsFiles;
 use nexus_keystore::{pin_from_env, KeyStore, KeyStoreConfig};
 use nexus_node_mode::Mode;
-use nexus_track_link::{seal, seal_batch, LinkKeys};
+use nexus_track_link::{seal, seal_batch, seal_batch_with_notes, LinkKeys};
 use nexus_uplink::{BusConfig, Sender};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
@@ -618,4 +618,365 @@ fn the_shipped_core_refuses_a_bad_site_list() {
     );
     assert!(err.contains("EDGE_IN_TWO_SITES"), "{err}");
     keys_a.destroy(&st).unwrap();
+}
+
+// ---- RH-4 (#420): neighbours tell the core about re-homing --------------------------------------
+
+/// A signed site configuration (RH-1's form), signed with the test's configuration key.
+fn site_file(
+    dir: &Path,
+    site: &str,
+    hosts: &[&str],
+    neighbours: &[&str],
+    key: &SigningKey,
+) -> PathBuf {
+    let text = json!({
+        "site_id": site, "hosts": hosts, "neighbours": neighbours,
+        "sensors": [{"sac": 0, "sic": 1, "kind": "radar", "name": "radar-a", "lat": 32.9,
+                     "lon": -97.04, "source": "127.0.0.1:39001"}],
+        "set_by": "ops.test", "issued_utc": "2026-12-03T10:00:00Z"})
+    .to_string();
+    let sig: Signature = key.sign(text.as_bytes());
+    let p = dir.join(format!("site-{site}-{}.json", nexus_test_net::free_port()));
+    std::fs::write(
+        &p,
+        json!({"config": text, "signature": hex(sig.to_der().as_bytes())}).to_string(),
+    )
+    .unwrap();
+    p
+}
+
+/// The neighbour's note in a sealed batch of its own (N-4), as `nexus-edge` sends it.
+fn note_batch(st: &KeyStore, keys: &LinkKeys, n: u64, kind: nexus_rehome::NoteKind) -> Vec<u8> {
+    let note = nexus_rehome::Note::new(kind, "SW-04").to_json();
+    seal_batch_with_notes(st, keys, &uuid_v7(now_ms(), n), Vec::new(), vec![note])
+        .unwrap()
+        .to_string()
+        .into_bytes()
+}
+
+impl Core {
+    /// Every line for `ms`.
+    fn lines_for(&self, ms: u64) -> Vec<Value> {
+        let end = Instant::now() + Duration::from_millis(ms);
+        let mut out = Vec::new();
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            if let Ok(v) = self.lines.recv_timeout(left) {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    /// Lines up to and including the first `event`.
+    fn until(&self, event: &str) -> Vec<Value> {
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut out = Vec::new();
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            let v = self
+                .lines
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("no {event} from the core: {out:?}"));
+            let done = v["event"] == event;
+            out.push(v);
+            if done {
+                return out;
+            }
+        }
+    }
+}
+
+fn of<'a>(lines: &'a [Value], event: &str) -> Vec<&'a Value> {
+    lines.iter().filter(|v| v["event"] == event).collect()
+}
+
+/// The site SW-04 (edges `a`, `b`) with its signed list naming `n1`; `rogue` is trusted but not
+/// listed. Returns the core command.
+fn rehome_core(bus: &Bus, edges: &[(&str, &str)], a: &str, b: &str, n1: &str) -> Command {
+    let trusted = edges
+        .iter()
+        .map(|(e, k)| format!("{e}:{k}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut cmd = core_cmd(&bus.cfg("core"), &trusted);
+    cmd.env("NAD_SITES", format!("SW-04={a}+{b}"));
+    let f = site_file(&bus.dir, "SW-04", &[a, b], &[n1], &mode_key());
+    cmd.env("NAD_REHOME_SITES", format!("SW-04={}", f.display()));
+    cmd
+}
+
+/// RH-4 (TC-G-10 neighbour path, on the shipped core): the listed neighbour's `sensors_rehomed`
+/// note, inside its sealed batch, makes the lost sector REHOMED with no track shown stale and no
+/// NO COVERAGE. While the core still hears the site, the same note changes nothing and is
+/// refused when its hold runs out. A trusted edge that is not listed, and a note sealed with
+/// keys the core does not trust, are refused and audited and change nothing.
+#[test]
+fn a_listed_neighbours_rehome_note_moves_a_lost_sector_to_rehomed() {
+    use nexus_rehome::NoteKind::SensorsRehomed;
+    let Some((_l, bin)) = ready() else { return };
+    let bus = Bus::start(&bin);
+    let st = store();
+    let ids: Vec<(String, String)> = (11..15).map(|n| (edge(n), key_id())).collect();
+    let keys: Vec<LinkKeys> = ids
+        .iter()
+        .map(|(e, k)| LinkKeys::generate(&st, e, k).unwrap())
+        .collect();
+    let (a, b, n1, rogue) = (&ids[0].0, &ids[1].0, &ids[2].0, &ids[3].0);
+    let pairs: Vec<(&str, &str)> = ids.iter().map(|(e, k)| (e.as_str(), k.as_str())).collect();
+    let core = start(rehome_core(&bus, &pairs, a, b, n1));
+    let w = core.until("rehome_notes_watch");
+    assert_eq!(
+        w.last().unwrap()["sectors"],
+        json!([{"sector": "SW-04", "neighbours": [n1]}])
+    );
+    let mut s: Vec<Sender> = ids
+        .iter()
+        .map(|(e, _)| Sender::connect(&bus.cfg("edge"), e).unwrap())
+        .collect();
+    let presence = |k: &LinkKeys, n: u64| {
+        seal_batch(&st, k, &uuid_v7(now_ms(), n), Vec::new())
+            .unwrap()
+            .to_string()
+            .into_bytes()
+    };
+    let mut t = track(a, now_ms(), 1);
+    t["sensor_fusion"] = json!({"source_count": 1, "confidence_score": 0.9,
+        "covariance_matrix_3x3": [30000.0, 0.0, 0.0, 0.0, 30000.0, 0.0, 0.0, 0.0, 900.0]});
+    s[0].send_track(&st, &keys[0], t).unwrap();
+    core.next("track_accepted");
+
+    // 1. While the site still speaks: the listed neighbour's note is held, changes nothing, and
+    //    is refused when the hold runs out; the unlisted edge's note is refused at once.
+    s[2].replay([note_batch(&st, &keys[2], 100, SensorsRehomed)])
+        .unwrap();
+    s[3].replay([note_batch(&st, &keys[3], 101, SensorsRehomed)])
+        .unwrap();
+    let mut live = Vec::new();
+    for k in 0..8u64 {
+        s[0].replay([presence(&keys[0], 200 + k)]).unwrap();
+        live.extend(core.lines_for(250));
+    }
+    let held = of(&live, "rehome_note_held");
+    assert_eq!(held.len(), 1, "{live:?}");
+    assert_eq!(held[0]["from"], json!(n1));
+    let refused: Vec<&Value> = of(&live, "rehome_note_refused");
+    let reasons: Vec<(&Value, &Value)> =
+        refused.iter().map(|r| (&r["from"], &r["reason"])).collect();
+    assert_eq!(
+        reasons,
+        vec![
+            (&json!(rogue), &json!("REHOME_NOTE_NOT_LISTED")),
+            (&json!(n1), &json!("REHOME_NOTE_NOT_LOST")),
+        ],
+        "{live:?}"
+    );
+    for r in &refused {
+        assert_eq!(r["audit"]["decision"], "DENY", "{r}");
+        assert_eq!(r["audit"]["action"], "SECTOR_REHOME_NOTE", "{r}");
+    }
+    assert!(
+        of(&live, "sensors_rehomed").is_empty() && of(&live, "site_lost").is_empty(),
+        "a note for a LIVE sector changed coverage: {live:?}"
+    );
+
+    // 2. The site's edges stop. At once: the unlisted edge, and a note sealed with keys the
+    //    core does not trust (on the neighbour's own subject). ~300 ms later the real neighbour.
+    let t0 = now_ms();
+    let forged = LinkKeys::generate(&st, n1, &key_id()).unwrap();
+    s[2].replay([note_batch(&st, &forged, 300, SensorsRehomed)])
+        .unwrap();
+    s[3].replay([note_batch(&st, &keys[3], 301, SensorsRehomed)])
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    s[2].replay([note_batch(&st, &keys[2], 302, SensorsRehomed)])
+        .unwrap();
+    let lost = core.until("rehome_note_accepted");
+    let rehomed = of(&lost, "sensors_rehomed")[0];
+    let site_lost = of(&lost, "site_lost");
+    assert_eq!(site_lost.len(), 1, "{lost:?}");
+    let forged_refusal = of(&lost, "track_refused");
+    assert_eq!(
+        forged_refusal[0]["audit"]["threat_indicators"][0], "UNKNOWN_KEY",
+        "{lost:?}"
+    );
+    let refusals = of(&lost, "rehome_note_refused");
+    assert_eq!(refusals.len(), 1, "{lost:?}");
+    assert_eq!(refusals[0]["reason"], "REHOME_NOTE_NOT_LISTED");
+    let acc = of(&lost, "rehome_note_accepted");
+    assert_eq!(acc.len(), 1, "{lost:?}");
+    assert_eq!(acc[0]["from"], json!(n1));
+    assert_eq!(acc[0]["audit"]["decision"], "ALLOW");
+    assert_eq!(rehomed["neighbour"], json!(n1));
+    assert_eq!(
+        rehomed["stale_tracks"], 0,
+        "the neighbour carries them: {rehomed}"
+    );
+    let (lost_ms, re_ms) = (
+        site_lost[0]["t_ms"].as_u64().unwrap(),
+        rehomed["t_ms"].as_u64().unwrap(),
+    );
+    eprintln!(
+        "RH-4 rehome: site_lost {} ms after the edges stopped; REHOMED {} ms after site_lost; \
+         note held {} ms",
+        lost_ms.saturating_sub(t0),
+        re_ms - lost_ms,
+        acc[0]["held_ms"]
+    );
+    assert!(re_ms - lost_ms <= 100, "{lost:?}");
+    let cov = of(&lost, "coverage");
+    assert_eq!(cov[0]["sectors"][0]["coverage"], "REHOMED", "{lost:?}");
+    // CORE-6's deadline does not fire on a re-homed sector.
+    let after = core.lines_for(1_500);
+    assert!(of(&after, "coverage_gap").is_empty(), "{after:?}");
+
+    drop(core);
+    forged.destroy(&st).unwrap();
+    for k in keys {
+        k.destroy(&st).unwrap();
+    }
+}
+
+/// RH-4 (TC-G-10 no-neighbour path, on the shipped core): the listed neighbour's
+/// `rehome_no_neighbour_room` note gives NO COVERAGE (every console, WARNING, P1, last track
+/// stale) at the moment the core declares the site lost, instead of CORE-6's deadline ~0.9 s
+/// later.
+#[test]
+fn a_no_room_note_gives_no_coverage_at_the_loss() {
+    let Some((_l, bin)) = ready() else { return };
+    let bus = Bus::start(&bin);
+    let st = store();
+    let ids: Vec<(String, String)> = (21..24).map(|n| (edge(n), key_id())).collect();
+    let keys: Vec<LinkKeys> = ids
+        .iter()
+        .map(|(e, k)| LinkKeys::generate(&st, e, k).unwrap())
+        .collect();
+    let (a, b, n1) = (&ids[0].0, &ids[1].0, &ids[2].0);
+    let pairs: Vec<(&str, &str)> = ids.iter().map(|(e, k)| (e.as_str(), k.as_str())).collect();
+    let core = start(rehome_core(&bus, &pairs, a, b, n1));
+    let mut sa = Sender::connect(&bus.cfg("edge"), a).unwrap();
+    let mut sn = Sender::connect(&bus.cfg("edge"), n1).unwrap();
+    let mut t = track(a, now_ms(), 1);
+    t["sensor_fusion"] = json!({"source_count": 1, "confidence_score": 0.9,
+        "covariance_matrix_3x3": [30000.0, 0.0, 0.0, 0.0, 30000.0, 0.0, 0.0, 0.0, 900.0]});
+    sa.send_track(&st, &keys[0], t).unwrap();
+    core.next("track_accepted");
+    let t0 = now_ms();
+    std::thread::sleep(Duration::from_millis(300));
+    sn.replay([note_batch(
+        &st,
+        &keys[2],
+        1,
+        nexus_rehome::NoteKind::NoNeighbourRoom,
+    )])
+    .unwrap();
+    let lines = core.until("rehome_note_accepted");
+    let gap = of(&lines, "coverage_gap")[0];
+    let lost = of(&lines, "site_lost");
+    assert_eq!(lost.len(), 1, "{lines:?}");
+    let (lost_ms, gap_ms) = (
+        lost[0]["t_ms"].as_u64().unwrap(),
+        gap["t_ms"].as_u64().unwrap(),
+    );
+    eprintln!(
+        "RH-4 no room: site_lost {} ms after the edges stopped; coverage_gap {} ms after site_lost \
+         (CORE-6's deadline alone: ~900 ms)",
+        lost_ms.saturating_sub(t0),
+        gap_ms - lost_ms
+    );
+    assert!(gap_ms - lost_ms <= 100, "{lines:?}");
+    assert_eq!(gap["consoles"], "ALL");
+    assert_eq!(gap["stale_tracks"], 1, "{gap}");
+    let acc = of(&lines, "rehome_note_accepted");
+    assert_eq!(acc.len(), 1, "{lines:?}");
+    assert_eq!(acc[0]["note"], "rehome_no_neighbour_room");
+    let mut alerts: Vec<&Value> = of(&lines, "alert")
+        .into_iter()
+        .filter(|a| a["code"] == "SECTOR_NO_COVERAGE")
+        .collect();
+    alerts.sort_by_key(|a| a["priority"].as_str().unwrap_or_default().to_string());
+    assert_eq!(alerts.len(), 2, "{lines:?}");
+    assert_eq!(alerts[0]["priority"], "P1", "{alerts:?}");
+    assert_eq!(alerts[1]["level"], "WARNING", "{alerts:?}");
+    drop(core);
+    for k in keys {
+        k.destroy(&st).unwrap();
+    }
+}
+
+/// RH-4: the core never takes a neighbour's word on an unproven list: an unsigned or altered
+/// site configuration, one signed with another key, one whose hosts are not the sector's edges,
+/// a sector not in NAD_SITES, or the lists without NAD_SITES, stop the core before it listens.
+#[test]
+fn the_shipped_core_refuses_an_unproven_neighbour_list() {
+    let Some((_l, bin)) = ready() else { return };
+    let bus = Bus::start(&bin);
+    let st = store();
+    let (a, ka) = (edge(31), key_id());
+    let (b, kb) = (edge(32), key_id());
+    let keys_a = LinkKeys::generate(&st, &a, &ka).unwrap();
+    let keys_b = LinkKeys::generate(&st, &b, &kb).unwrap();
+    let trusted = format!("{a}:{ka},{b}:{kb}");
+    let dir = bus.dir.clone();
+    let good = site_file(&dir, "SW-04", &[&a, &b], &["EDGE-N1"], &mode_key());
+    let other_key = site_file(
+        &dir,
+        "SW-04",
+        &[&a, &b],
+        &["EDGE-N1"],
+        &SigningKey::from_slice(&[0x77; 32]).unwrap(),
+    );
+    let altered = dir.join("site-altered.json");
+    std::fs::write(
+        &altered,
+        std::fs::read_to_string(&good)
+            .unwrap()
+            .replace("EDGE-N1", "EDGE-N6"),
+    )
+    .unwrap();
+    let wrong_hosts = site_file(
+        &dir,
+        "SW-04",
+        &[&a, "EDGE-OTHER"],
+        &["EDGE-N1"],
+        &mode_key(),
+    );
+    let sites = format!("SW-04={a}+{b}");
+    for (sites, lists, code) in [
+        (
+            Some(&sites),
+            format!("SW-04={}", other_key.display()),
+            "REHOME_CONFIG_BAD_SIGNATURE",
+        ),
+        (
+            Some(&sites),
+            format!("SW-04={}", altered.display()),
+            "REHOME_CONFIG_BAD_SIGNATURE",
+        ),
+        (
+            Some(&sites),
+            format!("SW-04={}", wrong_hosts.display()),
+            "REHOME_SITE_HOSTS_MISMATCH",
+        ),
+        (
+            Some(&sites),
+            format!("SW-09={}", good.display()),
+            "REHOME_SITE_UNKNOWN",
+        ),
+        (Some(&sites), "SW-04".to_string(), "REHOME_SITES_MALFORMED"),
+        (
+            None,
+            format!("SW-04={}", good.display()),
+            "REHOME_SITES_WITHOUT_SITES",
+        ),
+    ] {
+        let mut cmd = core_cmd(&bus.cfg("core"), &trusted);
+        if let Some(s) = sites {
+            cmd.env("NAD_SITES", s);
+        }
+        let err = refused(cmd.env("NAD_REHOME_SITES", &lists));
+        assert!(err.contains(code), "{code}: {err}");
+    }
+    keys_a.destroy(&st).unwrap();
+    keys_b.destroy(&st).unwrap();
 }

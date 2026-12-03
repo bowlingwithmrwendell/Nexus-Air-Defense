@@ -238,7 +238,12 @@ impl CoverageRule {
             .sites
             .iter_mut()
             .find(|s| s.cfg.edges.iter().any(|e| e == edge))?;
-        s.last_seen_ms = s.last_seen_ms.max(at_ms);
+        // Only a message newer than the last one counts: the same message read again (the
+        // intake reports each edge's latest time on every tick) is not a sign of life.
+        if at_ms <= s.last_seen_ms {
+            return None;
+        }
+        s.last_seen_ms = at_ms;
         if s.state == Coverage::Live {
             return None;
         }
@@ -456,6 +461,30 @@ mod tests {
         assert!(r.lost_edges().is_empty());
         // An unknown edge changes nothing.
         assert!(r.seen("EDGE-ROGUE", 3_200).is_none());
+    }
+
+    #[test]
+    fn an_old_message_read_again_never_ends_a_gap() {
+        let mut r = rule();
+        r.set_neighbour_available("SW-04", false);
+        r.seen("EDGE-SW-04A", 500);
+        let mut ch = Vec::new();
+        for t in (500u64..=6_000).step_by(50) {
+            // Every tick re-reads the edge's last time, as the shipped core does.
+            ch.extend(r.seen("EDGE-SW-04A", 500));
+            ch.extend(r.tick(t));
+        }
+        let to: Vec<Coverage> = ch
+            .iter()
+            .filter(|c| c.sector == "SW-04")
+            .map(|c| c.to)
+            .collect();
+        assert_eq!(to, vec![Coverage::Lost, Coverage::NoCoverage], "{ch:?}");
+        // A newer message does end it.
+        assert_eq!(
+            r.seen("EDGE-SW-04A", 6_001).map(|c| c.to),
+            Some(Coverage::Live)
+        );
     }
 
     #[test]

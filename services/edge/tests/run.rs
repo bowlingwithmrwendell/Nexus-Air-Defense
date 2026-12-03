@@ -716,6 +716,11 @@ fn both_edges_of_a_site_lost_the_core_declares_no_coverage_within_1_s() {
             gap - t0
         );
         assert_eq!(rule.status(sector), Some(Coverage::NoCoverage));
+        let n = changes.iter().filter(|(s, _, _)| s == sector).count();
+        assert_eq!(
+            n, 2,
+            "{sector}: lost then NO COVERAGE, no flapping: {changes:?}"
+        );
     }
     assert!(
         at("X", Coverage::NoCoverage) - at("X", Coverage::Lost) <= 100,

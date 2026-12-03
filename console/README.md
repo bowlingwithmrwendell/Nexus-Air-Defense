@@ -25,6 +25,20 @@ acknowledgment and, on a console served from a core, C-7's failover panel:
       failback is enabled only while the restored primary reports itself resynced
 ```
 
+C-5 (#376): card sign-in and session state. The banner always ends in **CONTROL** or
+**VIEW ONLY**; a sign-in screen sits top left, beside the scope, never over it.
+
+```text
+ GET /session, 4 times a second ─► this card's state from the node (the name is the card's)
+   ┌ CARD SIGN-IN · Test Operator 01 · VIEW ONLY ┐   CONTROL shown only when the answer is
+   │ Not signed in. Sign in with your card ...   │   < 1 s old, says CONTROL for a known reason,
+   │ [ Sign in with card ]                        │   and the picture's link allows it.
+   └──────────────────────────────────────────────┘   Anything else: VIEW ONLY (fail closed)
+ POST /signin (one click, no body) ─► the node signs the card holder in at the core and keeps
+   the session; the page gets a state and a reason code, never a token, never a cookie
+ cut off from the core: VIEW ONLY, sign-in refused (no cached logins); link back: sign in again
+```
+
 | Folder | What |
 |---|---|
 | `src/` | `app.ts` (the scope), `index.html`, `theme.css` |

@@ -32,11 +32,13 @@
 // - Nothing is stored in the browser: no cookies, localStorage, sessionStorage, IndexedDB,
 //   Cache API or service worker (test/storage.test.mjs checks the built file). The server also
 //   clears site data whenever the console opens.
-// - Read-only, with one exception. The requests are GET /tracks and, since C-3, one
+// - Read-only, with two exceptions. The requests are GET /tracks and, since C-3, one
 //   POST /alerts/<id>/ack when the operator clicks an alert ("I've seen it"; Product Owner
-//   2026-11-28, option A). The node takes the name from the card and audits it. Since C-7,
-//   a console served from a core also has the two failover controls (below), shown only to a
-//   shift supervisor's card and checked again by the core. No other button, form or command.
+//   2026-11-28, option A). Since C-5, GET /session and one POST /signin ("Sign in with card").
+//   The node takes the name from the card and audits it. Since C-7, a console served from a
+//   core also has the two failover controls (below), shown only to a shift supervisor's card
+//   and checked again by the core. No other button, form or command exists: no control is
+//   offered without a verified session.
 //
 // C-3 (#215): tiered alerts, beside the scope.
 //
@@ -562,20 +564,171 @@ export function drawAirfields(
   return airfields.length;
 }
 
-/** The banner. The console never offers control, so it always says VIEW ONLY; the link state
- *  and a lost feed come first, so the operator sees them at once. */
-export function banner(link: Frame["link"] | null, feedAgeMs: number): { text: string; level: "normal" | "caution" | "warning" } {
-  if (link === null || feedAgeMs >= FEED_LOST_MS) return { text: "NO TRACK FEED · VIEW ONLY", level: "warning" };
+/** The banner: always ends in CONTROL or VIEW ONLY (C-5); the link state and a lost feed come
+ *  first, so the operator sees them at once. `control` is {@link hasControl}; it defaults to
+ *  false, so anything that does not ask gets VIEW ONLY. */
+export function banner(
+  link: Frame["link"] | null,
+  feedAgeMs: number,
+  control = false,
+): { text: string; level: "normal" | "caution" | "warning" | "control" } {
+  const word = control ? "CONTROL" : "VIEW ONLY";
+  if (link === null || feedAgeMs >= FEED_LOST_MS) return { text: `NO TRACK FEED · ${word}`, level: "warning" };
   switch (link) {
     case "ISOLATED":
-      return { text: "ISOLATED · VIEW ONLY", level: "warning" };
+      return { text: `ISOLATED · ${word}`, level: "warning" };
     case "DEGRADED":
-      return { text: "LINK DEGRADED · VIEW ONLY", level: "caution" };
+      return { text: `LINK DEGRADED · ${word}`, level: "caution" };
     case "UNKNOWN":
-      return { text: "LINK UNKNOWN · VIEW ONLY", level: "caution" };
+      return { text: `LINK UNKNOWN · ${word}`, level: "caution" };
     default:
-      return { text: "VIEW ONLY", level: "normal" };
+      return { text: word, level: control ? "control" : "normal" };
   }
+}
+
+// C-5 (#376): card sign-in and session state.
+//
+//   ┌ NEXUS · EDGE ── CONTROL ─────────────────────────────── 14:02:07 UTC ┐
+//   │ ┌ CARD SIGN-IN ─────────────────────────┐                             │
+//   │ │ Test Operator 01 · VIEW ONLY          │   (the scope keeps running  │
+//   │ │ Not signed in. Sign in with your card │    beside it: seeing never  │
+//   │ │ to take control.                      │    waits for a login)       │
+//   │ │ [ Sign in with card ]                 │                             │
+//   │ │ Your card PIN is asked by the card    │                             │
+//   │ │ reader, never by this page.           │                             │
+//   │ └───────────────────────────────────────┘                             │
+//
+// The page asks its node for this card holder's state (GET /session) four times a second. The
+// node keeps the session; the page keeps only the last answer, in memory, and shows CONTROL
+// only while that answer is fresh, says CONTROL for a known reason, and the link allows it.
+// Anything missing, late, malformed or unknown is VIEW ONLY (fail closed).
+
+/** How often the page asks for the session state (ms). */
+export const SESSION_POLL_MS = 250;
+/** An answer older than this counts for nothing: VIEW ONLY until the node answers again. */
+export const SESSION_STALE_MS = 1_000;
+/** The one sign-in request (POST, the console's header, no body). */
+export const SIGNIN_PATH = "/signin";
+
+/** C-5: a card holder's session as the node sends it. Never a token. */
+export interface Session {
+  card: string;
+  state: "CONTROL" | "VIEW_ONLY";
+  reason: string;
+  can_sign_in: boolean;
+  expires_in_s: number | null;
+}
+
+const CODE = /^[A-Z_]{1,40}$/;
+
+/** Checks a session answer. Anything malformed is refused whole (null): VIEW ONLY. */
+export function parseSession(text: string): Session | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof v !== "object" || v === null) return null;
+  const s = v as Record<string, unknown>;
+  if (typeof s.card !== "string" || s.card.length === 0) return null;
+  if (s.state !== "CONTROL" && s.state !== "VIEW_ONLY") return null;
+  if (typeof s.reason !== "string" || !CODE.test(s.reason)) return null;
+  if (typeof s.can_sign_in !== "boolean") return null;
+  if (!(s.expires_in_s === null || num(s.expires_in_s))) return null;
+  return {
+    card: s.card, state: s.state, reason: s.reason, can_sign_in: s.can_sign_in,
+    expires_in_s: s.expires_in_s,
+  };
+}
+
+/** C-5: CONTROL is shown only when all of these hold; otherwise VIEW ONLY.
+ *  - the node's answer is no older than {@link SESSION_STALE_MS}
+ *  - it says CONTROL, for a reason the console knows: signed in, or an isolated co-sign grant
+ *  - the picture is live and its link allows it: connected (healthy or degraded), or cut off
+ *    only under a co-sign grant. An unknown link, or no picture, is VIEW ONLY. */
+export function hasControl(s: Session | null, ageMs: number, link: Frame["link"] | null): boolean {
+  if (s === null || !(ageMs >= 0 && ageMs < SESSION_STALE_MS)) return false;
+  if (s.state !== "CONTROL") return false;
+  if (s.reason === "SIGNED_IN") return link === "HEALTHY" || link === "DEGRADED";
+  if (s.reason === "COSIGN_GRANT") return link === "HEALTHY" || link === "DEGRADED" || link === "ISOLATED";
+  return false;
+}
+
+/** C-5: what each VIEW ONLY reason means, in plain words. */
+const WHY: Record<string, string> = {
+  NOT_SIGNED_IN: "Not signed in. Sign in with your card to take control.",
+  SIGN_IN_AGAIN: "The link to the core is back. Sign in again with your card to regain control.",
+  EDGE_ISOLATED:
+    "This site is cut off from the core. Sign-in waits for the link: a login is never taken from a cache. Control while cut off needs a supervisor co-sign.",
+  TOKEN_EXPIRED: "Your sign-in has run its 15 minutes. Sign in again with your card.",
+  GRANT_EXPIRED: "The co-signed control period has ended.",
+  AUDIT_LOG_UNAVAILABLE: "The security log cannot be written, so no control until it can.",
+  NO_SIGN_IN_ON_THIS_NODE: "Sign-in is not offered on this console.",
+};
+
+/** C-5: why a sign-in was refused, in plain words. */
+const REFUSED: Record<string, string> = {
+  NO_CACHED_LOGIN: "Sign-in refused: the site is cut off from the core, and a login is never taken from a cache.",
+  CREDENTIAL_REVOKED: "Sign-in refused: this card has been revoked.",
+  SIGN_IN_NOT_NEW: "Sign-in refused: it was not a new sign-in. Try again.",
+};
+
+/** C-5: the last sign-in attempt from this page (memory only, gone with the page). */
+export interface Attempt {
+  decision: "ALLOW" | "DENY";
+  reason: string;
+}
+
+/** C-5: the sign-in reply, checked. Anything malformed: refused, with no detail. */
+export function parseSignIn(text: string): { attempt: Attempt; session: Session | null } {
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return { attempt: { decision: "DENY", reason: "REFUSED" }, session: null };
+  }
+  const r = (typeof v === "object" && v !== null ? v : {}) as Record<string, unknown>;
+  const decision = r.decision === "ALLOW" ? "ALLOW" : "DENY";
+  const reason = typeof r.reason === "string" && CODE.test(r.reason) ? r.reason : "REFUSED";
+  const session = r.session === undefined ? null : parseSession(JSON.stringify(r.session));
+  return { attempt: { decision, reason }, session };
+}
+
+/** C-5: the sign-in screen's content. Text only; the page builds it with textContent. */
+export function signInScreen(
+  s: Session | null,
+  ageMs: number,
+  link: Frame["link"] | null,
+  last: Attempt | null = null,
+): { title: string; lines: string[]; button: boolean; enabled: boolean; control: boolean } {
+  const control = hasControl(s, ageMs, link);
+  const pin = "Your card PIN is asked by the card reader, never by this page.";
+  if (s === null || !(ageMs >= 0 && ageMs < SESSION_STALE_MS)) {
+    return {
+      title: "CARD SIGN-IN · VIEW ONLY",
+      lines: ["Session state unknown: VIEW ONLY until the node answers. The picture keeps running."],
+      button: false, enabled: false, control: false,
+    };
+  }
+  if (control) {
+    const left = s.expires_in_s === null ? "" : ` · ${Math.max(0, Math.floor(s.expires_in_s / 60))} min left`;
+    const how = s.reason === "COSIGN_GRANT" ? " (co-signed)" : "";
+    return {
+      title: `${s.card} · CONTROL${how}${left}`, lines: [], button: false, enabled: false, control: true,
+    };
+  }
+  const why = s.state === "CONTROL"
+    ? "Control is not confirmed for this link state: VIEW ONLY."
+    : WHY[s.reason] ?? `VIEW ONLY (${s.reason}).`;
+  const lines = [why];
+  if (last && last.decision === "DENY") lines.push(REFUSED[last.reason] ?? `Sign-in refused (${last.reason}).`);
+  lines.push("The picture keeps running whether or not you are signed in.");
+  if (s.can_sign_in) lines.push(pin);
+  return {
+    title: `CARD SIGN-IN · ${s.card} · VIEW ONLY`, lines,
+    button: s.reason !== "NO_SIGN_IN_ON_THIS_NODE", enabled: s.can_sign_in, control: false,
+  };
 }
 
 /** Counts events in the last second, for the redraw and feed rates shown in the header. */
@@ -789,6 +942,36 @@ function renderAlerts(panel: HTMLElement, alerts: Alerts | null, onAck: (id: num
   panel.hidden = rows.length === 0;
 }
 
+/** C-5: draws the sign-in screen. Text only; one button, made here (the page has no form). */
+function renderSignIn(
+  el: HTMLElement,
+  screen: ReturnType<typeof signInScreen>,
+  busy: boolean,
+  onSignIn: () => void,
+): void {
+  const title = document.createElement("div");
+  title.className = "head";
+  title.textContent = screen.title;
+  const parts: HTMLElement[] = [title];
+  for (const l of screen.lines) {
+    const p = document.createElement("div");
+    p.className = "line";
+    p.textContent = l;
+    parts.push(p);
+  }
+  if (screen.button) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "signin-button";
+    b.textContent = busy ? "Signing in…" : "Sign in with card";
+    b.disabled = busy || !screen.enabled;
+    b.addEventListener("click", onSignIn);
+    parts.push(b);
+  }
+  el.replaceChildren(...parts);
+  el.className = screen.control ? "signin control" : "signin";
+}
+
 /** C-7: draws the failover panel. Text only; the buttons exist only for a shift supervisor. */
 function renderFailover(
   el: HTMLElement, s: FailoverState | null, result: string, busy: boolean,
@@ -894,6 +1077,7 @@ function boot(): void {
   const sound = document.getElementById("sound");
   const panel = document.getElementById("alerts");
   const feedsEl = document.getElementById("feeds");
+  const signinEl = document.getElementById("signin");
   if (!(canvas instanceof HTMLCanvasElement) || !clock || !mode || !rates || !aero) return;
   if (!alerting || !sound || !panel || !training) return;
   // C-3: sound needs one click or key first (the browser's rule); then it stays on.
@@ -951,12 +1135,69 @@ function boot(): void {
     }
   };
 
+  // C-5: this card holder's session, as the node last said (memory only), and when.
+  let session: Session | null = null;
+  let sessionAt = -Infinity;
+  let lastAttempt: Attempt | null = null;
+  let signingIn = false;
+  let shownSignIn = "";
+  const pollSession = async () => {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 1_000);
+    try {
+      const r = await fetch("/session", { cache: "no-store", signal: abort.signal });
+      const s = r.ok ? parseSession(await r.text()) : null;
+      // A bad answer is no answer: the old one ages out and the page shows VIEW ONLY.
+      if (s) {
+        session = s;
+        sessionAt = performance.now();
+      }
+    } catch {
+      // As a failed poll of the picture: the answer ages, and after 1 s it counts for nothing.
+    } finally {
+      clearTimeout(timer);
+      setTimeout(pollSession, SESSION_POLL_MS);
+    }
+  };
+  const signIn = async () => {
+    if (signingIn) return;
+    signingIn = true;
+    shownSignIn = "";
+    try {
+      const r = await fetch(SIGNIN_PATH, {
+        method: "POST", cache: "no-store", headers: { "X-Nexus-Ack": "1" },
+      });
+      const got = parseSignIn(await r.text());
+      lastAttempt = got.attempt;
+      if (got.session) {
+        session = got.session;
+        sessionAt = performance.now();
+      }
+    } catch {
+      lastAttempt = { decision: "DENY", reason: "REFUSED" };
+    } finally {
+      signingIn = false;
+      shownSignIn = "";
+    }
+  };
+
   const render = (now: number) => {
     draw(canvas, t);
     const feedAge = now - frameAt;
-    const b = banner(frame ? frame.link : null, feedAge);
+    // C-5: a lost feed means the link is not known either: VIEW ONLY (fail closed).
+    const linkNow = frame && feedAge < FEED_LOST_MS ? frame.link : null;
+    const control = hasControl(session, now - sessionAt, linkNow);
+    const b = banner(frame ? frame.link : null, feedAge, control);
     if (mode.textContent !== b.text) mode.textContent = b.text;
     mode.className = `mode ${b.level}`;
+    if (signinEl) {
+      const screen = signInScreen(session, now - sessionAt, linkNow, lastAttempt);
+      const key = JSON.stringify([screen, signingIn]);
+      if (key !== shownSignIn) {
+        shownSignIn = key;
+        renderSignIn(signinEl, screen, signingIn, () => void signIn());
+      }
+    }
     const notice = aeroNotice(frame);
     if (aero.textContent !== (notice ?? "")) aero.textContent = notice ?? "";
     aero.hidden = notice === null;
@@ -1005,6 +1246,7 @@ function boot(): void {
   };
 
   void poll();
+  void pollSession();
   requestAnimationFrame(render);
   const fo = document.getElementById("failover");
   if (fo) bootFailover(fo);

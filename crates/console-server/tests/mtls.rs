@@ -5,6 +5,7 @@
 //! |---|---|
 //! | Served only over mTLS; a browser without a client certificate gets nothing | `no_card_gets_nothing`, `plain_http_gets_nothing`, the refused-card tests |
 //! | No login or token kept between sessions | `the_page_says_store_nothing_and_clears_the_site` (+ console/test for the code) |
+//! | C-5: sign-in is the card's; the session stays on the node, never in the browser | `signing_in_over_mtls_is_the_cards_and_leaves_nothing_in_the_browser` |
 //! | C-7: the failover controls get the name and role from the card, never the request | `failover_controls_take_name_and_role_from_the_card` |
 
 use std::io::{Read, Write};
@@ -39,6 +40,25 @@ const PICTURE: &str = r#"{"frame_ms":100,"picture_ms":90,"link":"ISOLATED","trac
 impl nexus_console_server::TrackFeed for TestFeed {
     fn latest(&self) -> Option<Arc<str>> {
         Some(Arc::from(PICTURE))
+    }
+}
+
+/// C-5: stands in for the node: a sign-in opens a session for the card holder's name.
+#[derive(Default)]
+struct TestNode(std::sync::Mutex<Vec<String>>);
+impl nexus_console_server::SignIn for TestNode {
+    fn view(&self, principal: &str) -> nexus_console_server::SessionView {
+        let on = self.0.lock().unwrap().iter().any(|p| p == principal);
+        nexus_console_server::SessionView {
+            control: on,
+            reason: if on { "SIGNED_IN" } else { "NOT_SIGNED_IN" }.into(),
+            can_sign_in: true,
+            expires_in_s: on.then_some(900),
+        }
+    }
+    fn sign_in(&self, principal: &str) -> (bool, String) {
+        self.0.lock().unwrap().push(principal.into());
+        (true, "SESSION_OPEN".into())
     }
 }
 
@@ -119,6 +139,7 @@ fn start_site(pki: TestPki, crl: Option<String>, files_from: Option<&std::path::
         Site::load(&dir)
             .unwrap()
             .with_feed(Arc::new(TestFeed))
+            .with_signin(Arc::new(TestNode::default()))
             .with_failover(Arc::new(TestCore)),
     );
     let s = stop.clone();
@@ -389,6 +410,44 @@ fn one_connection_carries_many_polls() {
         per_poll < Duration::from_millis(20),
         "{per_poll:?} per poll"
     );
+}
+
+#[test]
+fn signing_in_over_mtls_is_the_cards_and_leaves_nothing_in_the_browser() {
+    let c = start();
+    let session = |card: &TestCert| {
+        let r = get(&c, Some(card), "/session").unwrap();
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        r
+    };
+    assert!(session(&c.pki.operator).contains(r#""state":"VIEW_ONLY""#));
+    let signin = "POST /signin HTTP/1.1\r\nHost: localhost\r\nX-Nexus-Ack: 1\r\n\
+                  Content-Length: 0\r\nConnection: close\r\n\r\n";
+    let r = send(&c, Some(&c.pki.operator), signin).unwrap();
+    assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+    assert!(r.contains(r#""decision":"ALLOW""#), "{r}");
+    assert!(
+        r.contains(r#""card":"Test Operator 01""#),
+        "the name is the card's: {r}"
+    );
+    // On a new connection (a fresh page) the operator's card is still the operator's session;
+    // the supervisor's card on the same console has none of it.
+    let op = session(&c.pki.operator);
+    assert!(op.contains(r#""state":"CONTROL""#), "{op}");
+    let sup = session(&c.pki.supervisor);
+    assert!(sup.contains(r#""state":"VIEW_ONLY""#) && sup.contains("Test Supervisor 01"));
+    // Nothing for the browser to keep: no cookie, no-store, and no token in any reply.
+    for r in [&r, &op, &sup] {
+        assert!(r.contains("Cache-Control: no-store\r\n"));
+        assert!(!r.to_ascii_lowercase().contains("set-cookie"), "{r}");
+        assert!(
+            !r.contains("nad1.") && !r.to_ascii_lowercase().contains("token"),
+            "{r}"
+        );
+    }
+    // No card, or a refused card: no session state and no sign-in at all.
+    assert!(get(&c, None, "/session").is_err());
+    assert!(send(&c, Some(&c.pki.revoked), signin).is_err());
 }
 
 #[test]

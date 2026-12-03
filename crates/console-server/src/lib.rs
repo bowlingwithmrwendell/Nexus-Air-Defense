@@ -19,6 +19,20 @@
 //! card (the client certificate's common name), never from the request, and the node decides
 //! and audits every acknowledgment. Every other POST, and every other method, is refused.
 //!
+//! C-5 (#376): sign-in and session state. `GET /session` is this card holder's CONTROL or
+//! VIEW ONLY, decided by the node; `POST /signin` (the console's header, no body) asks the node
+//! to sign the card holder in at the core. The name is the card's, from the handshake. The
+//! session lives on the node; the browser gets a state and a reason code, never a token, and no
+//! cookie, so there is nothing about a login to cache (Principle 1, TC-4.1-05 console side).
+//!
+//! ```text
+//!   GET /session  ─► {"card":"Test Operator 01","state":"CONTROL"|"VIEW_ONLY","reason":"…",
+//!                     "can_sign_in":true|false,"expires_in_s":899|null}
+//!   POST /signin  ─► node: sign in at the core ─► {"decision":"ALLOW"|"DENY","reason":"…",
+//!                                                  "session":{…as above…}}
+//!   no sign-in on this node, unknown reason, anything odd ─► VIEW_ONLY (fail closed)
+//! ```
+//!
 //! C-7 (#378): failover controls. `GET /failover` is the core's failover state for the panel,
 //! with whether this card holder may act. `POST /failover/now` ("Fail over now", CORE-4) and
 //! `POST /failover/failback` (approve failback, CORE-5) are single actions, sent like an
@@ -218,6 +232,68 @@ pub trait AlertAck: Send + Sync {
 /// page elsewhere cannot make the kiosk acknowledge anything (with `form-action 'none'`).
 pub const ACK_HEADER: &str = "x-nexus-ack";
 
+/// C-5 (#376): a card holder's session as the console shows it. There is no field for a token
+/// or credential, so none can reach the browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionView {
+    /// CONTROL (true) or VIEW ONLY (false), decided by the node.
+    pub control: bool,
+    /// Why, as an upper-case code (e.g. `SIGNED_IN`, `NOT_SIGNED_IN`, `EDGE_ISOLATED`).
+    pub reason: String,
+    /// Whether a card sign-in can be tried now (never while the edge is cut off).
+    pub can_sign_in: bool,
+    /// With control: seconds until it ends.
+    pub expires_in_s: Option<u64>,
+}
+
+/// C-5: where sign-in and session state go: the node, which signs the card holder in at the
+/// core, keeps the session (never the browser) and audits every attempt.
+pub trait SignIn: Send + Sync {
+    /// The card holder's session now.
+    fn view(&self, principal: &str) -> SessionView;
+    /// Signs the card holder in at the core. Returns (allowed, reason code).
+    fn sign_in(&self, principal: &str) -> (bool, String);
+}
+
+/// C-5: the session state the console polls, and the one sign-in request.
+pub const SESSION_PATH: &str = "/session";
+pub const SIGNIN_PATH: &str = "/signin";
+
+/// C-5: only an upper-case code passes to the browser; anything else from the node (a token,
+/// a message, a name) is replaced, so nothing about a login can leak into the page.
+pub fn reason_code(reason: &str) -> &str {
+    let ok = !reason.is_empty()
+        && reason.len() <= 40
+        && reason.bytes().all(|b| b.is_ascii_uppercase() || b == b'_');
+    if ok {
+        reason
+    } else {
+        "REFUSED"
+    }
+}
+
+/// C-5: the `/session` body. `view` None (a node without sign-in) is VIEW ONLY (fail closed).
+pub fn session_json(principal: &str, view: Option<&SessionView>) -> String {
+    let none = SessionView {
+        control: false,
+        reason: "NO_SIGN_IN_ON_THIS_NODE".into(),
+        can_sign_in: false,
+        expires_in_s: None,
+    };
+    let v = view.unwrap_or(&none);
+    let reason = reason_code(&v.reason);
+    // CONTROL needs the node's yes AND a code the console knows means signed in.
+    let control = v.control && matches!(reason, "SIGNED_IN" | "COSIGN_GRANT");
+    serde_json::json!({
+        "card": principal,
+        "state": if control { "CONTROL" } else { "VIEW_ONLY" },
+        "reason": reason,
+        "can_sign_in": v.can_sign_in,
+        "expires_in_s": if control { v.expires_in_s } else { None },
+    })
+    .to_string()
+}
+
 /// C-7: the two single-action failover controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailoverAction {
@@ -280,6 +356,7 @@ impl Card {
 pub struct Site {
     files: HashMap<&'static str, (Vec<u8>, &'static str)>,
     feed: Option<Arc<dyn TrackFeed>>,
+    signin: Option<Arc<dyn SignIn>>,
     acks: Option<Arc<dyn AlertAck>>,
     failover: Option<Arc<dyn FailoverControl>>,
 }
@@ -296,9 +373,16 @@ impl Site {
         Ok(Self {
             files,
             feed: None,
+            signin: None,
             acks: None,
             failover: None,
         })
+    }
+
+    /// C-5: sign-in and session state go to `signin` (the node).
+    pub fn with_signin(mut self, signin: Arc<dyn SignIn>) -> Self {
+        self.signin = Some(signin);
+        self
     }
 
     /// C-7: the failover panel and its controls go to `control` (the core).
@@ -413,6 +497,22 @@ pub fn respond_card(site: &Site, head: &[u8], card: Option<&Card>) -> Reply {
     let path = target.unwrap_or_default();
     let path = path.split(['?', '#']).next().unwrap_or_default();
     let mut out = match path {
+        // C-5: this card holder's CONTROL or VIEW ONLY, from the node. The name is the card's.
+        SESSION_PATH => {
+            let Some(who) = card.map(|c| c.name.as_str()) else {
+                return close(403, "Forbidden", b"no card holder");
+            };
+            let view = site.signin.as_ref().map(|s| s.view(who));
+            let body = session_json(who, view.as_ref());
+            reply(
+                200,
+                "OK",
+                "application/json",
+                body.as_bytes(),
+                false,
+                keep_alive,
+            )
+        }
         "/tracks" => match site.feed.as_ref().and_then(|f| f.latest()) {
             Some(frame) => reply(
                 200,
@@ -501,6 +601,9 @@ fn post(site: &Site, head: &str, target: &str, card: Option<&Card>) -> Reply {
         ),
         keep_alive: false,
     };
+    if target == SIGNIN_PATH {
+        return sign_in(site, head, principal);
+    }
     let ack = ack_target(target);
     let control = failover_target(target);
     if ack.is_none() && control.is_none() {
@@ -548,6 +651,69 @@ fn post(site: &Site, head: &str, target: &str, card: Option<&Card>) -> Reply {
         bytes: reply(
             code,
             reason,
+            "application/json",
+            body.as_bytes(),
+            false,
+            false,
+        ),
+        keep_alive: false,
+    }
+}
+
+/// C-5: one card sign-in, sent like an acknowledgment (the console's header, no body). The
+/// name is the card's, from the handshake; the node signs it in at the core and audits it.
+/// The reply carries the decision, a reason code and the new session state, never a token,
+/// and sets no cookie.
+fn sign_in(site: &Site, head: &str, principal: Option<&str>) -> Reply {
+    let close = |code, reason, body: &[u8]| Reply {
+        bytes: reply(
+            code,
+            reason,
+            "text/plain; charset=utf-8",
+            body,
+            false,
+            false,
+        ),
+        keep_alive: false,
+    };
+    let headers: Vec<String> = head.lines().skip(1).map(str::to_ascii_lowercase).collect();
+    let header = |name: &str| {
+        headers.iter().find_map(|l| {
+            l.strip_prefix(&format!("{name}:"))
+                .map(|v| v.trim().to_string())
+        })
+    };
+    if header(ACK_HEADER).as_deref() != Some("1") {
+        return close(403, "Forbidden", b"sign-in comes from the console only");
+    }
+    if header("content-length").is_some_and(|v| v != "0") || header("transfer-encoding").is_some() {
+        return close(400, "Bad Request", b"no body");
+    }
+    let Some(who) = principal else {
+        return close(403, "Forbidden", b"no card holder");
+    };
+    let Some(node) = site.signin.as_ref() else {
+        return close(404, "Not Found", b"no sign-in on this node");
+    };
+    let (allowed, reason) = node.sign_in(who);
+    let view = node.view(who);
+    let session: serde_json::Value =
+        serde_json::from_str(&session_json(who, Some(&view))).expect("session_json is JSON");
+    let body = serde_json::json!({
+        "decision": if allowed { "ALLOW" } else { "DENY" },
+        "reason": reason_code(&reason),
+        "session": session,
+    })
+    .to_string();
+    let (code, text) = if allowed {
+        (200, "OK")
+    } else {
+        (403, "Forbidden")
+    };
+    Reply {
+        bytes: reply(
+            code,
+            text,
             "application/json",
             body.as_bytes(),
             false,
@@ -676,6 +842,7 @@ mod tests {
         Site {
             files,
             feed: None,
+            signin: None,
             acks: None,
             failover: None,
         }
@@ -1120,6 +1287,219 @@ mod tests {
             Some("Test Operator 01")
         );
         assert_eq!(card_holder(b"not a certificate"), None);
+    }
+
+    /// C-5: stands in for the node: signs in only "Test Operator 01", records every attempt.
+    struct Node {
+        signed_in: std::sync::Mutex<Vec<String>>,
+        attempts: std::sync::Mutex<Vec<String>>,
+        /// What the node says for a reason (to prove only codes pass).
+        reason: &'static str,
+    }
+
+    impl Node {
+        fn new(reason: &'static str) -> Arc<Self> {
+            Arc::new(Node {
+                signed_in: std::sync::Mutex::new(Vec::new()),
+                attempts: std::sync::Mutex::new(Vec::new()),
+                reason,
+            })
+        }
+    }
+
+    impl SignIn for Node {
+        fn view(&self, principal: &str) -> SessionView {
+            let on = self
+                .signed_in
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p == principal);
+            SessionView {
+                control: on,
+                reason: if on { self.reason } else { "NOT_SIGNED_IN" }.into(),
+                can_sign_in: true,
+                expires_in_s: on.then_some(899),
+            }
+        }
+        fn sign_in(&self, principal: &str) -> (bool, String) {
+            self.attempts.lock().unwrap().push(principal.into());
+            if principal == "Test Operator 01" {
+                self.signed_in.lock().unwrap().push(principal.into());
+                (true, "SESSION_OPEN".into())
+            } else {
+                (false, "nad1.deadbeef.cafe token for someone".into())
+            }
+        }
+    }
+
+    fn json_of(r: &str) -> serde_json::Value {
+        serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    #[test]
+    fn the_session_is_the_cards_and_view_only_until_signed_in() {
+        let node = Node::new("SIGNED_IN");
+        let s = site().with_signin(node.clone());
+        let get_as = |who: Option<&str>| {
+            String::from_utf8(respond_as(&s, b"GET /session HTTP/1.1\r\n\r\n", who).bytes).unwrap()
+        };
+        let r = get_as(Some("Test Operator 01"));
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        assert!(r.contains("Cache-Control: no-store\r\n"));
+        assert!(!r.to_ascii_lowercase().contains("set-cookie"));
+        assert!(
+            !r.contains("Clear-Site-Data"),
+            "polling must not wipe the page"
+        );
+        assert_eq!(
+            json_of(&r),
+            serde_json::json!({"card": "Test Operator 01", "state": "VIEW_ONLY",
+                "reason": "NOT_SIGNED_IN", "can_sign_in": true, "expires_in_s": null})
+        );
+        assert!(get_as(None).starts_with("HTTP/1.1 403"), "no card holder");
+        // A node without sign-in (a core's console, C-1's plain server): VIEW ONLY.
+        let plain = String::from_utf8(
+            respond_as(
+                &site(),
+                b"GET /session HTTP/1.1\r\n\r\n",
+                Some("Test Operator 01"),
+            )
+            .bytes,
+        )
+        .unwrap();
+        let v = json_of(&plain);
+        assert_eq!(v["state"], "VIEW_ONLY");
+        assert_eq!(v["reason"], "NO_SIGN_IN_ON_THIS_NODE");
+        assert_eq!(v["can_sign_in"], false);
+        for m in ["PUT", "DELETE", "PATCH"] {
+            let r = text(&s, &format!("{m} /session HTTP/1.1\r\n\r\n"));
+            assert!(r.starts_with("HTTP/1.1 405"), "{m}");
+        }
+    }
+
+    #[test]
+    fn signing_in_is_one_post_named_from_the_card_and_returns_no_token() {
+        let node = Node::new("SIGNED_IN");
+        let s = site().with_signin(node.clone());
+        let go = |extra: &str, who: Option<&str>| {
+            String::from_utf8(respond_as(&s, ack_req(SIGNIN_PATH, extra).as_bytes(), who).bytes)
+                .unwrap()
+        };
+        let ok = go("X-Nexus-Ack: 1\r\n", Some("Test Operator 01"));
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+        assert!(ok.contains("Cache-Control: no-store\r\n"));
+        assert!(!ok.to_ascii_lowercase().contains("set-cookie"));
+        let v = json_of(&ok);
+        assert_eq!(v["decision"], "ALLOW");
+        assert_eq!(v["session"]["state"], "CONTROL");
+        assert_eq!(v["session"]["expires_in_s"], 899);
+        let r = String::from_utf8(
+            respond_as(
+                &s,
+                b"GET /session HTTP/1.1\r\n\r\n",
+                Some("Test Operator 01"),
+            )
+            .bytes,
+        )
+        .unwrap();
+        assert_eq!(json_of(&r)["state"], "CONTROL");
+        // A name in the request counts for nothing: the card says who it is.
+        let spoof = go(
+            "X-Nexus-Ack: 1\r\nX-Principal: Test Operator 01\r\n",
+            Some("Someone Else"),
+        );
+        assert!(spoof.starts_with("HTTP/1.1 403"), "{spoof}");
+        let v = json_of(&spoof);
+        assert_eq!(v["decision"], "DENY");
+        assert_eq!(v["session"]["state"], "VIEW_ONLY");
+        assert_eq!(v["session"]["card"], "Someone Else");
+        // The node's refusal text held a token: only a code reaches the browser.
+        assert_eq!(v["reason"], "REFUSED");
+        assert!(!spoof.contains("nad1."), "{spoof}");
+        // Refused before reaching the node:
+        let before = node.attempts.lock().unwrap().len();
+        for (extra, who, code) in [
+            ("", Some("Test Operator 01"), "403"),
+            ("X-Nexus-Ack: yes\r\n", Some("Test Operator 01"), "403"),
+            ("X-Nexus-Ack: 1\r\n", None, "403"),
+            (
+                "X-Nexus-Ack: 1\r\nContent-Length: 9\r\n",
+                Some("Test Operator 01"),
+                "400",
+            ),
+            (
+                "X-Nexus-Ack: 1\r\nTransfer-Encoding: chunked\r\n",
+                Some("Test Operator 01"),
+                "400",
+            ),
+        ] {
+            let r = go(extra, who);
+            assert!(r.starts_with(&format!("HTTP/1.1 {code}")), "{extra:?}: {r}");
+        }
+        assert_eq!(node.attempts.lock().unwrap().len(), before);
+        assert_eq!(
+            *node.attempts.lock().unwrap(),
+            vec!["Test Operator 01".to_string(), "Someone Else".to_string()]
+        );
+        // No sign-in on this node: nothing to send it to.
+        let r = String::from_utf8(
+            respond_as(
+                &site(),
+                ack_req(SIGNIN_PATH, "X-Nexus-Ack: 1\r\n").as_bytes(),
+                Some("Test Operator 01"),
+            )
+            .bytes,
+        )
+        .unwrap();
+        assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+        // Only POST signs in.
+        for m in ["GET", "PUT", "DELETE"] {
+            let r = text(
+                &s,
+                &format!("{m} /signin HTTP/1.1\r\nX-Nexus-Ack: 1\r\n\r\n"),
+            );
+            assert!(
+                r.starts_with("HTTP/1.1 404") || r.starts_with("HTTP/1.1 405"),
+                "{m}: {r}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_is_shown_only_for_a_known_signed_in_code() {
+        // Fail closed: the node's yes counts only with a code the console knows.
+        for (reason, state) in [
+            ("SIGNED_IN", "CONTROL"),
+            ("COSIGN_GRANT", "CONTROL"),
+            ("SOMETHING_NEW", "VIEW_ONLY"),
+            ("signed_in", "VIEW_ONLY"),
+            ("", "VIEW_ONLY"),
+        ] {
+            let v = SessionView {
+                control: true,
+                reason: reason.into(),
+                can_sign_in: true,
+                expires_in_s: Some(10),
+            };
+            let j: serde_json::Value =
+                serde_json::from_str(&session_json("Test Operator 01", Some(&v))).unwrap();
+            assert_eq!(j["state"], state, "{reason:?}");
+            if state == "VIEW_ONLY" {
+                assert_eq!(j["expires_in_s"], serde_json::Value::Null);
+            }
+        }
+        assert_eq!(reason_code("TOKEN_EXPIRED"), "TOKEN_EXPIRED");
+        for bad in [
+            "nad1.ab.cd",
+            "token=x",
+            "Bearer x",
+            "A B",
+            &"A".repeat(41),
+            "",
+        ] {
+            assert_eq!(reason_code(bad), "REFUSED", "{bad}");
+        }
     }
 
     #[test]

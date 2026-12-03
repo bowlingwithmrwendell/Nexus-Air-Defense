@@ -90,11 +90,12 @@ test("the page has the alert panel and notices, and no form", () => {
   assert.doesNotMatch(html, /<form|<input/i);
 });
 
-test("the only non-GET requests are the acknowledgment and (C-7) the failover control", () => {
+test("the only non-GET requests are the acknowledgment, (C-5) the card sign-in and (C-7) the failover control", () => {
   const code = readFileSync("dist/app.js", "utf8");
   const methods = [...code.matchAll(/method:\s*"([A-Z]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(methods, ["POST", "POST"]);
+  assert.deepEqual(methods, ["POST", "POST", "POST"]);
   assert.match(code, /await fetch\(ackPath\(id\), \{\s*method: "POST"/);
+  assert.match(code, /await fetch\(SIGNIN_PATH, \{\s*method: "POST"/);
   assert.match(code, /await fetch\(path, \{\s*method: "POST"/);
   assert.match(code, /"X-Nexus-Ack": "1"/);
   assert.doesNotMatch(code, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/,

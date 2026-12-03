@@ -84,8 +84,10 @@ impl Role {
 }
 
 /// Heartbeat and replication tags, computed inside the key store.
-struct StoreMac {
-    store: Mutex<KeyStore>,
+/// RH-1: the beacon to the neighbours uses this same open key store (a second one in the
+/// process would log the token out and in again, invalidating this one's key handles).
+pub(crate) struct StoreMac {
+    pub(crate) store: Mutex<KeyStore>,
     key: SecretKey,
 }
 
@@ -141,7 +143,7 @@ impl State {
 #[derive(Clone)]
 pub struct Cluster {
     pub state: Arc<Mutex<State>>,
-    mac: Arc<StoreMac>,
+    pub(crate) mac: Arc<StoreMac>,
     started: Instant,
     pub rep_written: Arc<AtomicU64>,
     pub rep_applied: Arc<AtomicU64>,

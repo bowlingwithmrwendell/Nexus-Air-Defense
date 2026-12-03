@@ -1,0 +1,20 @@
+[package]
+name = "nexus-rehome"
+description = "RH-1 (#372): when a site loses both edge hosts, its sensors re-home to the first reachable neighbour in the site's signed, ranked list within 2 s"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# No new dependency: the signed-configuration check is OP-1's (P-256), the loss detector is
+# N-7's (signed heartbeats, missed-beat counting).
+nexus-node-mode = { path = "../node-mode" }
+nexus-standby = { path = "../standby" }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std", "pkcs8"] }
+# A software HMAC for the unit tests only (already in the tree through rustls), as N-7 does.
+ring = "0.17"

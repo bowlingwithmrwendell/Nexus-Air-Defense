@@ -1,0 +1,431 @@
+//! RH-1 unit tests. Synthetic sites, sensors and aircraft only (G-2 R-3).
+
+use super::*;
+use nexus_standby::Mac;
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::{Signature, SigningKey};
+use serde_json::json;
+
+fn key(seed: u8) -> SigningKey {
+    SigningKey::from_slice(&[seed; 32]).unwrap()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn file(k: &SigningKey, text: &str) -> Vec<u8> {
+    let s: Signature = k.sign(text.as_bytes());
+    json!({"config": text, "signature": hex(s.to_der().as_bytes())})
+        .to_string()
+        .into_bytes()
+}
+
+const SITE: &str = "EDGE-US-SW-04";
+const N1: &str = "EDGE-US-SW-07";
+const N2: &str = "EDGE-US-SW-09";
+
+fn text_with(neighbours: Value) -> String {
+    json!({
+        "site_id": SITE,
+        "hosts": ["edge-us-sw-04a", "edge-us-sw-04b"],
+        "neighbours": neighbours,
+        "sensors": [
+            {"sac": 0, "sic": 1, "kind": "radar", "name": "radar-a", "lat": 32.9, "lon": -97.04,
+             "source": "127.0.0.1:41001"},
+            {"sac": 0, "sic": 2, "kind": "adsb", "name": "adsb-a", "lat": 32.9, "lon": -97.04,
+             "source": "127.0.0.1:41002"}
+        ],
+        "set_by": "ops.lee",
+        "issued_utc": "2026-12-03T01:00:00Z"
+    })
+    .to_string()
+}
+
+fn good() -> SiteConfig {
+    let k = key(7);
+    verify(
+        &file(&k, &text_with(json!([N1, N2]))),
+        k.verifying_key(),
+        SITE,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_signed_configuration_gives_the_ranked_neighbours() {
+    let c = good();
+    assert_eq!(c.neighbours, vec![N1.to_string(), N2.to_string()]);
+    assert_eq!((c.rank_of(N1), c.rank_of(N2)), (Some(1), Some(2)));
+    assert_eq!(c.sensors.len(), 2);
+    assert_eq!(c.sensors[0].kind, Kind::Radar);
+    assert_eq!(c.set_by, "ops.lee");
+    assert_eq!(c.listed(N2), Ok(2));
+}
+
+#[test]
+fn unsigned_altered_foreign_or_bad_lists_are_refused() {
+    let k = key(7);
+    let vk = k.verifying_key();
+    let t = text_with(json!([N1]));
+    // Altered after signing: a third neighbour slipped in.
+    let mut v: Value = serde_json::from_slice(&file(&k, &t)).unwrap();
+    v["config"] = json!(t.replace(N1, "EDGE-ROGUE-99"));
+    assert_eq!(
+        verify(v.to_string().as_bytes(), vk, SITE).unwrap_err(),
+        ConfigError::BadSignature
+    );
+    // Unsigned.
+    let unsigned = json!({ "config": t }).to_string();
+    assert_eq!(
+        verify(unsigned.as_bytes(), vk, SITE).unwrap_err().code(),
+        "REHOME_CONFIG_BAD_SIGNATURE"
+    );
+    // Signed by someone else.
+    assert_eq!(
+        verify(&file(&key(9), &t), vk, SITE).unwrap_err(),
+        ConfigError::BadSignature
+    );
+    // Another site's configuration.
+    assert!(matches!(
+        verify(&file(&k, &t), vk, "EDGE-US-SW-05").unwrap_err(),
+        ConfigError::OtherSite { .. }
+    ));
+    // Q1: up to two, distinct, never the site itself or its own hosts, at least one.
+    for bad in [
+        json!([N1, N2, "EDGE-US-SW-11"]),
+        json!([N1, N1]),
+        json!([SITE]),
+        json!(["edge-us-sw-04b"]),
+        json!([]),
+    ] {
+        let e = verify(&file(&k, &text_with(bad.clone())), vk, SITE).unwrap_err();
+        assert_eq!(e.code(), "REHOME_NEIGHBOURS_INVALID", "{bad}");
+    }
+    // Missing pieces.
+    assert_eq!(
+        load(None, Some("00"), SITE).unwrap_err().code(),
+        "REHOME_CONFIG_MISSING"
+    );
+    assert_eq!(
+        load(Some("/x"), Some("zz"), SITE).unwrap_err().code(),
+        "REHOME_KEY_INVALID"
+    );
+}
+
+#[test]
+fn a_sensor_list_with_a_shared_source_is_refused() {
+    let k = key(7);
+    let t = text_with(json!([N1])).replace("41002", "41001");
+    assert_eq!(
+        verify(&file(&k, &t), k.verifying_key(), SITE)
+            .unwrap_err()
+            .code(),
+        "REHOME_CONFIG_MALFORMED"
+    );
+}
+
+#[test]
+fn a_node_not_in_the_signed_list_is_never_used() {
+    let c = good();
+    assert_eq!(
+        c.listed("EDGE-ROGUE-99").unwrap_err().code(),
+        "REHOME_NEIGHBOUR_NOT_LISTED"
+    );
+    let dir = tempdir("notlisted");
+    let route = FeedRoute::new(dir.join("route"));
+    assert!(matches!(
+        route.claim(&c, "EDGE-ROGUE-99"),
+        Err(RouteError::NotListed)
+    ));
+    assert_eq!(
+        route.owner().unwrap(),
+        None,
+        "a refused claim moves nothing"
+    );
+    // The choice never lands on a node outside the list, whatever is reachable.
+    assert_eq!(choose(&c, |n| n == "EDGE-ROGUE-99"), None);
+}
+
+#[test]
+fn the_first_reachable_neighbour_in_rank_order_is_chosen() {
+    let c = good();
+    assert_eq!(choose(&c, |_| true), Some((1, N1)));
+    assert_eq!(choose(&c, |n| n == N2), Some((2, N2)));
+    assert_eq!(choose(&c, |_| false), None, "none reachable: no re-home");
+}
+
+fn tempdir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "nad-rh1-{tag}-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+#[test]
+fn only_the_first_claim_gets_the_feeds() {
+    let c = good();
+    let dir = tempdir("claim");
+    let route = FeedRoute::new(dir.join("route"));
+    route.claim(&c, N1).unwrap();
+    match route.claim(&c, N2) {
+        Err(RouteError::Taken(o)) => assert_eq!(o, N1),
+        other => panic!("second claim: {other:?}"),
+    }
+    assert_eq!(route.owner().unwrap().as_deref(), Some(N1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn rank_two_takes_only_when_rank_one_does_not() {
+    // The rule each neighbour runs, played on one timeline.
+    let c = good();
+    let lost = 1_000;
+    for rank1_up in [true, false] {
+        let dir = tempdir("ranks");
+        let route = FeedRoute::new(dir.join("route"));
+        let mut events: Vec<(u64, &str)> = c
+            .neighbours
+            .iter()
+            .filter(|n| rank1_up || n.as_str() != N1)
+            .map(|n| (take_at_ms(lost, c.rank_of(n).unwrap()), n.as_str()))
+            .collect();
+        events.sort();
+        let mut winner = None;
+        for (t, n) in events {
+            if route.claim(&c, n).is_ok() {
+                winner = Some((t, n));
+            }
+        }
+        let expect = if rank1_up {
+            (lost, N1)
+        } else {
+            (lost + HOLD_OFF_MS, N2)
+        };
+        assert_eq!(winner, Some(expect));
+        assert_eq!(
+            choose(&c, |n| rank1_up || n != N1),
+            Some((if rank1_up { 1 } else { 2 }, expect.1))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn the_worst_case_fits_the_two_second_budget() {
+    // Detection: the second host's 3rd missed beacon (+ grace); then rank 2's hold-off.
+    let d = DetectorConfig::BLUEPRINT;
+    let detect = u64::from(d.misses) * d.interval_ms + d.grace_ms;
+    let worst = take_at_ms(detect, MAX_NEIGHBOURS);
+    assert!(
+        worst < REHOME_MS_MAX / 2,
+        "{worst} ms leaves under half the budget spare"
+    );
+}
+
+// ---- the watch ------------------------------------------------------------------------------
+
+struct Soft(ring::hmac::Key);
+
+impl Mac for Soft {
+    fn tag(&self, m: &[u8]) -> Result<Vec<u8>, String> {
+        Ok(ring::hmac::sign(&self.0, m).as_ref().to_vec())
+    }
+    fn check(&self, m: &[u8], t: &[u8]) -> Result<bool, String> {
+        Ok(ring::hmac::verify(&self.0, m, t).is_ok())
+    }
+}
+
+fn mac(seed: u8) -> Soft {
+    Soft(ring::hmac::Key::new(ring::hmac::HMAC_SHA384, &[seed; 48]))
+}
+
+fn beacon(node: &str, seq: u64, t: u64, ok: bool) -> Heartbeat {
+    Heartbeat {
+        node: node.into(),
+        seq,
+        sent_ms: t,
+        attestation_ok: ok,
+        rep_seq: 0,
+    }
+}
+
+const A: &str = "edge-us-sw-04a";
+const B: &str = "edge-us-sw-04b";
+
+/// Both hosts beacon every 50 ms up to `until`.
+fn both_until(w: &mut SiteWatch, until: u64) {
+    let mut t = 0;
+    let mut seq = 0;
+    while t <= until {
+        seq += 1;
+        w.on_beacon(&beacon(A, seq, t, true), t).unwrap();
+        w.on_beacon(&beacon(B, seq, t, true), t).unwrap();
+        assert_eq!(w.poll(t), None);
+        t += 50;
+    }
+}
+
+#[test]
+fn the_site_is_lost_only_when_both_hosts_are() {
+    let c = good();
+    let mut w = SiteWatch::new(&c, DetectorConfig::BLUEPRINT);
+    both_until(&mut w, 1_000);
+    // Host B goes at 1000; host A keeps going: not lost.
+    let mut seq = 100;
+    let mut t = 1_050;
+    while t <= 2_000 {
+        seq += 1;
+        w.on_beacon(&beacon(A, seq, t, true), t).unwrap();
+        assert_eq!(w.poll(t), None, "one host is still serving at {t}");
+        t += 50;
+    }
+    // Host A goes at 2000 (last beacon). Its 3rd miss is due at 2150, seen at 2170.
+    let mut lost = None;
+    for now in (2_001..=2_400).step_by(10) {
+        if let Some(l) = w.poll(now) {
+            lost = Some(l);
+            break;
+        }
+    }
+    let l = lost.expect("site lost");
+    assert_eq!(l.at_ms, 2_150);
+    assert!(l.observed_ms >= 2_170 && l.observed_ms <= 2_180, "{l:?}");
+    assert_eq!(l.hosts.len(), 2);
+    assert_eq!(w.poll(3_000), None, "reported once");
+}
+
+#[test]
+fn a_host_standing_down_counts_as_lost_at_once() {
+    let c = good();
+    let mut w = SiteWatch::new(&c, DetectorConfig::BLUEPRINT);
+    both_until(&mut w, 500);
+    // B stands down (its beacon says it can no longer serve), A goes silent after 500.
+    w.on_beacon(&beacon(B, 99, 520, false), 520).unwrap();
+    assert_eq!(w.poll(600), None);
+    let l = w.poll(700).expect("lost at A's 3rd miss");
+    assert!(l.hosts.contains(&(B.to_string(), Cause::AttestationFailed)));
+    assert!(l.hosts.contains(&(A.to_string(), Cause::MissedHeartbeats)));
+}
+
+#[test]
+fn beacons_from_strangers_forgeries_and_replays_change_nothing() {
+    let c = good();
+    let mut w = SiteWatch::new(&c, DetectorConfig::BLUEPRINT);
+    assert_eq!(
+        w.on_beacon(&beacon("edge-other", 1, 0, true), 0),
+        Err(Refused::WrongNode)
+    );
+    // Forged: tagged with another key, refused before it is read.
+    let m = mac(1);
+    let wire = beacon(A, 1, 0, true).encode(&mac(2)).unwrap();
+    assert_eq!(Heartbeat::decode(&wire, &m).unwrap(), Err(Refused::BadTag));
+    w.on_beacon(&beacon(A, 5, 0, true), 0).unwrap();
+    assert_eq!(
+        w.on_beacon(&beacon(A, 5, 10, true), 10),
+        Err(Refused::Replay)
+    );
+}
+
+#[test]
+fn a_site_never_heard_is_never_reported_lost() {
+    let c = good();
+    let mut w = SiteWatch::new(&c, DetectorConfig::BLUEPRINT);
+    assert_eq!(w.poll(60_000), None);
+    assert_eq!(w.armed(), 0);
+}
+
+// ---- track IDs --------------------------------------------------------------------------------
+
+fn k(id: &str, address: Option<u32>, mode3a: Option<u16>, lat: f64, lon: f64) -> Known {
+    Known {
+        id: id.into(),
+        address,
+        mode3a,
+        lat,
+        lon,
+    }
+}
+
+#[test]
+fn ids_are_kept_where_the_aircraft_is_sure_and_new_otherwise() {
+    let last = vec![
+        k("S-1", Some(0xA1B2C3), Some(0o4521), 32.9, -97.0),
+        k("S-2", None, Some(0o3305), 33.0, -97.1),
+        k("S-3", None, Some(0o1200), 33.1, -97.2), // VFR: never matched by code
+        k("S-4", None, None, 33.2, -97.3),         // nothing to match on
+        k("S-5", Some(0x00BEEF), None, 33.3, -97.4),
+    ];
+    let fresh = vec![
+        k("N-10", Some(0xA1B2C3), Some(0o4521), 32.91, -97.0),
+        k("N-11", None, Some(0o3305), 33.001, -97.1),
+        k("N-12", None, Some(0o1200), 33.1, -97.2),
+        k("N-13", None, None, 33.2, -97.3),
+        k("N-14", None, None, 40.0, -90.0),
+    ];
+    let c = carry_ids(&last, &fresh, 2_000.0);
+    assert_eq!(
+        c.carried,
+        vec![
+            Carried::Kept {
+                new_id: "N-10".into(),
+                old_id: "S-1".into()
+            },
+            Carried::Kept {
+                new_id: "N-11".into(),
+                old_id: "S-2".into()
+            },
+            Carried::New {
+                new_id: "N-12".into()
+            },
+            Carried::New {
+                new_id: "N-13".into()
+            },
+            Carried::New {
+                new_id: "N-14".into()
+            },
+        ]
+    );
+    assert_eq!(c.stale, vec!["S-3", "S-4", "S-5"]);
+}
+
+#[test]
+fn an_ambiguous_or_distant_match_is_never_guessed() {
+    // Two aircraft squawking the same code: neither keeps an ID.
+    let last = vec![
+        k("S-1", None, Some(0o4000), 32.9, -97.0),
+        k("S-2", None, Some(0o4000), 32.95, -97.0),
+    ];
+    let fresh = vec![k("N-1", None, Some(0o4000), 32.9, -97.0)];
+    let c = carry_ids(&last, &fresh, 5_000.0);
+    assert_eq!(
+        c.carried,
+        vec![Carried::New {
+            new_id: "N-1".into()
+        }]
+    );
+    assert_eq!(c.stale.len(), 2);
+    // The same code, but 50 km away: not the same aircraft.
+    let last = vec![k("S-1", None, Some(0o4000), 32.9, -97.0)];
+    let fresh = vec![k("N-1", None, Some(0o4000), 33.35, -97.0)];
+    assert_eq!(
+        carry_ids(&last, &fresh, 5_000.0).carried,
+        vec![Carried::New {
+            new_id: "N-1".into()
+        }]
+    );
+    // The same code, but different addresses: different aircraft.
+    let last = vec![k("S-1", Some(1), Some(0o4000), 32.9, -97.0)];
+    let fresh = vec![k("N-1", Some(2), Some(0o4000), 32.9, -97.0)];
+    let c = carry_ids(&last, &fresh, 5_000.0);
+    assert_eq!(
+        c.carried,
+        vec![Carried::New {
+            new_id: "N-1".into()
+        }]
+    );
+    assert_eq!(c.stale, vec!["S-1"]);
+}

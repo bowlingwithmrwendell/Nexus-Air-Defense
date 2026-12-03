@@ -13,6 +13,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 nexus-security.workspace = true
 # C-3: reads the operator's name from their card certificate (already in the workspace, E-1).
 x509-parser.workspace = true
+# C-5: the session state the console shows, written as JSON (already in the workspace).
+serde_json.workspace = true
 
 [dev-dependencies]
 nexus-test-pki.workspace = true

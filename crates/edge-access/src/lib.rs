@@ -230,6 +230,20 @@ pub struct IslandingReport {
     pub audit: Vec<Value>,
 }
 
+/// C-5 (#376): a session as the console shows it. Never holds a token or credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsoleView {
+    /// CONTROL (true) or VIEW ONLY (false).
+    pub control: bool,
+    /// Why: `SIGNED_IN` or `COSIGN_GRANT` with control; otherwise the refusal, e.g.
+    /// `NOT_SIGNED_IN`, `EDGE_ISOLATED`, `SIGN_IN_AGAIN`, `TOKEN_EXPIRED`.
+    pub reason: &'static str,
+    /// Whether a sign-in at the core can be tried now (never while isolated: no cached logins).
+    pub can_sign_in: bool,
+    /// With control: when it ends (Unix seconds).
+    pub expires_at: Option<u64>,
+}
+
 /// The edge's sessions.
 #[derive(Debug)]
 pub struct EdgeSessions {
@@ -815,6 +829,72 @@ impl EdgeSessions {
         self.sessions.is_empty()
     }
 
+    /// The one rule for control, used by [`EdgeSessions::control`] and
+    /// [`EdgeSessions::console_view`] alike: (under an isolated co-sign grant, refusal).
+    fn control_refusal(&self, s: &Session, now: SystemTime) -> (bool, Option<&'static str>) {
+        let isolated_grant = self.link == LinkState::Isolated
+            && match (self.grants.get(&s.claims.principal), &self.cosign) {
+                (Some(g), Some(desk)) => {
+                    desk.grant_valid(g, &self.edge_node, &s.claims.principal, now)
+                }
+                _ => false,
+            };
+        let refusal = if self.audit_down {
+            // A-9b: an action that cannot be recorded is not taken.
+            Some("AUDIT_LOG_UNAVAILABLE")
+        } else if isolated_grant {
+            None
+        } else if self.link == LinkState::Isolated && self.grants.contains_key(&s.claims.principal)
+        {
+            Some("GRANT_EXPIRED")
+        } else if s.mode != Mode::Control {
+            Some("SESSION_READ_ONLY")
+        } else if self.link == LinkState::Isolated {
+            Some("EDGE_ISOLATED")
+        } else if unix(now) >= s.claims.expires_at {
+            Some("TOKEN_EXPIRED")
+        } else {
+            None
+        };
+        (isolated_grant, refusal)
+    }
+
+    /// C-5 (#376): what the console shows for `session_id` at `now`: CONTROL only when a
+    /// control action would be allowed right now (the same rule as [`EdgeSessions::control`]),
+    /// otherwise VIEW ONLY with the reason. Reads only; audits nothing; holds no token.
+    pub fn console_view(&self, session_id: &str, now: SystemTime) -> ConsoleView {
+        let can_sign_in = self.link != LinkState::Isolated;
+        let Some(s) = self.sessions.get(session_id) else {
+            return ConsoleView {
+                control: false,
+                reason: "NOT_SIGNED_IN",
+                can_sign_in,
+                expires_at: None,
+            };
+        };
+        let (isolated_grant, refusal) = self.control_refusal(s, now);
+        let reason = match refusal {
+            None if isolated_grant => "COSIGN_GRANT",
+            None => "SIGNED_IN",
+            // Read-only after islanding: while cut off it is the isolation; once rejoined the
+            // operator must sign in again at the core (A-8).
+            Some("SESSION_READ_ONLY") if self.link == LinkState::Isolated => "EDGE_ISOLATED",
+            Some("SESSION_READ_ONLY") => "SIGN_IN_AGAIN",
+            Some(r) => r,
+        };
+        // Control lasts until the sign-in's token ends, or under a co-sign until the grant does.
+        let until = match self.grants.get(&s.claims.principal) {
+            Some(g) if isolated_grant => g.expires_at,
+            _ => s.claims.expires_at,
+        };
+        ConsoleView {
+            control: refusal.is_none(),
+            reason,
+            can_sign_in,
+            expires_at: refusal.is_none().then_some(until),
+        }
+    }
+
     /// Decides a control action (e.g. `TRACK_OVERRIDE`) for a session.
     pub fn control(
         &mut self,
@@ -842,30 +922,7 @@ impl EdgeSessions {
             );
             return (Decision::Deny, ev);
         };
-        let isolated_grant = self.link == LinkState::Isolated
-            && match (self.grants.get(&s.claims.principal), &self.cosign) {
-                (Some(g), Some(desk)) => {
-                    desk.grant_valid(g, &self.edge_node, &s.claims.principal, now)
-                }
-                _ => false,
-            };
-        let refusal = if self.audit_down {
-            // A-9b: an action that cannot be recorded is not taken.
-            Some("AUDIT_LOG_UNAVAILABLE")
-        } else if isolated_grant {
-            None
-        } else if self.link == LinkState::Isolated && self.grants.contains_key(&s.claims.principal)
-        {
-            Some("GRANT_EXPIRED")
-        } else if s.mode != Mode::Control {
-            Some("SESSION_READ_ONLY")
-        } else if self.link == LinkState::Isolated {
-            Some("EDGE_ISOLATED")
-        } else if unix(now) >= s.claims.expires_at {
-            Some("TOKEN_EXPIRED")
-        } else {
-            None
-        };
+        let (isolated_grant, refusal) = self.control_refusal(s, now);
         let (decision, inds, response): (Decision, Vec<&str>, &str) = match refusal {
             Some(r) => (Decision::Deny, vec![r], "ACTION_REFUSED"),
             None => (Decision::Allow, vec![], "NONE"),

@@ -29,6 +29,8 @@ tests:
     flow: [Confirm tracks updating on the edge console, Cut the backhaul, Harness measures track update rate and Kalman output for 10 min, Tester watches the console for gaps or frozen tracks]
     pass: No gap in updates; >= 10 Hz; tester sign-off; screen recording
   - id: TC-4.1-05
+    # C-5 (#376), console side: nothing about a login is kept in the browser, and the console's
+    # sign-in is refused while isolated (tests/test_c5_console_signin_services.py).
     title: No cached logins
     mode: auto
     flow: [Isolate the node, "At T+1m, T+3h 59m and T+4h 01m, log in an operator on-site through the edge login API", Attempt a remote login]

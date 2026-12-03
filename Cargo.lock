@@ -896,6 +896,7 @@ dependencies = [
  "nexus-security",
  "nexus-test-pki",
  "rustls",
+ "serde_json",
  "x509-parser",
 ]
 

@@ -42,6 +42,8 @@ html, body {
 .mode.normal { color: var(--text-dim); }
 .mode.caution { color: var(--caution); }
 .mode.warning { color: var(--warning); font-size: 1.15em; }
+/* C-5: CONTROL in the accent colour, so it never looks like VIEW ONLY; the word says it too. */
+.mode.control { color: var(--accent); }
 .aero { color: var(--caution); font-weight: 600; }
 .feeds { color: var(--caution); font-weight: 600; }
 .rates { color: var(--text-dim); font-variant-numeric: tabular-nums; font-size: 0.85em; }
@@ -92,3 +94,38 @@ html, body {
 
 /* OP-1: a training node's header notice: caution colour, dashed, never mistaken for live. */
 .training { color: var(--caution); font-weight: 700; padding: 0 0.6rem; border: 2px dashed currentColor; border-radius: 3px; }
+
+/* C-5: the card sign-in screen, top left beside the scope (it never covers the picture's
+   centre, and the scope keeps running behind it). CONTROL shrinks it to one line. */
+.signin {
+  position: absolute;
+  top: calc(2.25rem + 0.5rem);
+  left: 0.5rem;
+  width: min(24rem, 30vw);
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.5rem 0.7rem;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--caution);
+  border-left-width: 6px;
+  border-radius: 3px;
+}
+.signin:empty { display: none; }
+.signin .head { font-weight: 700; color: var(--caution); }
+.signin .line { color: var(--text); font-size: 0.9em; }
+.signin.control { border-color: var(--accent); }
+.signin.control .head { color: var(--accent); }
+.signin-button {
+  align-self: flex-start;
+  font: inherit;
+  font-weight: 700;
+  padding: 0.3rem 0.9rem;
+  background: var(--bg);
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  cursor: pointer;
+}
+.signin-button:disabled { color: var(--text-dim); border-color: var(--text-dim); cursor: not-allowed; }

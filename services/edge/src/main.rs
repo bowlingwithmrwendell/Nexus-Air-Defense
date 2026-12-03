@@ -540,6 +540,19 @@ mod console {
         }
     }
 
+    /// C-5: card sign-in and session state for the console. The session lives here, on the
+    /// edge (A-3), never in the browser. Not on the display path (A-4).
+    struct EdgeSignIn(Arc<Mutex<crate::link::Shared>>);
+
+    impl nexus_console_server::SignIn for EdgeSignIn {
+        fn view(&self, principal: &str) -> nexus_console_server::SessionView {
+            crate::link::console_session(&self.0.lock().unwrap(), principal)
+        }
+        fn sign_in(&self, principal: &str) -> (bool, String) {
+            crate::link::console_sign_in(&mut self.0.lock().unwrap(), principal)
+        }
+    }
+
     fn read(name: &str) -> Result<Vec<u8>, String> {
         let path = std::env::var(name).map_err(|_| format!("{name} is not set"))?;
         std::fs::read(&path).map_err(|e| format!("{name} ({path}): {e}"))
@@ -564,6 +577,7 @@ mod console {
         let site = nexus_console_server::Site::load(std::path::Path::new(&dir))
             .map_err(|e| e.to_string())?
             .with_feed(Arc::new(DisplayFeed(feed)))
+            .with_signin(Arc::new(EdgeSignIn(shared.clone())))
             .with_acks(Arc::new(EdgeAcks(shared)));
         let listener =
             std::net::TcpListener::bind(&addr).map_err(|e| format!("console on {addr}: {e}"))?;
@@ -2056,6 +2070,52 @@ mod link {
             }
             Err(code) => json!({"decision": "DENY", "reason": code}),
         }
+    }
+
+    /// C-5 (#376): the console's CONTROL or VIEW ONLY for card holder `principal`, decided by
+    /// the same rule as a control action. No token is read out; nothing is audited.
+    pub fn console_session(s: &Shared, principal: &str) -> nexus_console_server::SessionView {
+        let now = SystemTime::now();
+        let v = s.sessions.console_view(principal, now);
+        let now_s = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        nexus_console_server::SessionView {
+            control: v.control,
+            reason: v.reason.into(),
+            can_sign_in: v.can_sign_in,
+            expires_in_s: v.expires_at.map(|t| t.saturating_sub(now_s)),
+        }
+    }
+
+    /// C-5: a card sign-in from the console. The card holder (verified in the console's mTLS
+    /// handshake) signs in at the core; here the harness's test core issues the core-format
+    /// token (A-1a), as for every A-3/A-8 harness sign-in. The token goes straight into the edge
+    /// session check and is dropped: the console gets only the decision and a reason. Refused
+    /// while isolated (no cached logins), and for a revoked card. Every attempt is audited.
+    pub fn console_sign_in(s: &mut Shared, principal: &str) -> (bool, String) {
+        let now = SystemTime::now();
+        let token = s.test_core.mint(principal, DEVICE);
+        let (d, audit_ev) = s.sessions.open(
+            principal,
+            &token,
+            DEVICE,
+            nexus_edge_access::Origin::Console,
+            "console",
+            now,
+        );
+        drop(token);
+        let reason = match audit_ev["threat_indicators"][0].as_str() {
+            Some(r) => r.to_string(),
+            None => audit_ev["action"]
+                .as_str()
+                .unwrap_or("SESSION_OPEN")
+                .to_string(),
+        };
+        let t = now_ms(s);
+        audit(s, t, audit_ev);
+        (d == nexus_security::access::Decision::Allow, reason)
     }
 
     /// A-9b: while the security log cannot be written, no new control (fail closed).

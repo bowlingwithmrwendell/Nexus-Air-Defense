@@ -142,6 +142,8 @@ def test_the_console_offers_no_control(edge):
     assert 'fetch("/tracks"' in js
     # C-3 (#215), Product Owner 2026-11-28 (option A): one more request, the acknowledgment.
     # Before: one fetch, GET /tracks. After: two, and the second is only POST /alerts/<id>/ack.
-    assert js.count("fetch(") == 2, "GET /tracks and the C-3 acknowledgment, nothing else"
-    assert "fetch(ackPath(id)" in js and js.count('method: "POST"') == 1
+    # C-5 (#376): two more, the session state (GET /session) and the card sign-in (one POST).
+    assert js.count("fetch(") == 4, "GET /tracks, the C-3 acknowledgment, C-5's state and sign-in"
+    assert "fetch(ackPath(id)" in js and js.count('method: "POST"') == 2
+    assert 'fetch("/session"' in js and "fetch(SIGNIN_PATH, {" in js
     assert all(m not in js for m in ('method: "PUT"', 'method: "PATCH"', 'method: "DELETE"'))

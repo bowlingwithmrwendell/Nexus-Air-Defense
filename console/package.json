@@ -8,7 +8,7 @@
   "scripts": {
     "verify-mirror": "node --test test/mirror.test.mjs",
     "build": "tsc -p . && node scripts/copy-static.mjs",
-    "test": "TZ=Pacific/Kiritimati node --test test/app.test.mjs test/storage.test.mjs test/theme.test.mjs test/mirror.test.mjs test/tracks.test.mjs test/airfields.test.mjs test/alerts.test.mjs test/modes.test.mjs test/feeds.test.mjs"
+    "test": "TZ=Pacific/Kiritimati node --test test/app.test.mjs test/storage.test.mjs test/theme.test.mjs test/mirror.test.mjs test/tracks.test.mjs test/airfields.test.mjs test/alerts.test.mjs test/modes.test.mjs test/feeds.test.mjs test/signin.test.mjs"
   },
   "devDependencies": {
     "typescript": "file:mirror/typescript-6.0.3.tgz"

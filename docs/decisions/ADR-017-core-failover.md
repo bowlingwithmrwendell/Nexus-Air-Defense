@@ -76,10 +76,12 @@ After an outage the other core keeps the lease. Traffic returns to the primary o
 1. The primary's site comes back. Its core starts, finds the other core holding the lease, and stands by.
 2. Standing by, it copies the state stream into its own picture: at most 500 records and 60 ms per 50 ms tick, so copying never holds up its loss check. The picture is checked against the store's own range (first to last sequence, from the stream's leader). A gap counts as missing.
    The range alone is not trusted: a store server that has just come back can answer from its own stale copy (seen once: "resynced" after 1 of 501 records). So the active core announces in its heartbeat the highest sequence it knows (`store_seq`: its confirmed writes, plus the range read through its own connection every second), and the copy must reach that too.
-3. When nothing is missing it logs `core_resynced` (`copied_writes`, `missing_after`, `took_ms`), and its heartbeat says how far its copy reaches (`resynced_to`). It keeps copying new records while it stands by, and after a failback until it has caught up.
-4. A shift supervisor asks the active core for the failback. It is accepted only if this core is active, is not the primary, and the primary said within the last 500 ms that its copy reaches what this core knew 500 ms before (so writes may keep flowing). Otherwise it is refused with a reason (`PRIMARY_NOT_RESYNCED`, `ALREADY_ON_PRIMARY`, `NOT_ACTIVE`, `FAILBACK_IN_PROGRESS`).
-5. Both outcomes are `security.audit.v1` records under the supervisor's name (ALLOW `CONTROLLED_FAILBACK`, or DENY `FAILBACK_REFUSED <reason>`).
-6. An accepted failback is the orderly handover above: the active core keeps serving until the primary serves, so the operator's screen never goes blank.
+3. When nothing is missing it logs `core_resynced` (`copied_writes`, `missing_after`, `took_ms`). Session records copied this way are loaded too, so an operator who signed in while the primary was away does not sign in again after failback. It keeps copying new records while it stands by, and after a failback until it has caught up.
+4. **Stable period (Product Owner decision, 2026-12-03: 60 s, the same rule as a returning edge).** The copy must stay complete for 60 s (`FAILBACK_STABLE_MS`) before the primary reports itself resynced in its heartbeat (`resynced`, `resynced_to`) and logs `core_failback_ready`. Any gap restarts the period, and a primary that was ready logs `core_failback_not_ready`. Tests and the services harness compress the period to 2 s, as ADR-011 compresses time.
+5. A shift supervisor asks the active core for the failback. It is accepted only if the person holds the `ATC_SHIFT_SUPERVISOR` role, this core is active and is not the primary, and the primary said within the last 500 ms that its copy reaches what this core knew 500 ms before (so writes may keep flowing). Otherwise it is refused with a reason (`NOT_SUPERVISOR`, `PRIMARY_NOT_RESYNCED`, `ALREADY_ON_PRIMARY`, `NOT_ACTIVE`, `FAILBACK_IN_PROGRESS`).
+6. Both outcomes are `security.audit.v1` records under the person's name and role (ALLOW `CONTROLLED_FAILBACK`, or DENY `FAILBACK_REFUSED <reason>`).
+7. An accepted failback is the orderly handover above (`core_failback_started`, then `core_failback_complete` when the lease is released): the active core keeps serving until the primary serves, so the operator's screen never goes blank.
+8. **A failback the primary does not complete aborts.** Unlike a degraded handover, the active core never releases the lease to nobody: if the primary is not serving within 1 s (it was lost again), the active core returns to ACTIVE with the lease it still holds, logs `core_failback_aborted` and raises a P2 (`CORE_FAILBACK_ABORTED`). It never stops serving.
 
 Measured on real cores (local three-server store), 20 runs each:
 - refused while the primary was down, and again when it had resynced and then gone down (its readiness went stale within 500 ms);
@@ -87,6 +89,15 @@ Measured on real cores (local three-server store), 20 runs each:
 - primary serving 77–186 ms after the failback was accepted (cluster test), with writes still flowing;
 - services harness (TC-4.3-08): 501 records copied, 0 missing, failback 52–177 ms;
 - no acknowledged write lost.
+
+Added 2026-12-03 (merged rebuild), local three-server store, 20 runs each of the three failback cluster tests:
+- ready 2,000 ms (the compressed stable period) after the copy completed, never sooner;
+- a non-supervisor refused and audited (`FAILBACK_REFUSED NOT_SUPERVISOR`); nothing moved;
+- a session opened while the primary was away valid on it before and after failback;
+- primary lost at the moment of an accepted failback: aborted **1,044–1,050 ms** after it started; the active core never stopped serving and kept writing;
+- primary serving 68–185 ms after the failback was accepted.
+
+Four planted bugs (anyone may approve; no abort; sessions not restored; no stable period) each failed the tests.
 
 The harness's TC-4.3-08 passes against real services; it ran only on the simulator before.
 

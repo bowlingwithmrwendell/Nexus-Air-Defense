@@ -543,3 +543,77 @@ fn two_reports_from_one_edge_are_never_the_same_aircraft() {
         "identical reports from two edges"
     );
 }
+
+/// CORE-6: a track held only by a lost site's edges is stale, never live; one also seen by a
+/// live neighbour stays live; coverage back means live again.
+#[test]
+fn tracks_from_a_lost_site_are_shown_stale_never_live() {
+    let mut p = Picture::new(32.9, -97.04);
+    // Seen only by the lost site's two edges.
+    fly(
+        &mut p,
+        &["SW04-A", "SW04-B"],
+        "00001",
+        0.0,
+        0.0,
+        300.0,
+        90.0,
+        Some(9_000.0),
+        Some("1200"),
+        20,
+        1,
+    );
+    // Seen by the lost site and by the neighbour (overlapping radar).
+    fly(
+        &mut p,
+        &["SW04-A", "SW07-A"],
+        "00002",
+        40.0,
+        40.0,
+        250.0,
+        0.0,
+        Some(12_000.0),
+        Some("4321"),
+        20,
+        2,
+    );
+    // Seen only by the neighbour.
+    fly(
+        &mut p,
+        &["SW07-A"],
+        "00003",
+        -40.0,
+        40.0,
+        200.0,
+        180.0,
+        Some(5_000.0),
+        Some("7000"),
+        20,
+        3,
+    );
+    assert_eq!(p.len(), 3);
+    assert_eq!(p.live_and_stale(), (3, 0));
+
+    p.set_lost_edges(["SW04-A".to_string(), "SW04-B".to_string()]);
+    assert_eq!(p.live_and_stale(), (2, 1));
+    let only_lost = p.system_id("SW04-A", "SW04-A-T00001").unwrap();
+    let shared = p.system_id("SW04-A", "SW04-A-T00002").unwrap();
+    assert!(p.is_stale(only_lost));
+    assert!(!p.is_stale(shared), "still seen live by the neighbour");
+    let json = p.to_json();
+    let shown: Vec<(String, bool)> = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["id"].as_str().unwrap().to_string(),
+                t["stale"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(shown.iter().filter(|(_, s)| *s).count(), 1);
+
+    p.set_lost_edges(Vec::<String>::new());
+    assert_eq!(p.live_and_stale(), (3, 0));
+}

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nexus_bus::TlsFiles;
 use nexus_keystore::{pin_from_env, KeyStore, KeyStoreConfig};
 use nexus_node_mode::Mode;
-use nexus_track_link::{seal, LinkKeys};
+use nexus_track_link::{seal, seal_batch, LinkKeys};
 use nexus_uplink::{BusConfig, Sender};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
@@ -495,4 +495,127 @@ fn two_edges_reporting_one_aircraft_give_one_system_track() {
     drop(core);
     keys_a.destroy(&st).unwrap();
     keys_b.destroy(&st).unwrap();
+}
+
+/// CORE-6 (#367, TC-G-10 no-coverage path, on the shipped core): a site is two edges in
+/// `NAD_SITES`. While either edge sends sealed messages (a track, or an empty presence batch)
+/// the sector stays LIVE. When both stop, the core logs `site_lost`, then `coverage_gap` for
+/// every console within 1 s, a WARNING and a P1, with the site's last track shown stale. The
+/// site's own edge speaking again restores coverage.
+#[test]
+fn the_shipped_core_declares_no_coverage_when_both_edges_of_a_site_go_quiet() {
+    let Some((_l, bin)) = ready() else { return };
+    let bus = Bus::start(&bin);
+    let st = store();
+    let (a, ka) = (edge(1), key_id());
+    let (b, kb) = (edge(2), key_id());
+    let keys_a = LinkKeys::generate(&st, &a, &ka).unwrap();
+    let keys_b = LinkKeys::generate(&st, &b, &kb).unwrap();
+    let mut cmd = core_cmd(&bus.cfg("core"), &format!("{a}:{ka},{b}:{kb}"));
+    cmd.env("NAD_SITES", format!("SW-04={a}+{b}"));
+    let core = start(cmd);
+    let watch = core.next("coverage_watch");
+    assert_eq!(watch["sectors"][0]["coverage"], "LIVE", "{watch}");
+
+    let mut sa = Sender::connect(&bus.cfg("edge"), &a).unwrap();
+    let mut sb = Sender::connect(&bus.cfg("edge"), &b).unwrap();
+    let presence = |keys: &LinkKeys| {
+        seal_batch(&st, keys, &uuid_v7(now_ms(), 0), Vec::new())
+            .unwrap()
+            .to_string()
+            .into_bytes()
+    };
+    // One aircraft, then 3 s of presence from the primary only (the standby is already gone).
+    let mut t = track(&a, now_ms(), 1);
+    t["sensor_fusion"] = json!({"source_count": 1, "confidence_score": 0.9,
+        "covariance_matrix_3x3": [30000.0, 0.0, 0.0, 0.0, 30000.0, 0.0, 0.0, 0.0, 900.0]});
+    sa.send_track(&st, &keys_a, t).unwrap();
+    let acc = core.next("track_accepted");
+    assert!(acc["system_track"].is_string(), "{acc}");
+    let quiet_end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < quiet_end {
+        sa.replay([presence(&keys_a)]).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let seen: Vec<Value> = std::iter::from_fn(|| core.lines.try_recv().ok()).collect();
+    assert!(
+        !seen.iter().any(|v| v["event"] == "site_lost"),
+        "presence kept the site live: {seen:?}"
+    );
+
+    // The primary stops too.
+    let t0 = now_ms();
+    let lost = core.next("site_lost");
+    let gap = core.next("coverage_gap");
+    let (lost_ms, gap_ms) = (
+        lost["t_ms"].as_u64().unwrap(),
+        gap["t_ms"].as_u64().unwrap(),
+    );
+    eprintln!(
+        "site_lost {} ms after the primary stopped, coverage_gap {} ms after site_lost",
+        lost_ms.saturating_sub(t0),
+        gap_ms - lost_ms
+    );
+    assert!(gap_ms - lost_ms <= 1_000, "{lost} {gap}");
+    assert!(gap_ms - t0 <= 3_000, "{gap}");
+    assert_eq!(gap["sector"], "SW-04");
+    assert_eq!(gap["consoles"], "ALL");
+    assert_eq!(
+        gap["stale_tracks"], 1,
+        "the last track is shown stale: {gap}"
+    );
+    let mut alerts = vec![core.next("alert"), core.next("alert")];
+    alerts.sort_by_key(|a| a["priority"].as_str().unwrap_or_default().to_string());
+    assert_eq!(alerts[0]["priority"], "P1", "{alerts:?}");
+    assert_eq!(alerts[1]["level"], "WARNING", "{alerts:?}");
+    assert!(alerts.iter().all(|a| a["code"] == "SECTOR_NO_COVERAGE"));
+
+    // A forged "alive" on the primary's subject (keys the core does not trust) is refused,
+    // audited, and changes nothing: only the site's own keys can end the gap.
+    let forged_k = key_id();
+    let forged = LinkKeys::generate(&st, &a, &forged_k).unwrap();
+    sa.replay([presence(&forged)]).unwrap();
+    let r = core.next("track_refused");
+    assert_eq!(r["audit"]["threat_indicators"][0], "UNKNOWN_KEY", "{r}");
+    std::thread::sleep(Duration::from_millis(600));
+    let after: Vec<Value> = std::iter::from_fn(|| core.lines.try_recv().ok()).collect();
+    assert!(
+        !after.iter().any(|v| v["event"] == "coverage_restored"),
+        "a refused message restored coverage: {after:?}"
+    );
+    forged.destroy(&st).unwrap();
+
+    // The standby comes back: coverage restored, with an Advisory.
+    sb.replay([presence(&keys_b)]).unwrap();
+    let back = core.next("coverage_restored");
+    assert_eq!(back["sector"], "SW-04", "{back}");
+    let cov = core.next("coverage");
+    assert_eq!(cov["sectors"][0]["coverage"], "LIVE", "{cov}");
+
+    drop(core);
+    keys_a.destroy(&st).unwrap();
+    keys_b.destroy(&st).unwrap();
+}
+
+/// CORE-6: a malformed site list, or a site edge the core does not trust, stops the core.
+#[test]
+fn the_shipped_core_refuses_a_bad_site_list() {
+    let Some((_l, bin)) = ready() else { return };
+    let bus = Bus::start(&bin);
+    let st = store();
+    let (a, ka) = (edge(3), key_id());
+    let keys_a = LinkKeys::generate(&st, &a, &ka).unwrap();
+    let trusted = format!("{a}:{ka}");
+    let err = refused(core_cmd(&bus.cfg("core"), &trusted).env("NAD_SITES", "SW-04"));
+    assert!(err.contains("SITES_MALFORMED"), "{err}");
+    let err = refused(
+        core_cmd(&bus.cfg("core"), &trusted)
+            .env("NAD_SITES", format!("SW-04={a}+EDGE-NOT-TRUSTED")),
+    );
+    assert!(err.contains("SITE_EDGE_NOT_TRUSTED"), "{err}");
+    let err = refused(
+        core_cmd(&bus.cfg("core"), &trusted).env("NAD_SITES", format!("SW-04={a};SW-07={a}")),
+    );
+    assert!(err.contains("EDGE_IN_TWO_SITES"), "{err}");
+    keys_a.destroy(&st).unwrap();
 }

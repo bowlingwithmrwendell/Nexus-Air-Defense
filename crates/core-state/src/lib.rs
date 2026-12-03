@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use nexus_bus::async_nats::{self, jetstream, HeaderMap};
 use serde_json::{json, Value};
 
+pub mod coverage;
 pub mod degraded;
 pub mod failover;
 pub mod lease;

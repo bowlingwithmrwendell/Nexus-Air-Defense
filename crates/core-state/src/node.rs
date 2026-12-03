@@ -916,23 +916,27 @@ where
                             .await;
                     }
                     let missing = picture.missing(first, target);
+                    // One time for this check: the stable period and both log records use it.
+                    let checked_at = t();
                     let complete = missing == 0 && fo.role() == Role::Standby;
                     let stable = complete && {
-                        let since = *complete_since.get_or_insert(now);
-                        now.saturating_sub(since) >= cfg.failback_stable_ms
+                        let since = *complete_since.get_or_insert(checked_at);
+                        checked_at.saturating_sub(since) >= cfg.failback_stable_ms
                     };
                     if !complete {
                         complete_since = None;
                     }
                     if stable && !announced_ready {
                         announced_ready = true;
-                        emit(json!({"kind": "core_failback_ready", "t_ms": now,
+                        emit(json!({"kind": "core_failback_ready", "t_ms": checked_at,
                                     "core": cfg.core_id, "resynced_to": target,
                                     "stable_ms": cfg.failback_stable_ms}));
                     } else if !stable && announced_ready {
                         announced_ready = false;
-                        emit(json!({"kind": "core_failback_not_ready", "t_ms": now,
-                                    "core": cfg.core_id, "missing": missing}));
+                        emit(
+                            json!({"kind": "core_failback_not_ready", "t_ms": checked_at,
+                                    "core": cfg.core_id, "missing": missing}),
+                        );
                     }
                     {
                         let mut g = sh.lock().unwrap();
@@ -949,7 +953,7 @@ where
                     }
                     if picture.resynced_now(first, target) {
                         emit(
-                            json!({"kind": "core_resynced", "t_ms": t(), "core": cfg.core_id,
+                            json!({"kind": "core_resynced", "t_ms": checked_at, "core": cfg.core_id,
                                     "copied_writes": picture.copied(), "missing_after": missing,
                                     "records": picture.len(), "last_seq": target,
                                     "took_ms": t().saturating_sub(since)}),

@@ -69,6 +69,8 @@ pub struct NodeConfig {
 pub const FAILBACK_STABLE_MS: u64 = 60_000;
 /// CORE-5: only this role may ask for a failback.
 pub const FAILBACK_APPROVER_ROLE: &str = "ATC_SHIFT_SUPERVISOR";
+/// C-7: how long a console's "Fail over now" waits for the loop's decision (one tick is 50 ms).
+pub const FAIL_OVER_DECIDE_MS: u64 = 1_000;
 
 #[derive(Debug, Clone)]
 struct Pending {
@@ -94,6 +96,8 @@ struct Shared {
     predicted_score: Option<f64>,
     metrics: std::collections::BTreeMap<String, f64>,
     fail_over_now: Option<String>,
+    /// C-7: the loop's decision on the last "Fail over now" (refusal reason on `Err`).
+    fail_over_outcome: Option<Result<(), String>>,
     /// CORE-5: who this core is, whether it is the primary, whether its standby copy of the
     /// store is complete, when the other core last said it was resynced, and an accepted
     /// failback (principal) for the loop to carry out.
@@ -301,6 +305,77 @@ impl Node {
     /// Audited, then an orderly handover to the other core.
     pub fn fail_over_now(&self, principal: &str) {
         self.shared.lock().unwrap().fail_over_now = Some(principal.into());
+    }
+
+    /// C-7: "Fail over now" from the console, pressed by `principal` holding `role` (both from
+    /// their card). Refused at once, and audited, unless `role` is the shift supervisor's
+    /// ([`FAILBACK_APPROVER_ROLE`]), this core is active and no hand-over is already under way.
+    /// Otherwise the loop decides on its next tick (refusing `NO_OTHER_CORE` when the other core
+    /// is not running) and audits it; this waits up to [`FAIL_OVER_DECIDE_MS`] for that
+    /// decision. A request the loop has not taken by then is withdrawn and refused. `Err` gives
+    /// the refusal reason.
+    pub fn request_fail_over_now(&self, principal: &str, role: &str) -> Result<(), String> {
+        let refuse = |g: &mut Shared, why: &str| -> Result<(), String> {
+            let now = now_ms(g.origin);
+            let core = g.core_id.clone();
+            let response = format!("FAIL_OVER_REFUSED {why}");
+            let deny = nexus_security::access::Decision::Deny;
+            g.events
+                .push(audit(now, &core, principal, role, deny, &[], &response));
+            g.events
+                .push(json!({"kind": "core_fail_over_refused", "t_ms": now,
+                                 "core": core, "reason": why, "by": principal}));
+            Err(why.into())
+        };
+        {
+            let mut g = self.shared.lock().unwrap();
+            let refused = if role != FAILBACK_APPROVER_ROLE {
+                Some("NOT_SUPERVISOR")
+            } else if g.role != Some(Role::Active) {
+                Some("NOT_ACTIVE")
+            } else if g.fail_over_now.is_some() || g.failback.is_some() {
+                Some("HANDOVER_IN_PROGRESS")
+            } else {
+                None
+            };
+            if let Some(why) = refused {
+                return refuse(&mut g, why);
+            }
+            g.fail_over_outcome = None;
+            g.fail_over_now = Some(principal.into());
+        }
+        let start = std::time::Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(5));
+            let mut g = self.shared.lock().unwrap();
+            if let Some(r) = g.fail_over_outcome.take() {
+                return r;
+            }
+            let waited = start.elapsed();
+            if waited >= Duration::from_millis(FAIL_OVER_DECIDE_MS) && g.fail_over_now.is_some() {
+                // Not taken: this core stopped being active. Withdrawn, so it never fires later.
+                g.fail_over_now = None;
+                return refuse(&mut g, "NOT_ACTIVE");
+            }
+            if waited >= Duration::from_millis(2 * FAIL_OVER_DECIDE_MS) {
+                // Taken and decided (and audited by the loop), but the answer was not seen.
+                return Err("NO_DECISION".into());
+            }
+        }
+    }
+
+    /// C-7: this core's id and whether it is the primary (for the console's failover panel).
+    pub fn core_id(&self) -> String {
+        self.shared.lock().unwrap().core_id.clone()
+    }
+
+    pub fn is_primary(&self) -> bool {
+        self.shared.lock().unwrap().primary
+    }
+
+    /// C-7: true while a failback this core accepted is being carried out.
+    pub fn failback_in_progress(&self) -> bool {
+        self.shared.lock().unwrap().failback.is_some()
     }
 
     /// CORE-5: controlled failback (TC-4.3-08), asked of the active core by `principal`.
@@ -735,7 +810,9 @@ where
                     &[],
                     "FAIL_OVER_REFUSED NO_OTHER_CORE",
                 ));
+                sh.lock().unwrap().fail_over_outcome = Some(Err("NO_OTHER_CORE".into()));
             } else if let Some(principal) = operator {
+                sh.lock().unwrap().fail_over_outcome = Some(Ok(()));
                 emit(audit(
                     t(),
                     &cfg.core_id,
@@ -1117,6 +1194,125 @@ mod tests {
         // At 1000 the value from 0 ms (10) is the newest one at least 500 ms old.
         g.peer_resynced = Some((1_000, 10));
         assert!(g.peer_ready(1_000));
+    }
+
+    /// C-7: a node with no loop: its shared state is set by the test.
+    fn bare(role: Option<Role>) -> Node {
+        let shared = Arc::new(Mutex::new(Shared {
+            core_id: "CORE-B".into(),
+            role,
+            ..Shared::default()
+        }));
+        Node {
+            shared,
+            thread: None,
+            origin: 0.0,
+        }
+    }
+
+    fn refusals(n: &Node) -> Vec<(String, String, String)> {
+        n.drain_events()
+            .into_iter()
+            .filter(|e| e["kind"] == "audit")
+            .map(|e| {
+                let p = &e["payload"];
+                (
+                    p["actor"]["principal_id"].as_str().unwrap().to_string(),
+                    p["decision"].as_str().unwrap().to_string(),
+                    p["automated_response_taken"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fail_over_now_from_the_console_needs_a_shift_supervisor_and_is_audited_by_name() {
+        let n = bare(Some(Role::Active));
+        for role in ["ATC_OPERATOR", "", "supervisor", "atc_shift_supervisor"] {
+            assert_eq!(
+                n.request_fail_over_now("Test Operator 01", role),
+                Err("NOT_SUPERVISOR".into()),
+                "{role:?}"
+            );
+        }
+        assert!(
+            n.shared.lock().unwrap().fail_over_now.is_none(),
+            "nothing queued"
+        );
+        let audits = refusals(&n);
+        assert_eq!(audits.len(), 4);
+        for (who, decision, response) in audits {
+            assert_eq!(who, "Test Operator 01");
+            assert_eq!(decision, "DENY");
+            assert_eq!(response, "FAIL_OVER_REFUSED NOT_SUPERVISOR");
+        }
+    }
+
+    #[test]
+    fn fail_over_now_is_refused_on_a_core_that_is_not_active_or_already_handing_over() {
+        for role in [None, Some(Role::Standby), Some(Role::Serving)] {
+            let n = bare(role);
+            assert_eq!(
+                n.request_fail_over_now("Test Supervisor 01", FAILBACK_APPROVER_ROLE),
+                Err("NOT_ACTIVE".into())
+            );
+            assert_eq!(refusals(&n)[0].2, "FAIL_OVER_REFUSED NOT_ACTIVE");
+        }
+        let n = bare(Some(Role::Active));
+        n.shared.lock().unwrap().failback = Some("someone".into());
+        assert_eq!(
+            n.request_fail_over_now("Test Supervisor 01", FAILBACK_APPROVER_ROLE),
+            Err("HANDOVER_IN_PROGRESS".into())
+        );
+        assert_eq!(refusals(&n)[0].2, "FAIL_OVER_REFUSED HANDOVER_IN_PROGRESS");
+    }
+
+    #[test]
+    fn a_supervisors_fail_over_now_waits_for_the_loops_decision() {
+        for outcome in [Ok(()), Err("NO_OTHER_CORE".to_string())] {
+            let n = bare(Some(Role::Active));
+            let sh = n.shared.clone();
+            let expected = outcome.clone();
+            // Stands in for the loop: takes the request, then decides.
+            let lp = std::thread::spawn(move || loop {
+                let mut g = sh.lock().unwrap();
+                if let Some(who) = g.fail_over_now.take() {
+                    assert_eq!(who, "Test Supervisor 01");
+                    g.fail_over_outcome = Some(outcome);
+                    return;
+                }
+                drop(g);
+                std::thread::sleep(Duration::from_millis(50));
+            });
+            assert_eq!(
+                n.request_fail_over_now("Test Supervisor 01", FAILBACK_APPROVER_ROLE),
+                expected
+            );
+            lp.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_fail_over_now_the_loop_never_takes_is_withdrawn_and_refused() {
+        let n = bare(Some(Role::Active));
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            n.request_fail_over_now("Test Supervisor 01", FAILBACK_APPROVER_ROLE),
+            Err("NOT_ACTIVE".into())
+        );
+        assert!(t0.elapsed() >= Duration::from_millis(FAIL_OVER_DECIDE_MS));
+        assert!(
+            n.shared.lock().unwrap().fail_over_now.is_none(),
+            "withdrawn"
+        );
+        assert_eq!(
+            refusals(&n),
+            vec![(
+                "Test Supervisor 01".to_string(),
+                "DENY".to_string(),
+                "FAIL_OVER_REFUSED NOT_ACTIVE".to_string()
+            )]
+        );
     }
 
     #[test]

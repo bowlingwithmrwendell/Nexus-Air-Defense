@@ -26,9 +26,9 @@
 //! Example (harness, or by hand): `cargo run -p nexus-test-pki -- --out /tmp/nad-pki`
 //! writes the same set as PEM files plus `manifest.json`.
 //!
-//! A-11: every card and service certificate also names its site in the subject's locality
-//! (`L`), [`TEST_SITE`] unless a test asks for another one ([`TestPki::issue_card_at`],
-//! [`TestPki::issue_service_cert_at`]) or for none.
+//! A-11: every card also names its site in the subject's locality (`L`), [`TEST_SITE`] unless a
+//! test asks for another one or for none ([`TestPki::issue_card_at`]). Service certificates
+//! name a site only when asked ([`TestPki::issue_service_cert_at`]).
 //!
 //! Every certificate made here carries [`TEST_CA_ORGANIZATION`]; a normal (production) build
 //! refuses all of them (`nexus_security::issuer`). This crate must only ever be a
@@ -277,7 +277,9 @@ impl TestPki {
         name: &'static str,
         common_name: &str,
     ) -> Result<TestCert, Error> {
-        self.issue_service_cert_at(name, common_name, Some(TEST_SITE))
+        // No site: these certificates are links between services (E-3), and the bus maps each
+        // one to its account by its exact subject (`verify_and_map`), which must not change.
+        self.issue_service_cert_at(name, common_name, None)
     }
 
     /// A-11: a service certificate (as [`TestPki::issue_service_cert`]) at `site`. Its common

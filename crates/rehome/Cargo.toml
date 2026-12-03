@@ -1,6 +1,6 @@
 [package]
 name = "nexus-rehome"
-description = "RH-1 (#372): when a site loses both edge hosts, its sensors re-home to the first reachable neighbour in the site's signed, ranked list within 2 s"
+description = "RH-1 (#372), RH-2 (#373): when a site loses both edge hosts, its sensors re-home within 2 s to the first neighbour in the site's signed, ranked list that has room for all of them (750 tracks)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

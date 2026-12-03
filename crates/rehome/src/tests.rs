@@ -429,3 +429,184 @@ fn an_ambiguous_or_distant_match_is_never_guessed() {
     );
     assert_eq!(c.stale, vec!["S-1"]);
 }
+
+// ---- RH-2: the neighbour's capacity rule ----------------------------------------------------
+
+const RATED: usize = 750; // blueprint 3.4 (the edge passes link::RATED_TRACKS)
+
+#[test]
+fn a_neighbour_takes_the_site_only_if_all_of_it_fits_in_750() {
+    // The worked example: 600 + 200 = 800 > 750, so it declines.
+    let r = Room::new(600, Some(200), RATED);
+    assert!(!r.fits());
+    assert_eq!(r.total(), Some(800));
+    assert_eq!(r.code(), "REHOME_NO_ROOM");
+    assert_eq!(r.sum(), "own 600 + incoming 200 = 800 > 750");
+    // Exactly the rating fits; one more does not.
+    for (own, incoming, fits) in [
+        (550, 200, true),
+        (742, 8, true),
+        (0, 750, true),
+        (743, 8, false),
+        (0, 751, false),
+        (750, 1, false),
+        (751, 0, false), // already over its rating: takes nothing more
+        (usize::MAX, 1, false),
+    ] {
+        let r = Room::new(own, Some(incoming), RATED);
+        assert_eq!(r.fits(), fits, "{own} + {incoming}");
+        assert_eq!(
+            r.code(),
+            if fits {
+                "REHOME_ROOM"
+            } else {
+                "REHOME_NO_ROOM"
+            }
+        );
+    }
+    assert_eq!(
+        Room::new(550, Some(200), RATED).sum(),
+        "own 550 + incoming 200 = 750 <= 750"
+    );
+}
+
+#[test]
+fn an_unknown_site_load_never_fits() {
+    // Missing information: nothing is taken (CORE-6 then waits for its deadline).
+    let r = Room::new(0, None, RATED);
+    assert!(!r.fits());
+    assert_eq!(r.code(), "REHOME_LOAD_UNKNOWN");
+    assert!(r.sum().contains("unknown"), "{}", r.sum());
+}
+
+#[test]
+fn the_beacon_carries_the_track_count_inside_its_tag() {
+    let m = mac(3);
+    let mut hb = beacon(A, 1, 0, true);
+    hb.rep_seq = beacon_tracks(612);
+    let wire = hb.encode(&m).unwrap();
+    let back = Heartbeat::decode(&wire, &m).unwrap().unwrap();
+    assert_eq!(tracks_in(&back), Some(612));
+    assert_eq!(tracks_in(&beacon(A, 1, 0, true)), None, "an RH-1 beacon");
+    assert_eq!(
+        tracks_in(&Heartbeat {
+            rep_seq: beacon_tracks(0),
+            ..beacon(A, 1, 0, true)
+        }),
+        Some(0),
+        "an empty sky is a count, not unknown"
+    );
+    // Changing the count after tagging breaks the tag: a forged count is refused.
+    let mut forged = wire.clone();
+    forged[27] ^= 0x01; // the count's lowest byte (magic 4 + seq 8 + sent 8 + field 8)
+    assert_eq!(
+        Heartbeat::decode(&forged, &m).unwrap(),
+        Err(Refused::BadTag)
+    );
+}
+
+fn counted(node: &str, seq: u64, t: u64, ok: bool, tracks: Option<usize>) -> Heartbeat {
+    Heartbeat {
+        rep_seq: tracks.map_or(0, beacon_tracks),
+        ..beacon(node, seq, t, ok)
+    }
+}
+
+#[test]
+fn the_lost_sites_count_is_the_last_its_serving_hosts_reported() {
+    let c = good();
+    let mut w = SiteWatch::new(&c, DetectorConfig::BLUEPRINT);
+    assert_eq!(w.site_tracks(), None, "nothing heard yet");
+    let mut seq = 0;
+    for (t, a, b) in [(0, 100, 98), (50, 120, 119), (100, 130, 131)] {
+        seq += 1;
+        w.on_beacon(&counted(A, seq, t, true, Some(a)), t).unwrap();
+        w.on_beacon(&counted(B, seq, t, true, Some(b)), t).unwrap();
+    }
+    // The last report from each, the larger of the two (the safe side).
+    assert_eq!(w.site_tracks(), Some(131));
+    // B stands down: its count is the one it last served with; A carries on and reports less.
+    w.on_beacon(&counted(B, 9, 150, false, Some(0)), 150)
+        .unwrap();
+    w.on_beacon(&counted(A, 9, 150, true, Some(90)), 150)
+        .unwrap();
+    assert_eq!(w.site_tracks(), Some(131));
+    let l = (151..=600).find_map(|t| w.poll(t)).expect("lost");
+    assert_eq!(l.tracks, Some(131));
+}
+
+#[test]
+fn a_host_that_served_without_a_count_makes_the_load_unknown() {
+    let c = good();
+    let mut w = SiteWatch::new(&c, DetectorConfig::BLUEPRINT);
+    w.on_beacon(&counted(A, 1, 0, true, Some(40)), 0).unwrap();
+    w.on_beacon(&counted(B, 1, 0, true, None), 0).unwrap();
+    assert_eq!(
+        w.site_tracks(),
+        None,
+        "fail safe: one host's count is missing"
+    );
+    let l = (1..=400).find_map(|t| w.poll(t)).expect("lost");
+    assert_eq!(l.tracks, None);
+    assert!(!Room::new(0, l.tracks, RATED).fits());
+}
+
+#[test]
+fn a_decline_lets_the_next_neighbour_go_at_once_and_only_then() {
+    let c = good();
+    let dir = tempdir("decline");
+    let route = FeedRoute::new(dir.join("route"));
+    let lost = 1_000;
+    // Rank 1 never waits; rank 2 waits the hold-off while rank 1 has not said no.
+    assert!(may_claim_now(&c, 1, lost, lost, |n| route.declined(n)));
+    assert!(!may_claim_now(&c, 2, lost, lost + 10, |n| route.declined(n)));
+    assert!(may_claim_now(&c, 2, lost, lost + HOLD_OFF_MS, |n| route.declined(n)));
+    // Rank 1 has no room: rank 2 may go at once, not 500 ms later.
+    route
+        .decline(&c, N1, "own 745 + incoming 8 = 753 > 750")
+        .unwrap();
+    assert!(route.declined(N1) && !route.declined(N2));
+    assert!(may_claim_now(&c, 2, lost, lost + 1, |n| route.declined(n)));
+    assert!(!route.all_declined(&c));
+    assert!(!route.first_to_see_none(&c), "rank 2 has not declined");
+    // A decline moves nothing; the feeds are still free for rank 2.
+    assert_eq!(route.owner().unwrap(), None);
+    route.claim(&c, N2).unwrap();
+    assert_eq!(route.owner().unwrap().as_deref(), Some(N2));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn when_every_neighbour_declines_nobody_claims() {
+    let c = good();
+    let dir = tempdir("none");
+    let route = FeedRoute::new(dir.join("route"));
+    // The rule each neighbour runs, with no room anywhere.
+    let lost = 2_000;
+    let loads = [(N1, 700usize), (N2, 745usize)];
+    let incoming = Some(60);
+    let mut claimed = Vec::new();
+    for (n, own) in loads {
+        let rank = c.rank_of(n).unwrap();
+        assert!(may_claim_now(&c, rank, lost, lost, |x| route.declined(x)));
+        let r = Room::new(own, incoming, RATED);
+        if r.fits() {
+            route.claim(&c, n).unwrap();
+            claimed.push(n);
+        } else {
+            route.decline(&c, n, &r.sum()).unwrap();
+        }
+    }
+    assert!(claimed.is_empty());
+    assert!(route.all_declined(&c));
+    // Exactly one neighbour says nobody has room, however many look.
+    assert!(route.first_to_see_none(&c));
+    assert!(!route.first_to_see_none(&c));
+    assert_eq!(route.owner().unwrap(), None, "the feeds stay unclaimed");
+    // A stranger can neither decline for the site nor claim it.
+    assert!(matches!(
+        route.decline(&c, "EDGE-ROGUE-99", "x"),
+        Err(RouteError::NotListed)
+    ));
+    let _ = std::fs::remove_dir_all(dir);
+}

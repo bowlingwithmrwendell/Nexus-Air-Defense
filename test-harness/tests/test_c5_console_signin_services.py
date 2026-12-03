@@ -165,8 +165,10 @@ def test_after_islanding_the_operator_signs_in_again_from_the_console(edge):
     assert sign_in(t, pki)[1]["decision"] == "ALLOW"
     assert session(t, pki)["state"] == "CONTROL"
 
+    cut_at = time.monotonic()
     t.cut_backhaul()
     s = wait_for(t, pki, {"state": "VIEW_ONLY", "reason": "EDGE_ISOLATED"}, within_s=0.5)
+    print(f"C5 cut->VIEW_ONLY on the console: {(time.monotonic() - cut_at) * 1000:.0f} ms")
     assert s["can_sign_in"] is False and s["expires_in_s"] is None
     # No sign-in while cut off: a login is never taken from a cache (TC-4.1-05).
     t0 = t.now
@@ -179,8 +181,10 @@ def test_after_islanding_the_operator_signs_in_again_from_the_console(edge):
     p = picture_ok(t, pki)
     assert p["link"] == "ISOLATED" and len(p["tracks"]) == 4
 
+    back_at = time.monotonic()
     t.restore_backhaul()
     s = wait_for(t, pki, {"reason": "SIGN_IN_AGAIN"}, within_s=2.0)
+    print(f"C5 restore->SIGN_IN_AGAIN on the console: {(time.monotonic() - back_at) * 1000:.0f} ms")
     assert s["state"] == "VIEW_ONLY" and s["can_sign_in"] is True, "rejoining restores no control"
     assert t.edge_control(OPERATOR) == "DENY"
     t1 = t.now

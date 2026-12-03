@@ -889,6 +889,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-cert-renewal"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "nexus-security",
+ "nexus-signin",
+ "nexus-test-pki",
+ "serde_json",
+ "x509-parser",
+]
+
+[[package]]
 name = "nexus-console-server"
 version = "0.1.0"
 dependencies = [

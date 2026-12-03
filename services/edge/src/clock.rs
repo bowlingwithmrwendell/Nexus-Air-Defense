@@ -35,8 +35,12 @@ static STEP_MS: AtomicI64 = AtomicI64::new(0);
 
 /// The edge's wall clock, as it stamps its messages (stepped by `clock_step` in tests).
 pub fn wall_now() -> SystemTime {
+    stepped(SystemTime::now())
+}
+
+/// `now` with the harness's step applied.
+fn stepped(now: SystemTime) -> SystemTime {
     let step = STEP_MS.load(Ordering::Relaxed);
-    let now = SystemTime::now();
     if step >= 0 {
         now + Duration::from_millis(step.unsigned_abs())
     } else {
@@ -74,12 +78,15 @@ pub fn tick(s: &mut Shared, now_ms: u64) {
     }
     s.clock.next_ms = now_ms + CHECK_EVERY_MS;
     let connected = s.monitor.status() != Status::Isolated;
-    let wall = unix_ms(wall_now());
+    // One reading of the host clock for both: the edge's (stepped) wall clock and the stand-in
+    // core's, so the harness adds no error of its own at the 2 s boundary.
+    let host_now = SystemTime::now();
+    let wall = unix_ms(stepped(host_now));
     if connected && !s.clock.core_held {
         // Harness stand-in for the core's time message: the core keeps the host's true time
         // and its message is one link latency old when it arrives.
         let latency = s.link.latency_ms.max(0.0).round() as u64;
-        if let Some(true_ms) = unix_ms(SystemTime::now()) {
+        if let Some(true_ms) = unix_ms(host_now) {
             let core_ms = true_ms - latency as i64;
             s.clock.watch.core_time(now_ms, wall, core_ms, 2 * latency);
         }

@@ -162,3 +162,39 @@ html, body {
 .fo-action:disabled { color: var(--text-dim); border-style: dashed; cursor: not-allowed; opacity: 0.6; }
 .fo-ok { color: var(--accent); }
 .fo-refused { color: var(--warning); font-weight: 700; }
+/* C-6: the isolated co-sign, bottom left (where a core's failover panel is; an edge has none).
+   The countdown is large; caution colour under 3 minutes, warning once it has ended. */
+.cosign {
+  position: absolute;
+  left: 0.5rem;
+  bottom: 0.5rem;
+  width: min(30rem, 45vw);
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.5rem 0.7rem;
+  background: var(--panel);
+  border: 1px solid var(--caution);
+  border-left-width: 6px;
+  border-radius: 3px;
+}
+.cosign[hidden] { display: none; }
+.cs-title { font-weight: 700; color: var(--caution); }
+.cs-clock { font-size: 1.6em; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--caution); }
+.cs-line { color: var(--text); font-size: 0.9em; }
+.cosign.control { border-color: var(--accent); }
+.cosign.control .cs-title, .cosign.control .cs-clock { color: var(--accent); }
+.cosign.warning { border-color: var(--warning); }
+.cosign.warning .cs-title, .cosign.warning .cs-clock { color: var(--warning); }
+.cs-action {
+  align-self: flex-start;
+  font: inherit;
+  font-weight: 700;
+  padding: 0.3rem 0.9rem;
+  background: var(--bg);
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  cursor: pointer;
+}
+.cs-action:disabled { color: var(--text-dim); border-color: var(--text-dim); cursor: not-allowed; }

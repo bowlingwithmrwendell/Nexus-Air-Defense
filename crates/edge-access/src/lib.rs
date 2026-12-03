@@ -37,9 +37,13 @@
 //!   `REVOKED_WHILE_ISOLATED` with a P1 alert to Security Operations.
 //! * Every open, refusal, mode change, end, grant and control attempt returns a
 //!   `security.audit.v1` event.
+//! * C-6 (#377): the console asks for the co-sign in three card steps ([`console_cosign`]);
+//!   only [`EdgeSessions::grant_control`] can grant.
 
+pub mod console_cosign;
 pub mod cosign;
 
+pub use console_cosign::{CardReader, CoSignView, ConsoleCoSign, ConsoleStep, StepResult};
 pub use cosign::{request_bytes, CoSign, CoSignRequest, Grant, GrantSigner, MAX_GRANT_MINUTES};
 
 use std::collections::BTreeMap;

@@ -573,6 +573,25 @@ mod console {
         }
     }
 
+    /// C-6: the isolated co-sign from the console. The edge checks both cards, has them sign
+    /// through the console's card reader, decides with A-5a and audits every step. Not on the
+    /// display path (A-4).
+    struct EdgeCoSign(Arc<Mutex<crate::link::Shared>>);
+
+    impl nexus_console_server::CoSignDesk for EdgeCoSign {
+        fn state(&self, principal: &str, cert: &[u8]) -> Option<nexus_console_server::CoSignState> {
+            crate::link::console_cosign_state(&self.0.lock().unwrap(), principal, cert)
+        }
+        fn step(
+            &self,
+            step: nexus_console_server::CoSignStep,
+            principal: &str,
+            cert: &[u8],
+        ) -> (bool, String) {
+            crate::link::console_cosign_step(&mut self.0.lock().unwrap(), step, principal, cert)
+        }
+    }
+
     fn read(name: &str) -> Result<Vec<u8>, String> {
         let path = std::env::var(name).map_err(|_| format!("{name} is not set"))?;
         std::fs::read(&path).map_err(|e| format!("{name} ({path}): {e}"))
@@ -598,7 +617,14 @@ mod console {
             .map_err(|e| e.to_string())?
             .with_feed(Arc::new(DisplayFeed(feed)))
             .with_signin(Arc::new(EdgeSignIn(shared.clone())))
-            .with_acks(Arc::new(EdgeAcks(shared)));
+            .with_cosign(Arc::new(EdgeCoSign(shared.clone())))
+            .with_acks(Arc::new(EdgeAcks(shared.clone())));
+        // C-6: the console's card reader. Harness builds: a stand-in holding the run's throwaway
+        // test cards (E-1). Without it every card step is refused (CARD_DID_NOT_SIGN).
+        if let Ok(dir) = std::env::var("NAD_CONSOLE_CARD_READER") {
+            let reader = crate::link::TestCardReader::load(std::path::Path::new(&dir))?;
+            shared.lock().unwrap().card_reader = Some(reader);
+        }
         let listener =
             std::net::TcpListener::bind(&addr).map_err(|e| format!("console on {addr}: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -663,6 +689,7 @@ impl nexus_harness_control::Service for Svc {
             "tracking",
             "track_link",
             "console",
+            "console_cosign",
             "aero_reference",
             "health_report",
             "track_buffer",
@@ -879,6 +906,16 @@ impl nexus_harness_control::Service for Svc {
         // C-2: where the console is served, if it is (the page and /tracks need a card).
         if op == "console" {
             return Some(Ok(json!({"port": self.console_port})));
+        }
+        // C-6: a shorter console co-sign grant (1..15 min), so a test can watch it expire.
+        if op == "console_cosign_minutes" {
+            let m = req
+                .get("minutes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(15);
+            let mut s = self.shared.lock().unwrap();
+            s.console_cosign = nexus_edge_access::ConsoleCoSign::new().with_minutes(m);
+            return Some(Ok(json!({})));
         }
         if op == "seal_track" {
             let id = num("id").unwrap_or(0.0) as u32;
@@ -1422,6 +1459,9 @@ mod link {
         pub started: Instant,
         /// A-3: the edge's sessions, checked against the core's public key.
         pub sessions: EdgeSessions,
+        /// C-6: the console's co-sign desk (one open request at a time) and its card reader.
+        pub console_cosign: nexus_edge_access::ConsoleCoSign,
+        pub card_reader: Option<TestCardReader>,
         /// Harness stand-in for the core's token key (see Cargo.toml).
         pub test_core: TestCore,
         /// A-9: every security.audit.v1 event, hash-chained with signed checkpoints.
@@ -1622,6 +1662,8 @@ mod link {
                 stop: false,
                 started,
                 sessions: EdgeSessions::new(NODE_ID, check).with_revocations(guard),
+                console_cosign: nexus_edge_access::ConsoleCoSign::new(),
+                card_reader: None,
                 test_core,
                 log: SecurityLog::new()?,
                 core_lists: CoreLists {
@@ -2183,6 +2225,109 @@ mod link {
         let t = now_ms(s);
         audit(s, t, audit_ev);
         (d == nexus_security::access::Decision::Allow, reason)
+    }
+
+    /// C-6 (#377): the console's co-sign for card holder `principal` (certificate `cert`, both
+    /// from the console's mTLS handshake). Reads only; audits nothing.
+    pub fn console_cosign_state(
+        s: &Shared,
+        principal: &str,
+        cert: &[u8],
+    ) -> Option<nexus_console_server::CoSignState> {
+        let v = s
+            .console_cosign
+            .view(&s.sessions, principal, cert, SystemTime::now())?;
+        Some(nexus_console_server::CoSignState {
+            step: v.step.into(),
+            operator: v.operator,
+            supervisor: v.supervisor,
+            step_expires_in_s: v.step_expires_in_s,
+            may: v.may.into(),
+            last: v.last.map(str::to_string),
+            last_reason: v.last_reason.map(str::to_string),
+            last_operator: v.last_operator,
+            last_supervisor: v.last_supervisor,
+        })
+    }
+
+    /// C-6: one co-sign step from the console. Every outcome is audited (A-9).
+    pub fn console_cosign_step(
+        s: &mut Shared,
+        step: nexus_console_server::CoSignStep,
+        principal: &str,
+        cert: &[u8],
+    ) -> (bool, String) {
+        use nexus_console_server::CoSignStep as C;
+        use nexus_edge_access::{CardReader, ConsoleStep};
+        let step = match step {
+            C::Request => ConsoleStep::Request,
+            C::Approve => ConsoleStep::Approve,
+            C::Confirm => ConsoleStep::Confirm,
+        };
+        let r = {
+            let reader = s.card_reader.as_ref().map(|r| r as &dyn CardReader);
+            s.console_cosign.step(
+                &mut s.sessions,
+                step,
+                principal,
+                cert,
+                reader,
+                SystemTime::now(),
+            )
+        };
+        let t = now_ms(s);
+        for ev in r.audit {
+            audit(s, t, ev);
+        }
+        (
+            r.decision == nexus_security::access::Decision::Allow,
+            r.code.to_string(),
+        )
+    }
+
+    /// C-6, harness builds only: stands in for the card reader on the site's console. It holds
+    /// this run's throwaway test cards (E-1) and signs with a card's key only for that card's
+    /// certificate, as the reader signs only with the card in it. The real reader (the kiosk's
+    /// card middleware, with the PIN on the reader) is a follow-up; see the PR.
+    pub struct TestCardReader(Vec<p256::ecdsa::SigningKey>);
+
+    impl TestCardReader {
+        /// Every `*.key.pem` in `dir` (the test PKI's output directory).
+        pub fn load(dir: &std::path::Path) -> Result<Self, String> {
+            use p256::pkcs8::DecodePrivateKey;
+            let mut keys = vec![];
+            let entries =
+                std::fs::read_dir(dir).map_err(|e| format!("card reader {dir:?}: {e}"))?;
+            for e in entries.flatten() {
+                let path = e.path();
+                if !path.to_string_lossy().ends_with(".key.pem") {
+                    continue;
+                }
+                let pem = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                if let Ok(k) = p256::ecdsa::SigningKey::from_pkcs8_pem(&pem) {
+                    keys.push(k);
+                }
+            }
+            if keys.is_empty() {
+                return Err(format!("card reader {dir:?}: no test cards"));
+            }
+            Ok(Self(keys))
+        }
+    }
+
+    impl nexus_edge_access::CardReader for TestCardReader {
+        fn sign(&self, cert_der: &[u8], message: &[u8]) -> Option<Vec<u8>> {
+            use p256::ecdsa::signature::Signer;
+            // Only the key that belongs to this certificate: its signature must verify with
+            // the certificate's own public key.
+            self.0.iter().find_map(|k| {
+                let sig: p256::ecdsa::Signature = k.sign(message);
+                let der = sig.to_der().as_bytes().to_vec();
+                nexus_signin::verify_card_proof(cert_der, message, &der)
+                    .is_ok()
+                    .then_some(der)
+            })
+        }
     }
 
     /// A-9b: while the security log cannot be written, no new control (fail closed).
@@ -2752,6 +2897,14 @@ mod link {
             log_health(&mut s, now_ms);
             // A-5b: a grant that runs out ends on the tick it expires.
             for audit in s.sessions.expire_grants(SystemTime::now()) {
+                audit_locked(&mut s, now_ms, audit);
+            }
+            // C-6: a console co-sign request left unfinished for 60 s lapses (audited).
+            let lapsed = {
+                let s = &mut *s;
+                s.console_cosign.tick(&s.sessions, SystemTime::now())
+            };
+            for audit in lapsed {
                 audit_locked(&mut s, now_ms, audit);
             }
         })

@@ -33,6 +33,18 @@
 //!   no sign-in on this node, unknown reason, anything odd ─► VIEW_ONLY (fail closed)
 //! ```
 //!
+//! C-7 (#378): failover controls. `GET /failover` is the core's failover state for the panel,
+//! with whether this card holder may act. `POST /failover/now` ("Fail over now", CORE-4) and
+//! `POST /failover/failback` (approve failback, CORE-5) are single actions, sent like an
+//! acknowledgment (the console's header, no body). The name AND the role come from the card
+//! (common name and organisational unit), never from the request; every request reaches the
+//! core, which allows only a shift supervisor and audits each one, allowed or refused, by name.
+//!
+//! ```text
+//!   card OU "supervisor" ─► ATC_SHIFT_SUPERVISOR ─► core may allow
+//!   any other card ───────► its own role ────────► core refuses NOT_SUPERVISOR, audited
+//! ```
+//!
 //! Plain Rust over `std` sockets: one thread per connection, a tiny GET-only responder for three
 //! fixed files. There is no general web server here to misconfigure.
 
@@ -282,6 +294,63 @@ pub fn session_json(principal: &str, view: Option<&SessionView>) -> String {
     .to_string()
 }
 
+/// C-7: the two single-action failover controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailoverAction {
+    /// "Fail over now" (CORE-4): an orderly hand-over to the other core.
+    FailOverNow,
+    /// Approve failback (CORE-5): traffic back to the restored, resynced primary.
+    Failback,
+}
+
+impl FailoverAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FailOverNow => "FAIL_OVER_NOW",
+            Self::Failback => "FAILBACK",
+        }
+    }
+}
+
+/// C-7: where the failover controls go: the core, which decides and audits every request.
+/// `role` is [`card_console_role`] of the holder's card.
+pub trait FailoverControl: Send + Sync {
+    /// The failover panel as JSON, for this card holder (including whether they may act).
+    fn state(&self, principal: &str, role: &str) -> String;
+    /// Carries out or refuses `action`. Returns (allowed, reply as JSON).
+    fn act(&self, action: FailoverAction, principal: &str, role: &str) -> (bool, String);
+}
+
+/// C-7: the role a failover control needs (the core's `FAILBACK_APPROVER_ROLE`).
+pub const SHIFT_SUPERVISOR_ROLE: &str = "ATC_SHIFT_SUPERVISOR";
+
+/// C-7: the role passed to the core for a card's organisational unit. Only a supervisor card is
+/// a shift supervisor; every other card keeps its own role, so the core refuses it by name.
+pub fn card_console_role(card_ou: Option<&str>) -> String {
+    match card_ou {
+        Some("supervisor") => SHIFT_SUPERVISOR_ROLE.to_string(),
+        Some(ou) if !ou.is_empty() => ou.to_string(),
+        _ => "NO_ROLE".to_string(),
+    }
+}
+
+/// The card holder as the mTLS handshake verified them: name (CN) and console role (from OU).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    pub name: String,
+    pub role: String,
+}
+
+impl Card {
+    /// From a verified client certificate; None without a common name.
+    pub fn from_cert(cert_der: &[u8]) -> Option<Card> {
+        Some(Card {
+            name: card_holder(cert_der)?,
+            role: card_console_role(card_ou(cert_der).as_deref()),
+        })
+    }
+}
+
 /// The console's three files, read once at start, and the node's track feed if it has one.
 /// Nothing else on disk can be served.
 pub struct Site {
@@ -289,6 +358,7 @@ pub struct Site {
     feed: Option<Arc<dyn TrackFeed>>,
     signin: Option<Arc<dyn SignIn>>,
     acks: Option<Arc<dyn AlertAck>>,
+    failover: Option<Arc<dyn FailoverControl>>,
 }
 
 impl Site {
@@ -305,12 +375,19 @@ impl Site {
             feed: None,
             signin: None,
             acks: None,
+            failover: None,
         })
     }
 
     /// C-5: sign-in and session state go to `signin` (the node).
     pub fn with_signin(mut self, signin: Arc<dyn SignIn>) -> Self {
         self.signin = Some(signin);
+        self
+    }
+
+    /// C-7: the failover panel and its controls go to `control` (the core).
+    pub fn with_failover(mut self, control: Arc<dyn FailoverControl>) -> Self {
+        self.failover = Some(control);
         self
     }
 
@@ -352,6 +429,19 @@ pub fn card_holder(cert_der: &[u8]) -> Option<String> {
     (!cn.is_empty()).then(|| cn.to_string())
 }
 
+/// C-7: the card's organisational unit (its role on the card), if any.
+pub fn card_ou(cert_der: &[u8]) -> Option<String> {
+    let (_, cert) = x509_parser::parse_x509_certificate(cert_der).ok()?;
+    let ou = cert
+        .subject()
+        .iter_organizational_unit()
+        .next()?
+        .as_str()
+        .ok()?
+        .trim();
+    (!ou.is_empty()).then(|| ou.to_string())
+}
+
 /// C-3: `/alerts/<id>/ack` with a decimal id, else None.
 fn ack_target(path: &str) -> Option<u64> {
     let id = path.strip_prefix("/alerts/")?.strip_suffix("/ack")?;
@@ -364,6 +454,16 @@ fn ack_target(path: &str) -> Option<u64> {
 /// The reply to one request head, from card holder `principal` (from the mTLS handshake).
 /// Pure, so it is tested without a network.
 pub fn respond_as(site: &Site, head: &[u8], principal: Option<&str>) -> Reply {
+    let card = principal.map(|p| Card {
+        name: p.to_string(),
+        role: card_console_role(None),
+    });
+    respond_card(site, head, card.as_ref())
+}
+
+/// The reply to one request head, from the verified `card` (name and role from the mTLS
+/// handshake). Pure, so it is tested without a network.
+pub fn respond_card(site: &Site, head: &[u8], card: Option<&Card>) -> Reply {
     let text = String::from_utf8_lossy(head);
     let mut lines = text.lines();
     let mut parts = lines.next().unwrap_or_default().split(' ');
@@ -383,7 +483,7 @@ pub fn respond_as(site: &Site, head: &[u8], principal: Option<&str>) -> Reply {
         return close(400, "Bad Request", b"bad request");
     }
     if method == Some("POST") {
-        return post(site, &text, target.unwrap_or_default(), principal);
+        return post(site, &text, target.unwrap_or_default(), card);
     }
     if !matches!(method, Some("GET" | "HEAD")) {
         return close(405, "Method Not Allowed", b"GET only");
@@ -399,7 +499,7 @@ pub fn respond_as(site: &Site, head: &[u8], principal: Option<&str>) -> Reply {
     let mut out = match path {
         // C-5: this card holder's CONTROL or VIEW ONLY, from the node. The name is the card's.
         SESSION_PATH => {
-            let Some(who) = principal else {
+            let Some(who) = card.map(|c| c.name.as_str()) else {
                 return close(403, "Forbidden", b"no card holder");
             };
             let view = site.signin.as_ref().map(|s| s.view(who));
@@ -427,6 +527,19 @@ pub fn respond_as(site: &Site, head: &[u8], principal: Option<&str>) -> Reply {
                 "Service Unavailable",
                 "text/plain; charset=utf-8",
                 b"no air picture yet",
+                false,
+                keep_alive,
+            ),
+        },
+        // C-7: the failover panel. Only where the node has failover controls (a core).
+        "/failover" => match (site.failover.as_ref(), card) {
+            (None, _) => return close(404, "Not Found", b"not found"),
+            (Some(_), None) => return close(403, "Forbidden", b"no card holder"),
+            (Some(f), Some(c)) => reply(
+                200,
+                "OK",
+                "application/json",
+                f.state(&c.name, &c.role).as_bytes(),
                 false,
                 keep_alive,
             ),
@@ -464,8 +577,19 @@ pub fn respond_as(site: &Site, head: &[u8], principal: Option<&str>) -> Reply {
     }
 }
 
-/// C-3: the only POST: one acknowledgment, no body, the console's header, a named card holder.
-fn post(site: &Site, head: &str, target: &str, principal: Option<&str>) -> Reply {
+/// C-7: `/failover/now` or `/failover/failback`, else None.
+fn failover_target(path: &str) -> Option<FailoverAction> {
+    match path {
+        "/failover/now" => Some(FailoverAction::FailOverNow),
+        "/failover/failback" => Some(FailoverAction::Failback),
+        _ => None,
+    }
+}
+
+/// The only POSTs: one acknowledgment (C-3) or one failover control (C-7). No body, the
+/// console's header, a named card holder.
+fn post(site: &Site, head: &str, target: &str, card: Option<&Card>) -> Reply {
+    let principal = card.map(|c| c.name.as_str());
     let close = |code, reason, body: &[u8]| Reply {
         bytes: reply(
             code,
@@ -480,9 +604,11 @@ fn post(site: &Site, head: &str, target: &str, principal: Option<&str>) -> Reply
     if target == SIGNIN_PATH {
         return sign_in(site, head, principal);
     }
-    let Some(id) = ack_target(target) else {
+    let ack = ack_target(target);
+    let control = failover_target(target);
+    if ack.is_none() && control.is_none() {
         return close(405, "Method Not Allowed", b"GET only");
-    };
+    }
     let headers: Vec<String> = head.lines().skip(1).map(str::to_ascii_lowercase).collect();
     let header = |name: &str| {
         headers.iter().find_map(|l| {
@@ -491,20 +617,31 @@ fn post(site: &Site, head: &str, target: &str, principal: Option<&str>) -> Reply
         })
     };
     if header(ACK_HEADER).as_deref() != Some("1") {
-        return close(
-            403,
-            "Forbidden",
-            b"acknowledgments come from the console only",
-        );
+        return close(403, "Forbidden", b"actions come from the console only");
     }
     // No body is read: anything announcing one is refused rather than left in the stream.
     if header("content-length").is_some_and(|v| v != "0") || header("transfer-encoding").is_some() {
         return close(400, "Bad Request", b"no body");
     }
-    let (Some(acks), Some(who)) = (site.acks.as_ref(), principal) else {
-        return close(403, "Forbidden", b"no card holder");
+    let (allowed, body) = match (ack, control) {
+        (Some(id), _) => {
+            let (Some(acks), Some(who)) = (site.acks.as_ref(), principal) else {
+                return close(403, "Forbidden", b"no card holder");
+            };
+            acks.ack(id, who)
+        }
+        (None, Some(action)) => {
+            let Some(f) = site.failover.as_ref() else {
+                return close(404, "Not Found", b"not found");
+            };
+            let Some(c) = card else {
+                return close(403, "Forbidden", b"no card holder");
+            };
+            // Every request from a card holder reaches the core, which decides and audits it.
+            f.act(action, &c.name, &c.role)
+        }
+        (None, None) => unreachable!("checked above"),
     };
-    let (allowed, body) = acks.ack(id, who);
     let (code, reason) = if allowed {
         (200, "OK")
     } else {
@@ -676,13 +813,13 @@ fn handle(tcp: TcpStream, config: Arc<ServerConfig>, site: &Site) -> std::io::Re
             pending.extend_from_slice(&buf[..n]);
         };
         let head: Vec<u8> = pending.drain(..end).collect();
-        // C-3: the card holder, from the certificate the handshake already verified.
-        let principal = tls
+        // C-3, C-7: the card holder and role, from the certificate the handshake verified.
+        let card = tls
             .conn
             .peer_certificates()
             .and_then(|c| c.first())
-            .and_then(|c| card_holder(c.as_ref()));
-        let r = respond_as(site, &head, principal.as_deref());
+            .and_then(|c| Card::from_cert(c.as_ref()));
+        let r = respond_card(site, &head, card.as_ref());
         tls.write_all(&r.bytes)?;
         tls.flush()?;
         if !r.keep_alive {
@@ -707,6 +844,7 @@ mod tests {
             feed: None,
             signin: None,
             acks: None,
+            failover: None,
         }
     }
 
@@ -923,6 +1061,219 @@ mod tests {
                 "{m}: {r}"
             );
         }
+    }
+
+    /// C-7: stands in for the core: records every request; allows only the shift supervisor.
+    #[allow(clippy::type_complexity)]
+    struct Core(std::sync::Mutex<Vec<(Option<FailoverAction>, String, String)>>);
+    impl FailoverControl for Core {
+        fn state(&self, principal: &str, role: &str) -> String {
+            self.0
+                .lock()
+                .unwrap()
+                .push((None, principal.into(), role.into()));
+            format!(r#"{{"may_act":{}}}"#, role == SHIFT_SUPERVISOR_ROLE)
+        }
+        fn act(&self, action: FailoverAction, principal: &str, role: &str) -> (bool, String) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((Some(action), principal.into(), role.into()));
+            if role == SHIFT_SUPERVISOR_ROLE {
+                (true, r#"{"decision":"ALLOW"}"#.into())
+            } else {
+                (
+                    false,
+                    r#"{"decision":"DENY","reason":"NOT_SUPERVISOR"}"#.into(),
+                )
+            }
+        }
+    }
+
+    fn sup() -> Card {
+        Card {
+            name: "Test Supervisor 01".into(),
+            role: card_console_role(Some("supervisor")),
+        }
+    }
+
+    fn op() -> Card {
+        Card {
+            name: "Test Operator 01".into(),
+            role: card_console_role(Some("operator")),
+        }
+    }
+
+    fn as_card(s: &Site, req: &str, card: Option<&Card>) -> String {
+        String::from_utf8(respond_card(s, req.as_bytes(), card).bytes).unwrap()
+    }
+
+    #[test]
+    fn only_a_supervisor_card_is_a_shift_supervisor() {
+        assert_eq!(card_console_role(Some("supervisor")), SHIFT_SUPERVISOR_ROLE);
+        assert_eq!(card_console_role(Some("operator")), "operator");
+        // A card cannot name the core's role for itself.
+        assert_eq!(
+            card_console_role(Some("ATC_SHIFT_SUPERVISOR")),
+            "ATC_SHIFT_SUPERVISOR"
+        );
+        assert_eq!(card_console_role(Some("")), "NO_ROLE");
+        assert_eq!(card_console_role(None), "NO_ROLE");
+        assert_ne!(card_console_role(Some("Supervisor")), SHIFT_SUPERVISOR_ROLE);
+    }
+
+    #[test]
+    fn the_failover_panel_shows_the_cores_state_to_every_card_holder() {
+        let core = Arc::new(Core(std::sync::Mutex::new(Vec::new())));
+        let s = site().with_failover(core.clone());
+        let r = as_card(&s, "GET /failover HTTP/1.1\r\n\r\n", Some(&op()));
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        assert!(r.contains("Cache-Control: no-store\r\n"));
+        assert!(
+            !r.contains("Clear-Site-Data"),
+            "polling must not wipe the page"
+        );
+        assert!(r.ends_with(r#"{"may_act":false}"#));
+        let r = as_card(&s, "GET /failover HTTP/1.1\r\n\r\n", Some(&sup()));
+        assert!(r.ends_with(r#"{"may_act":true}"#));
+        // A role in the request counts for nothing.
+        let r = as_card(
+            &s,
+            "GET /failover HTTP/1.1\r\nX-Role: ATC_SHIFT_SUPERVISOR\r\n\r\n",
+            Some(&op()),
+        );
+        assert!(r.ends_with(r#"{"may_act":false}"#));
+        assert!(as_card(&s, "GET /failover HTTP/1.1\r\n\r\n", None).starts_with("HTTP/1.1 403"));
+        // An edge's console (no failover controls) has no panel.
+        assert!(get("/failover").starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn a_failover_control_is_one_post_named_and_roled_from_the_card_and_always_reaches_the_core() {
+        let core = Arc::new(Core(std::sync::Mutex::new(Vec::new())));
+        let s = site().with_failover(core.clone());
+        let post =
+            |path: &str, extra: &str, card: Option<&Card>| as_card(&s, &ack_req(path, extra), card);
+        let ok = post("/failover/now", "X-Nexus-Ack: 1\r\n", Some(&sup()));
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+        assert!(ok.contains("Cache-Control: no-store\r\n"));
+        let ok = post("/failover/failback", "x-nexus-ack: 1\r\n", Some(&sup()));
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+        // A forged request from an operator's card reaches the core, which refuses (and audits).
+        let forged = post(
+            "/failover/now",
+            "X-Nexus-Ack: 1\r\nX-Role: ATC_SHIFT_SUPERVISOR\r\nX-Principal: Test Supervisor 01\r\n",
+            Some(&op()),
+        );
+        assert!(forged.starts_with("HTTP/1.1 403"), "{forged}");
+        assert!(forged.ends_with(r#"{"decision":"DENY","reason":"NOT_SUPERVISOR"}"#));
+        let forged = post("/failover/failback", "X-Nexus-Ack: 1\r\n", Some(&op()));
+        assert!(forged.starts_with("HTTP/1.1 403"), "{forged}");
+        let seen = core.0.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    Some(FailoverAction::FailOverNow),
+                    "Test Supervisor 01".to_string(),
+                    SHIFT_SUPERVISOR_ROLE.to_string()
+                ),
+                (
+                    Some(FailoverAction::Failback),
+                    "Test Supervisor 01".to_string(),
+                    SHIFT_SUPERVISOR_ROLE.to_string()
+                ),
+                (
+                    Some(FailoverAction::FailOverNow),
+                    "Test Operator 01".to_string(),
+                    "operator".to_string()
+                ),
+                (
+                    Some(FailoverAction::Failback),
+                    "Test Operator 01".to_string(),
+                    "operator".to_string()
+                ),
+            ],
+            "name and role are the card's, passed to the core"
+        );
+        // Refused before reaching the core: not the console, a body, no card, not a control.
+        for (path, extra, card, code) in [
+            ("/failover/now", "", Some(sup()), "403"),
+            ("/failover/now", "X-Nexus-Ack: yes\r\n", Some(sup()), "403"),
+            ("/failover/now", "X-Nexus-Ack: 1\r\n", None, "403"),
+            (
+                "/failover/now",
+                "X-Nexus-Ack: 1\r\nContent-Length: 2\r\n",
+                Some(sup()),
+                "400",
+            ),
+            (
+                "/failover/failback",
+                "X-Nexus-Ack: 1\r\nTransfer-Encoding: chunked\r\n",
+                Some(sup()),
+                "400",
+            ),
+            ("/failover", "X-Nexus-Ack: 1\r\n", Some(sup()), "405"),
+            ("/failover/now/", "X-Nexus-Ack: 1\r\n", Some(sup()), "405"),
+            ("/failover/NOW", "X-Nexus-Ack: 1\r\n", Some(sup()), "405"),
+            (
+                "/failover/failback?x=1",
+                "X-Nexus-Ack: 1\r\n",
+                Some(sup()),
+                "405",
+            ),
+        ] {
+            let r = post(path, extra, card.as_ref());
+            assert!(
+                r.starts_with(&format!("HTTP/1.1 {code}")),
+                "{path} {extra:?}: {r}"
+            );
+        }
+        assert_eq!(
+            core.0.lock().unwrap().len(),
+            4,
+            "none of those reached the core"
+        );
+        // A node without failover controls (an edge) refuses them.
+        let r = as_card(
+            &site(),
+            &ack_req("/failover/now", "X-Nexus-Ack: 1\r\n"),
+            Some(&sup()),
+        );
+        assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+        // Only POST on the control paths.
+        for m in ["GET", "PUT", "DELETE", "PATCH"] {
+            let r = as_card(
+                &s,
+                &format!("{m} /failover/now HTTP/1.1\r\nX-Nexus-Ack: 1\r\n\r\n"),
+                Some(&sup()),
+            );
+            assert!(
+                r.starts_with("HTTP/1.1 404") || r.starts_with("HTTP/1.1 405"),
+                "{m}: {r}"
+            );
+        }
+        assert_eq!(core.0.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn the_card_role_is_the_certificates_organisational_unit() {
+        let pki = nexus_test_pki::TestPki::generate().expect("test PKI");
+        for (c, name, role) in [
+            (&pki.operator, "Test Operator 01", "operator"),
+            (&pki.supervisor, "Test Supervisor 01", SHIFT_SUPERVISOR_ROLE),
+        ] {
+            let der =
+                rustls::pki_types::CertificateDer::from_pem_slice(c.cert_pem.as_bytes()).unwrap();
+            assert_eq!(
+                Card::from_cert(der.as_ref()),
+                Some(Card {
+                    name: name.into(),
+                    role: role.into()
+                })
+            );
+        }
+        assert_eq!(Card::from_cert(b"not a certificate"), None);
     }
 
     #[test]

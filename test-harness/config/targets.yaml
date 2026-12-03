@@ -21,6 +21,12 @@ islanding:                      # Section 4.1
   rejoin_stable_ms: 10000       # ... for 10 s
   buffer_hours: 72
 
+clock:                          # Section 4.1, TC-G-03 (HZ-1): the edge clock against the core's time
+  drift_alarm_ms: 2000          # |offset| >= 2 s raises a Warning
+  check_every_ms: 1000          # checked every second (hold-over on the monotonic clock while isolated)
+  clear_after_ms: 10000         # clears after 10 s without a problem
+  core_silent_ms: 10000         # connected but no core time for 10 s: CLOCK_UNVERIFIED (fail safe)
+
 access:                         # Design Principle: Strict Access by Default; DD-01
   cached_logins_allowed: false  # no login is ever accepted from cached credentials
   readonly_on_island_ms_max: 100      # every session read-only within <= 100 ms of islanding
@@ -49,6 +55,16 @@ dual_edge_loss:                 # Section 4.5; DD-04
 
 security:                       # FR-3.2, Section 4.4
   token_ttl_minutes: 15
+
+cert_renewal:                   # HZ-2 (#380), TC-G-05, ADR-019 (proposed values, PO to confirm)
+  renew_before_days: 30         # renewal starts 30 days before expiry ...
+  spread_days: 7                # ... spread over 7 days by certificate id
+  first_warning_days_min: 21    # nothing renewed 21 days ahead -> ADVISORY at the latest
+  p1_days: 2                    # still not renewed 2 days ahead -> WARNING P1
+  backoff_base_s: 60            # CA down: retry after 1, 2, 4 ... min ...
+  backoff_cap_s: 3600           # ... never more than 60 min apart (jittered 30-60 min)
+  escalate_after_h: [1, 24, 72] # CA failing this long -> ADVISORY, CAUTION, WARNING
+  renewals_per_min_max: 10      # once the CA is back: one renewal every 6 s
 
 run:
   repetitions: 3                # exit criteria: every case at least 3 times

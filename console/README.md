@@ -15,8 +15,15 @@ shown in a locked-down kiosk browser (ADR-001).
    banner: VIEW ONLY always; ISOLATED · VIEW ONLY / LINK DEGRADED / NO TRACK FEED shown first
 ```
 
-The console is read-only: its only request is `GET /tracks`; there is no button, form or
-command, and the server answers GET and HEAD only.
+The console reads with `GET /tracks`. Its only other requests are C-3's one-click alert
+acknowledgment and, on a console served from a core, C-7's failover panel:
+
+```text
+ C-7: GET /failover once a second (every card holder sees the core's state)
+      [ FAIL OVER NOW ] [ APPROVE FAILBACK ]  shown only to a supervisor card; one click, one POST
+      the core checks the card's role again, refuses anyone else, audits every request by name
+      failback is enabled only while the restored primary reports itself resynced
+```
 
 C-5 (#376): card sign-in and session state. The banner always ends in **CONTROL** or
 **VIEW ONLY**; a sign-in screen sits top left, beside the scope, never over it.

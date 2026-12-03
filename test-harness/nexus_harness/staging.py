@@ -162,6 +162,13 @@ class StagingTarget(Target):
         self._hook("resume_heartbeats", self._node_cfg(node)["host"])
     def power_off(self, node: str) -> None:
         self._exec("localhost", faults.bmc_power_off(self._node_cfg(node)["bmc"]))
+    # TC-G-03: the edge host's own time daemons, and its wall clock (whole seconds, date -s).
+    def stop_time_sync(self) -> None:
+        self._exec(self._node_cfg(self._owner)["host"], faults.stop_time_sync())
+    def drift_clock(self, ms: int) -> None:
+        if ms % 1000:
+            raise Unsupported("sub-second clock step on staging (date -s takes whole seconds)")
+        self._exec(self._node_cfg(self._owner)["host"], faults.drift_clock(ms // 1000))
     def fail_attestation(self, node: str) -> None:
         self._hook("fail_attestation", self._node_cfg(node)["host"])
 

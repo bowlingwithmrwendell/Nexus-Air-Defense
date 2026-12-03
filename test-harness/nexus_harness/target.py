@@ -130,4 +130,9 @@ class Target(ABC):
 
     # ---- storage / alerting ---------------------------------------------------------------
     def fill_disk(self, used_pct: float) -> None: raise Unsupported("disk fill")
+
+    # ---- edge clock (TC-G-03, HZ-1) ---------------------------------------------------------
+    def stop_time_sync(self) -> None: raise Unsupported("PTP/NTP stop on the edge")
+    def drift_clock(self, ms: int) -> None: raise Unsupported("edge clock step")
+    def clock_status(self) -> dict[str, Any]: raise Unsupported("edge clock check status")
     def stop_alert_service(self) -> None: raise Unsupported("alert service stop")

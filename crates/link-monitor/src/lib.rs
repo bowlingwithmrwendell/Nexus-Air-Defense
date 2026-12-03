@@ -19,6 +19,9 @@
 //! exactly with no real clocks. Leaving ISOLATED is where A-7 will apply the revocation list
 //! first (DD-01 §6); until A-7 the monitor reports HEALTHY when the link is good.
 
+/// HZ-1 (#382): the edge clock check (2 s drift alarm; an unreadable clock is an alarm).
+pub mod clock;
+
 use serde_json::{json, Value};
 
 /// Node link status, as in `system.health.v1` (`FAILOVER_ACTIVE` belongs to N+1, not here).

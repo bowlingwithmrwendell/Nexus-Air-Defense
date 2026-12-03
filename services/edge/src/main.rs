@@ -52,6 +52,14 @@ mod alerts;
 #[cfg(feature = "harness")]
 mod udp;
 
+/// HZ-1: the edge clock checked against the core's time (2 s drift alarm).
+#[cfg(feature = "harness")]
+mod clock;
+
+/// RH-1: a lost site's sensors re-home to the first reachable signed neighbour.
+#[cfg(feature = "harness")]
+mod rehome;
+
 /// N-7: the edge clock. Both hosts of a pair count from one origin (NAD_CLOCK_ORIGIN_UNIX_MS,
 /// set by whoever starts the second host) so their events and heartbeat times compare.
 #[cfg(feature = "harness")]
@@ -123,12 +131,20 @@ fn run_harness() -> ExitCode {
         started,
         load: None,
         udp: None,
+        beacon: None,
+        watch: None,
     };
     let stdin = std::io::stdin();
     let result =
         nexus_harness_control::serve_from(&mut svc, stdin.lock(), std::io::stdout(), started);
     if let Some(c) = &svc.cluster {
         c.stop();
+    }
+    if let Some(b) = &svc.beacon {
+        b.stop();
+    }
+    if let Some(w) = &svc.watch {
+        w.stop();
     }
     shared.lock().unwrap().stop = true;
     feed.lock().unwrap().stop = true;
@@ -165,6 +181,10 @@ struct Svc {
     load: Option<load::Feed>,
     /// LF-1: the UDP listener for live feeds, once `feed_listen` has run.
     udp: Option<udp::Listener>,
+    /// RH-1: this site host's beacon to its neighbours, once `rehome_beacon_start` has run.
+    beacon: Option<rehome::Beacon>,
+    /// RH-1: this edge's watch on a neighbouring site, once `rehome_watch` has run.
+    watch: Option<rehome::Watch>,
 }
 
 /// N-5 (#207): while the edge is ISOLATED, every live track is sealed as it would go to the
@@ -652,6 +672,8 @@ impl nexus_harness_control::Service for Svc {
             "live_feed",
             "feed_health",
             "node_mode",
+            "clock_watch",
+            "rehome",
         ]
     }
     fn handle(
@@ -736,6 +758,41 @@ impl nexus_harness_control::Service for Svc {
             } else {
                 c.fault(op, req)
             });
+        }
+        // RH-1: a site host beacons its neighbours; a neighbour watches the site and takes its
+        // sensors when both hosts are lost (the site's signed configuration names it).
+        if op == "rehome_beacon_start" {
+            let Some(c) = &self.cluster else {
+                return Some(Err("cluster not started: run cluster_start first".into()));
+            };
+            if self.beacon.is_some() {
+                return Some(Err("beacon already started".into()));
+            }
+            return Some(rehome::beacon_start(c, self.started, req).map(|b| {
+                self.beacon = Some(b);
+                json!({"started": true})
+            }));
+        }
+        if op == "rehome_watch" {
+            if self.watch.is_some() {
+                return Some(Err("already watching a site".into()));
+            }
+            return Some(
+                rehome::watch_start(self.shared.clone(), self.started, req).map(|w| {
+                    let st = w.status_json();
+                    self.watch = Some(w);
+                    st
+                }),
+            );
+        }
+        if op == "rehome_status" {
+            return Some(Ok(self
+                .watch
+                .as_ref()
+                .map_or(json!(null), rehome::Watch::status_json)));
+        }
+        if op == "rehome_key" {
+            return Some(rehome::key_op(&self.shared, req));
         }
         // N-8: re-admission of a fenced host, a person's step in three parts.
         if matches!(op, "readmit_check" | "join_as_standby" | "accept_standby") {
@@ -869,6 +926,10 @@ impl nexus_harness_control::Service for Svc {
             );
         }
         let mut s = self.shared.lock().unwrap();
+        // HZ-1: the clock check, and the harness's clock step (stands in for `date -s`).
+        if let Some(r) = clock::handle(&mut s, op, req) {
+            return Some(r);
+        }
         Some(match op {
             // Every sign-in decision is logged, this one included (A-9).
             "login_gate" => login_gate(req).map(|r| {
@@ -1421,6 +1482,8 @@ mod link {
         pub replicate: Option<std::sync::mpsc::SyncSender<nexus_standby::Op>>,
         /// N-9: the overload rule's state (see [`overload_check`]).
         pub overload: Overload,
+        /// HZ-1: the clock check against the core's time.
+        pub clock: crate::clock::State,
     }
 
     /// N-9 (TC-S-05): the edge's stated overload rule.
@@ -1601,6 +1664,7 @@ mod link {
                 replica: false,
                 replicate: None,
                 overload: Overload::default(),
+                clock: Default::default(),
             };
             // The edge starts holding the core's current list, as it would in the field.
             push_revocations(&mut s, 0, false);
@@ -1852,7 +1916,8 @@ mod link {
 
     /// A UUID version 7 (time-ordered) for a message's event_id.
     pub fn uuid_v7() -> String {
-        let ms = SystemTime::now()
+        // HZ-1: the edge's wall clock (it can be wrong; order never comes from it).
+        let ms = crate::clock::wall_now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
@@ -1874,7 +1939,7 @@ mod link {
 
     /// The current UTC time as RFC 3339 with milliseconds, e.g. 2026-11-26T00:00:07.123Z.
     pub fn utc_now() -> String {
-        let d = SystemTime::now()
+        let d = crate::clock::wall_now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default();
         let (secs, ms) = (d.as_secs() as i64, d.subsec_millis());
@@ -2632,6 +2697,7 @@ mod link {
             }
             health_tick(&mut s, now_ms);
             overload_tick(&mut s, now_ms);
+            crate::clock::tick(&mut s, now_ms);
             forward_alerts(&mut s);
             let sample = (!s.probe_paused).then_some(s.link);
             let changed = s.monitor.tick(now_ms, sample);

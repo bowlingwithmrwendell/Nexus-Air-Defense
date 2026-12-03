@@ -64,7 +64,8 @@ def stop_time_sync() -> str:
 
 
 def drift_clock(seconds: float) -> str:
-    return f"date -s \"@$(( $(date +%s) + {int(seconds)} ))\""
+    """Steps the wall clock by whole seconds, either way (negative steps it back)."""
+    return f"date -s \"@$(( $(date +%s) + ({int(seconds)}) ))\""
 
 
 # ----------------------------------------------------------------- storage (TC-G-12)

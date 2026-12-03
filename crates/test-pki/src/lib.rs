@@ -190,6 +190,26 @@ impl TestPki {
         )
     }
 
+    /// Issues one more card valid from `not_before` to `not_after` (Unix seconds). HZ-2 (#380):
+    /// a batch of cards that all expire the same day, and the renewed cards a test CA returns.
+    pub fn issue_card_valid(
+        &self,
+        name: &'static str,
+        role: &'static str,
+        common_name: &str,
+        not_before: i64,
+        not_after: i64,
+    ) -> Result<TestCert, Error> {
+        let at = |s: i64| OffsetDateTime::from_unix_timestamp(s).map_err(|_| Error::Time);
+        card(
+            &self.issuer,
+            name,
+            role,
+            common_name,
+            (at(not_before)?, at(not_after)?),
+        )
+    }
+
     /// Issues a service certificate from the test CA, valid now, for a server or a link between
     /// services (E-3: NATS hub and leaf). It names `localhost` and `127.0.0.1`, and works for
     /// both sides of mutual TLS (server and client authentication).

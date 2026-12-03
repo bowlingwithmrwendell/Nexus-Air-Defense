@@ -249,6 +249,9 @@ class ServicesTarget(Target):
         self._vip_dir: str | None = None
         self._bmc: _Bmc | None = None
         self._attest_fault: dict[str, bool] = {}
+        # RH-1: set by a test that has started the site's neighbours; then losing both hosts
+        # is a scenario this target can run (4.5), not a gap.
+        self.neighbours_up = False
         if keystore or cluster:
             missing = [k for k in KEYSTORE_ENV if not os.environ.get(k)]
             if missing:
@@ -711,6 +714,17 @@ class ServicesTarget(Target):
         self._need_core_pair("'Fail over now' control")
         self._core(self.active_core).call("fail_over_now", principal=principal)
 
+    def core_console_port(self, core: str) -> int:
+        """C-7: the port of the console a core serves (start the pair with core_env=console_env)."""
+        self._need_core_pair("core console")
+        ch = self._core(core)
+        if "failover_console" not in self.capabilities(self.CORES[core][0]):
+            raise Unsupported(f"failover_console on {core}")
+        port = ch.call("failover_console")["port"]
+        if port is None:
+            raise Unsupported("core console (start the core pair with core_env=console_env)")
+        return int(port)
+
     def audit_log(self) -> list[dict[str, Any]]:
         """The cores' failover decisions (security.audit.v1); other audit records are WORM-1."""
         self._need_core_pair("WORM log export")
@@ -893,7 +907,7 @@ class ServicesTarget(Target):
     def power_off(self, node: str) -> None:
         """Hard power loss: the host's process is killed outright, mid-whatever (4.2, TC-4.2-04)."""
         ch = self._node(node)
-        if len(self._alive()) == 1:
+        if len(self._alive()) == 1 and not self.neighbours_up:
             raise Unsupported("losing both edge hosts: the services target has no neighbor site (DD-04, 4.5)")
         self._pull_events()
         ch.proc.kill()
@@ -1014,6 +1028,24 @@ class ServicesTarget(Target):
 
     def set_latency(self, ms: int) -> None:
         self._need("nexus-edge", "backhaul_faults").call("set_latency", ms=float(ms))
+
+    # ---- edge clock (HZ-1, TC-G-03): checked against the core's time ----------------------
+    # The services edge runs no PTP/NTP daemon: its reference is the core's time, so there is
+    # nothing to stop here. On staging `stop_time_sync` stops ptp4l/phc2sys/chronyd.
+    def stop_time_sync(self) -> None:
+        self._need("nexus-edge", "clock_watch")
+
+    def drift_clock(self, ms: int) -> None:
+        """Steps the edge's wall clock by `ms` (either way), as `date -s` does on staging."""
+        self._need("nexus-edge", "clock_watch").call("clock_step", ms=int(ms))
+        self._pull_events()
+
+    def clock_status(self) -> dict:
+        return self._need("nexus-edge", "clock_watch").call("clock_status")
+
+    def hold_core_time(self, held: bool = True) -> None:
+        """The core's time messages stop reaching the edge (the clock source goes silent)."""
+        self._need("nexus-edge", "clock_watch").call("core_time_hold", held=held)
 
     # ---- edge sessions (A-3): sign-in, session mode and control at the edge --------------
     # The harness signs in through a throwaway stand-in for the core's token key, built into

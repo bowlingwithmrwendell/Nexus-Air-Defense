@@ -82,6 +82,49 @@ def test_breach_during_islanding(make_target, cfg, ev):
     assert p1 is not None, "no P1 alert to Security Operations for revoked-while-isolated actions"
 
 
+@pytest.mark.case("TC-G-03")
+def test_clock_sync_loss(make_target, cfg, ev):
+    """HZ-1: a 2 s drift raises an alarm; islanding and replay stay ordered by sequence number
+    while the edge clock jumps backwards and forwards (never by the clock)."""
+    clk = cfg["clock"]
+    t = make_target()
+    t.stop_time_sync()
+    t0 = t.now
+    t.drift_clock(clk["drift_alarm_ms"] - 100)              # 1.9 s: not yet
+    t.wait(2 * clk["check_every_ms"])
+    assert t.log.first("clock_alarm", after=t0) is None, "alarm below 2 s"
+    t.drift_clock(100)                                      # 2.0 s
+    t1 = t.now
+    t.wait(2 * clk["check_every_ms"])
+    alarm = t.log.first("clock_alarm", after=t1)
+    warning = t.log.first("alert", after=t1, where=lambda e: "clock" in e.data["message"]
+                          and e.data.get("priority", e.data.get("level")) == "WARNING")
+    assert alarm is not None and alarm.data["alarm"] == "CLOCK_DRIFT", "no alarm at 2 s"
+    assert abs(alarm.data["offset_ms"]) >= clk["drift_alarm_ms"]
+    assert alarm.t_ms - t1 <= 2 * clk["check_every_ms"]
+    assert warning is not None, "the drift alarm reached no one"
+
+    # Island, then step the clock back and forth while isolated and as the link comes back.
+    t.cut_backhaul()
+    t.wait(500)
+    assert t.edge_status == "ISOLATED"
+    steps = [-4_500, 3_000, -86_400_000, 86_400_000 + 1_000, -2_000]
+    for step in steps:
+        t.drift_clock(step)
+        t.wait(700)
+    buffered = t.buffered_events()
+    t.restore_backhaul()
+    t.drift_clock(-1_500)                                   # during the replay on rejoin
+    t.wait(1000)
+    check = t.telemetry_check()
+    ev.record(alarm_after_ms=alarm.t_ms - t1, offset_ms=alarm.data["offset_ms"], steps_ms=steps,
+              buffered_events=buffered, **check)
+    assert t.edge_status == "HEALTHY"
+    assert buffered > 0
+    assert check["ordered"] and check["duplicates"] == 0 and not check["gaps"], \
+        "replay was reordered, repeated or lost records while the clock jumped"
+
+
 @pytest.mark.case("TC-G-04")
 def test_directory_outage(make_target, ev):
     t = make_target()

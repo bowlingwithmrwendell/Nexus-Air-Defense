@@ -129,3 +129,36 @@ html, body {
   cursor: pointer;
 }
 .signin-button:disabled { color: var(--text-dim); border-color: var(--text-dim); cursor: not-allowed; }
+/* C-7: the core failover panel, bottom left over the scope. Buttons only for a shift
+   supervisor; the core's answer is shown in words, refusals in the warning colour. */
+.failover {
+  position: absolute;
+  left: 0.5rem;
+  bottom: 0.5rem;
+  width: min(30rem, 45vw);
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.5rem 0.7rem;
+  background: var(--panel);
+  border: 1px solid var(--grid);
+  border-radius: 3px;
+}
+.fo-title { color: var(--text-dim); font-size: 0.85em; letter-spacing: 0.08em; }
+.fo-status { color: var(--text); font-weight: 700; }
+.fo-ready { color: var(--accent); font-weight: 700; }
+.fo-note { color: var(--text-dim); }
+.fo-controls { display: flex; gap: 0.6rem; }
+.fo-action {
+  font: inherit;
+  font-weight: 700;
+  color: var(--caution);
+  background: var(--bg);
+  border: 2px solid currentColor;
+  border-radius: 3px;
+  padding: 0.3rem 0.8rem;
+  cursor: pointer;
+}
+.fo-action:disabled { color: var(--text-dim); border-style: dashed; cursor: not-allowed; opacity: 0.6; }
+.fo-ok { color: var(--accent); }
+.fo-refused { color: var(--warning); font-weight: 700; }

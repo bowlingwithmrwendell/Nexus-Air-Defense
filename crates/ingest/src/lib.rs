@@ -234,6 +234,35 @@ impl Ingest {
         }
     }
 
+    /// RH-1 (#372): registers another site's sensor that this edge takes over (re-homing).
+    /// `Ok(true)` if it was added, `Ok(false)` if this edge already has the very same sensor
+    /// (same kind and position). A different sensor under the same SAC/SIC is refused: a radar
+    /// placed at the wrong position would put every report in the wrong place (fail closed).
+    pub fn add_sensor(&mut self, sensor: Sensor, now_ms: u64) -> Result<bool, String> {
+        if let Some(st) = self.sensors.get(&sensor.id) {
+            let have = &st.sensor;
+            return if have.kind == sensor.kind && have.lat == sensor.lat && have.lon == sensor.lon {
+                Ok(false)
+            } else {
+                Err(format!(
+                    "sensor {} is already registered here as a different sensor",
+                    sensor.id
+                ))
+            };
+        }
+        // Silence is counted from when it was added, not from this edge's start.
+        self.sensors.insert(
+            sensor.id,
+            State {
+                sensor,
+                last_good_ms: Some(now_ms),
+                silent: false,
+                counts: Counts::default(),
+            },
+        );
+        Ok(true)
+    }
+
     /// Take one ASTERIX data block that arrived at `now_ms`.
     pub fn block(&mut self, bytes: &[u8], now_ms: u64) -> Result<Vec<Measurement>, Refusal> {
         let reports = match decode_block(bytes) {

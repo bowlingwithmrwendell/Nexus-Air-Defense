@@ -132,7 +132,19 @@ tests:
   - id: TC-4.3-06
     title: Operator experience
     mode: manual
-    flow: ["Operators work live consoles: acknowledge alerts, update tracks", Fail the core without warning them, "Each operator notes any re-login, display gap or lost acknowledgment"]
+    # C-7 (#378): the operator script. Run sheet: python -m nexus_harness.runsheets --mode manual
+    flow:
+      - "People: three operators on operator cards, one shift supervisor on a supervisor card, one test conductor at the harness. Each person has their edge console open (tracks and alerts, C-2/C-3) and the active core's console beside it, whose CORE FAILOVER panel reads CORE-A · ACTIVE · PRIMARY"
+      - "Operators work live consoles: acknowledge each new alert with one click (C-3) and update tracks as the conductor directs; each keeps a tally of acknowledgments sent"
+      - "Each operator confirms the panel shows the core's state and NO buttons (Controls: shift supervisor only). The supervisor confirms FAIL OVER NOW and APPROVE FAILBACK are shown, with APPROVE FAILBACK disabled"
+      - "Fail the core without warning them: the conductor cuts the active core's site (harness core_outage) at a time the operators were not told, and marks T0"
+      - "Each operator notes: asked to sign in again (yes/no); longest frozen or blank picture in seconds (from the screen recording); any acknowledgment missing from the alert panel afterwards"
+      - "Supervisor: the panel now reads CORE-B · ACTIVE · SECONDARY and Failback not available (PRIMARY_NOT_RESYNCED). Press APPROVE FAILBACK once: the refusal and its reason are shown, nothing moves"
+      - "Conductor restores the site. Supervisor waits for FAILBACK READY, then presses APPROVE FAILBACK once (no confirmation step). Operators note re-login, frozen picture and lost acknowledgments as before"
+      - "Supervisor presses FAIL OVER NOW once (a planned failover), and APPROVE FAILBACK once FAILBACK READY shows again. Operators note the same three things each time"
+      - "Conductor sends one forged request with an operator's card (POST /failover/now with the console's header): it is refused with NOT_SUPERVISOR"
+      - "Conductor exports the core audit log: every press above is listed under the person's name with ALLOW or DENY and the reason, the forged request as DENY NOT_SUPERVISOR under the operator's name"
+      - "Each operator and the supervisor sign the record"
     pass: No re-login; display gap <= 5 s; no lost acknowledgments; operator sign-off
   - id: TC-4.3-07
     title: Raft quorum loss

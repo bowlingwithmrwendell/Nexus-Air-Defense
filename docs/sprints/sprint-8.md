@@ -90,6 +90,37 @@ All nine stories have acceptance criteria with failure cases, Dev + Test estimat
 9. Assign dev and test by points, not by count.
 10. Still open from Sprint 1: decide on automating parent status on the board.
 
+## Mid-sprint pull-in (Product Owner decision, 2026-12-03)
+
+All nine committed stories (42 points) were merged on **Dec 3, day 2 of 10**: CORE-5 #407, CORE-6 #414, RH-1 #410, RH-2 #418, C-5 #416, C-7 #412, HZ-1 #413, HZ-2 #409, SP-5 #411. Also merged: the ADR-019 renumber (#417) and the CI fix that runs the 36 key-store services tests that used to be skipped (#419).
+
+**Decision (Wendell, 2026-12-03):** "Pull in stories by priority to keep the team allocated in this sprint. Once done, evaluate our velocity and make the appropriate changes." Pulled-in stories are built in Sprint 8 and recorded here with their planned sprint (Sprint 9), as we always do for built-ahead work.
+
+**Priority order.** Safety and "no blind spots" first, then control on screen, then access, then hardening. Each developer has one item at a time; the next item starts when a developer frees up.
+
+| Priority | Story | Points (Dev + Test) | Dev / Test | Tasks | State |
+|---|---|---|---|---|---|
+| 1 | RH-4 #420 Neighbours tell the core about re-homing | 3 + 2 = 5 | Gorge / Srinivas | #422, #423 | in development |
+| 2 | Task #394 (RH-1 follow-on): keep track IDs across a re-home | (part of RH-1's 8) | Shawm / Srinivas | — | in development |
+| 3 | RH-3 #374 Return home | 3 + 2 = 5 | Shawm / Srinivas | #424, #425 | after #394 |
+| 4 | C-6 #377 Isolated co-sign on the console | 3 + 2 = 5 | Mohammed / Biju | #426, #427 | in development |
+| 5 | A-11 #379 Roles and attributes beyond operators | 5 + 3 = 8 | Jerald / AshokK | #428, #429 | in development |
+| 6 | C-4 #375 Declutter filters | 3 + 2 = 5 | Ashok / Biju | #430, #431 | in development |
+| 7 | HZ-5 #384 HSM failure | 3 + 2 = 5 | next free developer | at pull-in | queued |
+| 8 | HZ-4 #383 The standby carries full load | 2 + 1 = 3 | next free developer | at pull-in | queued |
+| 9 | SP-6 #386 Spike: air-gapped release and staged rollout | 2 + 1 = 3 | next free developer | at pull-in | queued |
+| 10 | RH-5 #421 Second witness before re-homing | 3 + 2 = 5 | next free developer | at pull-in | after RH-4, and one refinement question |
+| 11 | HZ-3 #381 Insider with valid credentials | 5 + 3 = 8 | next free developer | at pull-in | after A-11 (planned Sprint 10) |
+
+**Pulled-in total:** 54 points if all eleven items finish (49 without HZ-3).
+
+**Also in the backlog:**
+- New stories from the PO's RH-2 decisions (Dec 3): RH-4 #420 and RH-5 #421.
+- SP-5's 7 proposed stories (FD-1 to FD-7, 42 points), to be refined before Dec 8.
+- Bugs #408 (node-health flake) and #415 (possible unapproved failback).
+
+**After the pull-in:** evaluate velocity (Sprint 8 committed 42; planning velocity 43.4) and adjust Sprint 9 planning, as the PO asked.
+
 ## Review: what was delivered
 
 *To be written at the Sprint 8 Review.*

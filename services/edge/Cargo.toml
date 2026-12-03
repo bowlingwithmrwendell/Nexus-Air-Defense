@@ -68,4 +68,6 @@ harness = ["dep:nexus-harness-control", "nexus-security/test-ca", "dep:p256", "d
 nexus-test-net = { path = "../../crates/test-net" }
 nexus-test-pki.workspace = true
 nexus-bus = { path = "../../crates/bus" }
+# CORE-6: the core's coverage rule, run against the shipped edges' presence.
+nexus-core-state = { path = "../../crates/core-state" }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }

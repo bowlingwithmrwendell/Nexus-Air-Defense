@@ -380,8 +380,32 @@ pub fn run() -> Result<(), String> {
     let (mut sent, mut buffered, mut replayed) = (0u64, 0u64, 0u64);
     let (mut sent_tracks, mut buffered_tracks) = (0u64, 0u64);
     let mut last_counts = Instant::now();
+    // CORE-6: between track updates the edge sends an empty sealed batch every
+    // PRESENCE_EVERY_MS, so the core can tell a quiet sky from a lost site. Presence is sent
+    // only while connected and never buffered: it says "alive now", nothing to replay.
+    let presence_every = Duration::from_millis(nexus_track_link::PRESENCE_EVERY_MS);
+    let wake = send_every.min(presence_every);
+    let mut last_update = Instant::now();
+    let mut last_sent = Instant::now();
     loop {
-        std::thread::sleep(send_every);
+        std::thread::sleep(wake);
+        if last_update.elapsed() < send_every {
+            if let Some(s) = sender.as_mut() {
+                if last_sent.elapsed() >= presence_every {
+                    if let Some(env) = presence(&store, &keys) {
+                        match s.replay(vec![env]) {
+                            Ok(_) => last_sent = Instant::now(),
+                            Err(e) => {
+                                line(json!({"event": "link_down", "error": e.to_string()}));
+                                sender = None;
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        last_update = Instant::now();
         let now = clock();
         let tracks: Vec<Value> = {
             let mut p = picture.lock().unwrap_or_else(|e| e.into_inner());
@@ -400,6 +424,18 @@ pub fn run() -> Result<(), String> {
         // Sealed now, whatever happens next: the same envelope is sent or buffered.
         let n_tracks = tracks.len() as u64;
         let envelopes: Vec<Vec<u8>> = if tracks.is_empty() {
+            // Nothing to send or buffer; while connected, a presence batch instead (CORE-6).
+            if let Some(s) = sender.as_mut() {
+                if let Some(env) = presence(&store, &keys) {
+                    match s.replay(vec![env]) {
+                        Ok(_) => last_sent = Instant::now(),
+                        Err(e) => {
+                            line(json!({"event": "link_down", "error": e.to_string()}));
+                            sender = None;
+                        }
+                    }
+                }
+            }
             Vec::new()
         } else {
             let g = store.lock().unwrap_or_else(|e| e.into_inner());
@@ -448,6 +484,9 @@ pub fn run() -> Result<(), String> {
                     }
                     match s.replay(envelopes.clone()) {
                         Ok(n) => {
+                            if n > 0 {
+                                last_sent = Instant::now();
+                            }
                             sent += n;
                             sent_tracks += n_tracks;
                             continue_counts(
@@ -482,6 +521,19 @@ pub fn run() -> Result<(), String> {
             &picture,
             [sent, buffered, replayed, sent_tracks, buffered_tracks],
         );
+    }
+}
+
+/// CORE-6: an empty sealed batch (no tracks): the same N-4 seal and checks as a track batch, so
+/// only this edge's keys can say it is alive. `None` (logged) if sealing fails.
+fn presence(store: &Arc<Mutex<KeyStore>>, keys: &LinkKeys) -> Option<Vec<u8>> {
+    let g = store.lock().unwrap_or_else(|e| e.into_inner());
+    match nexus_track_link::seal_batch(&g, keys, &uuid_v7(), Vec::new()) {
+        Ok(e) => Some(e.to_string().into_bytes()),
+        Err(e) => {
+            line(json!({"event": "seal_failed", "error": e.to_string()}));
+            None
+        }
     }
 }
 

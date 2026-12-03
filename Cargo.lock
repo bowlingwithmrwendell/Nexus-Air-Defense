@@ -958,6 +958,7 @@ dependencies = [
  "nexus-bus",
  "nexus-console-server",
  "nexus-containment",
+ "nexus-core-state",
  "nexus-edge-access",
  "nexus-harness-control",
  "nexus-incursion",

@@ -587,3 +587,143 @@ fn the_shipped_edge_refuses_to_start_without_safe_settings() {
     assert!(err.contains("LINK_KEYS_MISSING"), "{err}");
     keys.destroy(&st.lock().unwrap()).unwrap();
 }
+
+/// CORE-6 (#367, TC-G-10 no-neighbour path, on the shipped binaries): two sites, each a primary
+/// and a standby `nexus-edge` with no traffic at all. Their sealed presence keeps both sites
+/// LIVE (a quiet sky is not a lost site). Then both edges of each site are killed: site X has no
+/// neighbour, site Y has one that never takes over. The core's coverage rule, fed only by what
+/// the real intake accepted, declares each site lost and NO COVERAGE within 1 s of the loss.
+#[test]
+fn both_edges_of_a_site_lost_the_core_declares_no_coverage_within_1_s() {
+    use nexus_core_state::coverage::{Coverage, CoverageRule, SiteConfig, SITE_SILENT_MS};
+    let Some((_l, bin)) = ready() else { return };
+    let bus = Bus::new(&bin);
+    let st = store();
+    let k = format!("k{}", now_ms() % 1_000_000);
+    let ids: Vec<String> = (1..=4).map(edge).collect();
+    let keys: Vec<LinkKeys> = ids
+        .iter()
+        .map(|e| ceremony(&st, e, &k, Mode::Operational))
+        .collect();
+    let mut receiver = Receiver::default();
+    for e in &ids {
+        receiver.trust(LinkKeys::load_in(&st.lock().unwrap(), Mode::Operational, e, &k).unwrap());
+    }
+    let intake = Intake::start(
+        &bus.cfg("core"),
+        st.clone(),
+        receiver,
+        2,
+        |_| {},
+        |_| {},
+        |_| {},
+    )
+    .unwrap();
+    let mut edges = Vec::new();
+    let mut sensors = Vec::new();
+    for e in &ids {
+        let s = Sensors::new();
+        let (mut cmd, buf) = edge_cmd(&bus, e, &k, "OPERATIONAL", &s.feeds());
+        cmd.env("NAD_SEND_MS", "1000"); // the field default: presence fills the gaps
+        let (p, _) = start_edge(cmd, buf);
+        p.next("link_up", Duration::from_secs(10));
+        edges.push(Some(p));
+        sensors.push(s);
+    }
+    let sites = vec![
+        SiteConfig {
+            sector: "X".into(),
+            edges: ids[0..2].to_vec(),
+        },
+        SiteConfig {
+            sector: "Y".into(),
+            edges: ids[2..4].to_vec(),
+        },
+    ];
+    let mut rule = CoverageRule::new(sites, now_ms()).unwrap();
+    rule.set_neighbour_available("X", false);
+    let mut changes = Vec::new();
+    let mut gaps: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut last: HashMap<String, u64> = HashMap::new();
+    type Changes = Vec<(String, Coverage, u64)>;
+    let mut step =
+        |rule: &mut CoverageRule, changes: &mut Changes, gaps: &mut BTreeMap<String, Vec<u64>>| {
+            let now = now_ms();
+            for (e, at) in intake.last_seen() {
+                if let Some(prev) = last.insert(e.clone(), at) {
+                    if at > prev {
+                        gaps.entry(e.clone()).or_default().push(at - prev);
+                    }
+                }
+                if let Some(c) = rule.seen(&e, at) {
+                    changes.push((c.sector, c.to, c.at_ms));
+                }
+            }
+            for c in rule.tick(now) {
+                changes.push((c.sector, c.to, c.at_ms));
+            }
+        };
+
+    // 6 s of empty skies: nothing lost, presence at least every 250 ms (plus scheduling slack).
+    let quiet_end = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < quiet_end {
+        step(&mut rule, &mut changes, &mut gaps);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(changes.is_empty(), "a quiet sky lost a site: {changes:?}");
+    for e in &ids {
+        let g = &gaps[e];
+        let worst = *g.iter().max().unwrap();
+        eprintln!(
+            "presence {e}: {} messages, worst gap {worst} ms",
+            g.len() + 1
+        );
+        assert!(worst < SITE_SILENT_MS / 2, "{e}: presence gap {worst} ms");
+    }
+
+    // Both edges of both sites die together (standby first, as TC-G-10).
+    for i in [1, 0, 3, 2] {
+        drop(edges[i].take());
+    }
+    let t0 = now_ms();
+    let end = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < end {
+        step(&mut rule, &mut changes, &mut gaps);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let at = |sector: &str, to: Coverage| {
+        changes
+            .iter()
+            .find(|(s, c, _)| s == sector && *c == to)
+            .map(|(_, _, t)| *t)
+            .unwrap_or_else(|| panic!("{sector}: no {to:?} in {changes:?}"))
+    };
+    for sector in ["X", "Y"] {
+        let (lost, gap) = (at(sector, Coverage::Lost), at(sector, Coverage::NoCoverage));
+        eprintln!(
+            "sector {sector}: site_lost {} ms after the kill, coverage_gap {} ms after site_lost",
+            lost - t0,
+            gap - lost
+        );
+        assert!(
+            gap - lost <= 1_000,
+            "{sector}: NO COVERAGE {} ms after loss",
+            gap - lost
+        );
+        assert!(
+            gap - t0 <= 3_000,
+            "{sector}: NO COVERAGE {} ms after the kill",
+            gap - t0
+        );
+        assert_eq!(rule.status(sector), Some(Coverage::NoCoverage));
+    }
+    assert!(
+        at("X", Coverage::NoCoverage) - at("X", Coverage::Lost) <= 100,
+        "no neighbour: at once"
+    );
+    assert_eq!(rule.lost_edges().len(), 4);
+    drop(intake);
+    for k in keys {
+        k.destroy(&st.lock().unwrap()).unwrap();
+    }
+}

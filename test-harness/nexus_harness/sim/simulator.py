@@ -734,9 +734,15 @@ class Simulator:
         self.log.emit(self.now, core, "core_resynced", copied_writes=missing,
                       missing_after=len(self.core_store[self.core_active] - self.core_store[core]))
 
-    def core_failback(self) -> bool:
-        """Controlled return of traffic to the restored core; refused until it has resynced."""
+    def core_failback(self, principal: str = "sup.okafor",
+                      role: str = "ATC_SHIFT_SUPERVISOR") -> bool:
+        """Controlled return of traffic to the restored core; only a shift supervisor may ask,
+        and it is refused until the restored core has resynced (CORE-5)."""
         target = self.core_standby
+        if role != "ATC_SHIFT_SUPERVISOR":
+            self.log.emit(self.now, self.core_active, "failback_refused", reason="NOT_SUPERVISOR",
+                          by=principal)
+            return False
         if target not in self._resynced or not self.core_up[target]:
             self.log.emit(self.now, target, "failback_refused", reason="NOT_RESYNCED")
             return False

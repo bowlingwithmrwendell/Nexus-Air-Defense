@@ -29,6 +29,7 @@ pub mod degraded;
 pub mod failover;
 pub mod lease;
 pub mod node;
+pub mod resync;
 pub mod sites;
 
 /// The stream that holds the core's state.
@@ -234,6 +235,58 @@ impl Store {
             });
         }
         Ok(out)
+    }
+
+    /// CORE-5: the store's sequence range (first, last), from the stream's leader, within
+    /// `within`.
+    pub async fn range(&mut self, within: Duration) -> Result<(u64, u64), String> {
+        match tokio::time::timeout(within, self.stream.info()).await {
+            Ok(Ok(info)) => Ok((info.state.first_sequence, info.state.last_sequence)),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err("CORE_STATE_RANGE: no answer in time".into()),
+        }
+    }
+
+    /// CORE-5: copies records `from..=to` (at most `max`) into `picture`, oldest first, for
+    /// at most `budget` (the standby's loss check runs on the same loop, so copying must never
+    /// hold it up). Stops at a record not answered in time (an election): the rest is copied
+    /// next time. Returns how many were copied.
+    pub async fn copy_into(
+        &mut self,
+        picture: &mut resync::Picture,
+        from: u64,
+        to: u64,
+        max: usize,
+        budget: Duration,
+    ) -> usize {
+        let until = Instant::now() + budget;
+        let mut n = 0;
+        let mut seq = from;
+        while seq <= to && n < max {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(left, self.stream.get_raw_message(seq)).await {
+                Ok(Ok(m)) => {
+                    let id = m.headers.get("Nats-Msg-Id").map(|v| v.as_str().to_string());
+                    // Sessions opened while this core was away: an operator must not have to
+                    // sign in again after failback.
+                    if let Some(token) = m
+                        .subject
+                        .as_str()
+                        .strip_prefix(&format!("{SUBJECT_PREFIX}.session."))
+                    {
+                        picture.note_session(token);
+                    }
+                    picture.insert(seq, id);
+                    n += 1;
+                    seq += 1;
+                }
+                _ => break,
+            }
+        }
+        n
     }
 
     /// Planned hand-over: asks the stream's current leader to step down so another replica

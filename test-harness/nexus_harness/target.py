@@ -93,7 +93,9 @@ class Target(ABC):
     def active_core(self) -> str: raise Unsupported("active core query")
     def core_outage(self, core: str | None = None) -> None: raise Unsupported("core outage")
     def core_restore(self, core: str) -> None: raise Unsupported("core restore")
-    def core_failback(self) -> bool: raise Unsupported("core failback")
+    def core_failback(self, principal: str = "sup.okafor",
+                      role: str = "ATC_SHIFT_SUPERVISOR") -> bool:
+        raise Unsupported("core failback")
     def inject_predicted_score(self, score: float) -> None: raise Unsupported("predictor score injection")
     def operator_failover(self, principal: str = "sup.okafor") -> None: raise Unsupported("'Fail over now' control")
     def raise_core_metric(self, core: str | None, metric: str, value: float) -> None:

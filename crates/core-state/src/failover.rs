@@ -66,6 +66,9 @@ pub enum Event {
     SelfDegraded { at_ms: u64 },
     /// The lease release was confirmed.
     LeaseReleased { at_ms: u64 },
+    /// CORE-5: a supervisor's failback to the restored primary was accepted (checked by the
+    /// caller: supervisor, primary resynced and stable). Only an ACTIVE core acts on it.
+    FailbackApproved { at_ms: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +83,10 @@ pub enum Action {
     AcceptWrites,
     /// Step the store's leadership away if held here, then release the lease.
     ReleaseLease,
+    /// CORE-5: the restored primary did not take over in time: stay active (lease kept).
+    FailbackAborted,
+    /// CORE-5: the lease was released to the restored primary: failback complete.
+    FailbackComplete,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +98,10 @@ pub struct Failover {
     quiet_since_ms: u64,
     /// When this core began handing over.
     handover_ms: u64,
+    /// Last heartbeat from the other core, in any role (it is running).
+    peer_heard_ms: Option<u64>,
+    /// CORE-5: the current handover is a failback: abort instead of releasing to nobody.
+    failback: bool,
 }
 
 impl Failover {
@@ -104,7 +115,23 @@ impl Failover {
                 now_ms + STARTUP_GRACE_MS - HEARTBEAT_SILENCE_MS
             },
             handover_ms: 0,
+            peer_heard_ms: None,
+            failback: false,
         }
+    }
+
+    /// CORE-5: true while a failback is under way.
+    pub fn failing_back(&self) -> bool {
+        self.role == Role::HandingOver && self.failback
+    }
+
+    /// True if the other core was heard within [`HEARTBEAT_SILENCE_MS`]: there is someone to
+    /// hand over to. Handing over to a core that is not running would only stop service:
+    /// both cores share one store, so the other core could not be better off (CORE-5 found
+    /// this: 12 s into a site outage the surviving core handed over to nobody).
+    pub fn peer_alive(&self, at_ms: u64) -> bool {
+        self.peer_heard_ms
+            .is_some_and(|t| at_ms.saturating_sub(t) <= HEARTBEAT_SILENCE_MS)
     }
 
     pub fn role(&self) -> Role {
@@ -128,6 +155,7 @@ impl Failover {
         use Action::*;
         match (self.role, e) {
             (me, Event::Heartbeat { at_ms, role }) => {
+                self.peer_heard_ms = Some(at_ms);
                 if role.serves() {
                     self.quiet_since_ms = at_ms;
                 }
@@ -169,9 +197,24 @@ impl Failover {
                 if at_ms.saturating_sub(self.handover_ms) >= HANDOVER_WAIT_MS
                     && self.handover_ms < u64::MAX / 2 =>
             {
+                if self.failback {
+                    // CORE-5: the restored primary did not take over. This core is healthy
+                    // and still holds the lease: stay active rather than leave nobody serving.
+                    self.role = Role::Active;
+                    self.failback = false;
+                    return vec![FailbackAborted];
+                }
                 // Nobody took over in time: release anyway; whoever is left claims it.
                 self.handover_ms = u64::MAX / 2;
                 vec![ReleaseLease]
+            }
+            (Role::Active, Event::FailbackApproved { at_ms }) => {
+                // Keep serving and holding the lease; the primary takes over on seeing
+                // HANDING_OVER, as in any planned handover.
+                self.role = Role::HandingOver;
+                self.handover_ms = at_ms;
+                self.failback = true;
+                vec![]
             }
             (Role::Serving, Event::LeaseConfirmed { .. }) => {
                 self.role = Role::Active;
@@ -185,7 +228,12 @@ impl Failover {
                 // took over while this core was cut off): stop serving and writing at once.
                 self.role = Role::Standby;
                 self.quiet_since_ms = at_ms;
+                self.failback = false;
                 vec![StopServing]
+            }
+            (Role::Active, Event::SelfDegraded { at_ms }) if !self.peer_alive(at_ms) => {
+                // Nobody to hand over to: stay active (serving and writing).
+                vec![]
             }
             (Role::Active, Event::SelfDegraded { at_ms }) => {
                 // Keep serving; the other core takes over on seeing HANDING_OVER.
@@ -196,7 +244,11 @@ impl Failover {
             (Role::HandingOver, Event::LeaseReleased { at_ms }) => {
                 self.role = Role::Standby;
                 self.quiet_since_ms = at_ms;
-                vec![StopServing]
+                if std::mem::take(&mut self.failback) {
+                    vec![StopServing, FailbackComplete]
+                } else {
+                    vec![StopServing]
+                }
             }
             _ => vec![],
         }
@@ -276,6 +328,10 @@ mod tests {
         let mut a = Failover::new(true, 0);
         let mut b = Failover::new(false, 0);
         hb(&mut b, 0);
+        a.on(Event::Heartbeat {
+            at_ms: 50,
+            role: Role::Standby,
+        });
         assert!(a.on(Event::SelfDegraded { at_ms: 100 }).is_empty());
         assert_eq!(a.role(), Role::HandingOver);
         assert!(
@@ -309,8 +365,24 @@ mod tests {
     }
 
     #[test]
+    fn a_degraded_core_with_no_other_core_running_stays_active() {
+        let mut a = Failover::new(true, 0);
+        assert!(a.on(Event::SelfDegraded { at_ms: 100 }).is_empty());
+        assert_eq!(a.role(), Role::Active, "never heard the other core");
+        a.on(Event::Heartbeat {
+            at_ms: 1_000,
+            role: Role::Standby,
+        });
+        assert!(a.on(Event::SelfDegraded { at_ms: 1_501 }).is_empty());
+        assert_eq!(a.role(), Role::Active, "other core silent 501 ms");
+        assert!(a.on(Event::SelfDegraded { at_ms: 1_500 }).is_empty());
+        assert_eq!(a.role(), Role::HandingOver, "heard 500 ms ago: hand over");
+    }
+
+    #[test]
     fn handing_over_with_nobody_to_take_over_releases_after_1_s() {
         let mut a = Failover::new(true, 0);
+        hb(&mut a, 100);
         a.on(Event::SelfDegraded { at_ms: 100 });
         assert!(a.on(Event::Tick { at_ms: 1_099 }).is_empty());
         assert_eq!(a.on(Event::Tick { at_ms: 1_100 }), vec![ReleaseLease]);
@@ -369,6 +441,82 @@ mod tests {
             2,
             "normal 500 ms rule"
         );
+    }
+
+    #[test]
+    fn an_approved_failback_hands_the_lease_to_the_restored_primary() {
+        let mut b = Failover::new(true, 0);
+        let mut a = Failover::new(false, 0);
+        hb(&mut a, 0);
+        assert!(b.on(Event::FailbackApproved { at_ms: 100 }).is_empty());
+        assert!(b.failing_back() && b.role().serves() && !b.role().writes());
+        let acts = a.on(Event::Heartbeat {
+            at_ms: 150,
+            role: Role::HandingOver,
+        });
+        assert!(matches!(&acts[0], StartServing { cause } if cause == "PLANNED_HANDOVER"));
+        assert_eq!(
+            b.on(Event::Heartbeat {
+                at_ms: 200,
+                role: Role::Serving
+            }),
+            vec![ReleaseLease]
+        );
+        assert_eq!(
+            b.on(Event::LeaseReleased { at_ms: 220 }),
+            vec![StopServing, FailbackComplete]
+        );
+        assert_eq!(
+            a.on(Event::LeaseConfirmed { at_ms: 260 }),
+            vec![AcceptWrites]
+        );
+        assert_eq!((a.role(), b.role()), (Role::Active, Role::Standby));
+        assert!(!b.failing_back());
+    }
+
+    #[test]
+    fn a_failback_the_primary_never_takes_aborts_and_the_core_stays_active() {
+        let mut b = Failover::new(true, 0);
+        b.on(Event::FailbackApproved { at_ms: 100 });
+        assert!(b.on(Event::Tick { at_ms: 1_099 }).is_empty());
+        assert!(b.role().serves(), "never stops serving");
+        assert_eq!(b.on(Event::Tick { at_ms: 1_100 }), vec![FailbackAborted]);
+        assert_eq!(b.role(), Role::Active);
+        assert!(b.role().writes(), "lease kept: writes again at once");
+        assert!(
+            b.on(Event::Tick { at_ms: 2_200 }).is_empty(),
+            "aborted once"
+        );
+    }
+
+    #[test]
+    fn a_degraded_handover_still_releases_after_1_s() {
+        let mut b = Failover::new(true, 0);
+        hb(&mut b, 50);
+        b.on(Event::SelfDegraded { at_ms: 100 });
+        assert_eq!(b.on(Event::Tick { at_ms: 1_100 }), vec![ReleaseLease]);
+    }
+
+    #[test]
+    fn failback_is_only_for_an_active_core() {
+        let mut standby = Failover::new(false, 0);
+        assert!(standby
+            .on(Event::FailbackApproved { at_ms: 700 })
+            .is_empty());
+        assert_eq!(standby.role(), Role::Standby);
+        assert!(!standby.failing_back());
+    }
+
+    #[test]
+    fn losing_the_lease_mid_failback_clears_it() {
+        let mut b = Failover::new(true, 0);
+        b.on(Event::FailbackApproved { at_ms: 100 });
+        assert_eq!(
+            b.on(Event::LeaseHeldByOther { at_ms: 300 }),
+            vec![StopServing]
+        );
+        assert!(!b.failing_back());
+        assert_eq!(b.role(), Role::Standby);
     }
 
     #[test]

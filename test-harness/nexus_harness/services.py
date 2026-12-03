@@ -466,6 +466,9 @@ class ServicesTarget(Target):
     CORES = {"CORE-A": ("nexus-core", 0), "CORE-B": ("nexus-core-b", 1)}
     RAFT_MEMBERS = {"CORE-REGION-1": 0, "CORE-REGION-2": 1, "CORE-REGION-3": 2}
     SESSION = "harness-operator-session"
+    # CORE-5: the restored primary's stable period before failback (60 s in service; time-
+    # compressed here as ADR-011 does, so TC-4.3-08 runs in seconds).
+    FAILBACK_STABLE_MS = 2_000
 
     def _start_core_pair(self) -> None:
         if "core_failover" not in self.capabilities("nexus-core"):
@@ -492,13 +495,8 @@ class ServicesTarget(Target):
         for i in range(3):
             self._nats_up(i)
         self._start("nexus-core-b", binary="nexus-core")
-        origin = float(self._edge_env["NAD_CLOCK_ORIGIN_UNIX_MS"])
-        for core, (ch, site) in self.CORES.items():
-            peer = "CORE-B" if core == "CORE-A" else "CORE-A"
-            urls = [f"nats://127.0.0.1:{ports[(site + k) % 3]}" for k in range(3)]
-            self.services[ch].call("failover_start", core_id=core, peer_id=peer,
-                                   primary=(core == "CORE-A"), urls=urls,
-                                   clock_origin_unix_ms=origin)
+        for core in self.CORES:
+            self._failover_start(core)
         deadline = time.monotonic() + 30.0
         while True:
             roles = {c: self._core_role(c) for c in self.CORES}
@@ -520,6 +518,18 @@ class ServicesTarget(Target):
             if time.monotonic() > deadline:
                 raise ServiceError("operator session did not reach both cores")
             time.sleep(0.02)
+
+    def _failover_start(self, core: str) -> None:
+        """Starts one core's failover node. CORE-A is the primary; each core connects to its
+        own site's store server first."""
+        ch, site = self.CORES[core]
+        peer = "CORE-B" if core == "CORE-A" else "CORE-A"
+        urls = [f"nats://127.0.0.1:{self._nats_ports[(site + k) % 3]}" for k in range(3)]
+        origin = float(self._edge_env["NAD_CLOCK_ORIGIN_UNIX_MS"])
+        self.services[ch].call("failover_start", core_id=core, peer_id=peer,
+                               primary=(core == "CORE-A"), urls=urls,
+                               clock_origin_unix_ms=origin,
+                               failback_stable_ms=self.FAILBACK_STABLE_MS)
 
     def _nats_up(self, i: int) -> None:
         proc = subprocess.Popen([self._nats_bin, "-c", self._nats_confs[i]],
@@ -573,7 +583,11 @@ class ServicesTarget(Target):
     def _refresh_acked(self) -> None:
         for c in self.CORES:
             if c not in self._core_dead:
-                self._core_acked[c] = self._core(c).call("core_acked")["ids"]
+                # Kept across a restart: what a core acknowledged before it went down still
+                # counts (TC-4.3-08 restores the core that went down).
+                before = self._core_acked.get(c, [])
+                now = self._core(c).call("core_acked")["ids"]
+                self._core_acked[c] = before + [i for i in now if i not in set(before)]
 
     @property
     def active_core(self) -> str:
@@ -593,6 +607,51 @@ class ServicesTarget(Target):
         self.services[ch].proc.wait()
         self._core_dead.add(core)
         self._nats_down(site)
+
+    def core_restore(self, core: str) -> None:
+        """CORE-5: the site that went dark comes back: its store server, then its core, which
+        stands by (the other core keeps the lease) and copies the store until it is complete.
+        Returns once the core stands by; its resync is logged as `core_resynced`."""
+        self._need_core_pair("core restore")
+        if core not in self.CORES:
+            raise ServiceError(f"no core {core!r} (cores: {', '.join(self.CORES)})")
+        if core not in self._core_dead:
+            raise ServiceError(f"{core} is not down")
+        ch, site = self.CORES[core]
+        self._nats_up(site)
+        self.services[ch].close()
+        self._start(ch, binary="nexus-core")
+        self._core_dead.discard(core)
+        self._failover_start(core)
+        deadline = time.monotonic() + 30.0
+        while not (self._core_role(core) == "STANDBY"
+                   and self._core(core).call("failover_status")["ready"]):
+            if time.monotonic() > deadline:
+                raise ServiceError(f"{core} did not stand by after restore")
+            time.sleep(0.05)
+        # Wait for its resync, as the serving core sees it (its "ready for failback"
+        # indication), up to 30 s; if it never comes, the failback is refused.
+        while True:
+            serving = self._serving_core()
+            if serving and serving != core and \
+                    self._core(serving).call("core_resynced")["peer_resynced"]:
+                break
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        self._pull_events()
+
+    def core_failback(self, principal: str = "sup.okafor",
+                      role: str = "ATC_SHIFT_SUPERVISOR") -> bool:
+        """CORE-5: the operator's controlled failback, asked of the serving core. True if it
+        was accepted; refused (and audited) until the primary has resynced."""
+        self._need_core_pair("core failback")
+        core = self._serving_core()
+        if core is None:
+            return False
+        r = self._core(core).call("core_failback", principal=principal, role=role)
+        self._pull_events()
+        return bool(r["accepted"])
 
     def fail_core_node(self, core: str | None = None) -> None:
         """Stops one of the store's three consensus servers (the third site's)."""

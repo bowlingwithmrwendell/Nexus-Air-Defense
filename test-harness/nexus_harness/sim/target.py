@@ -79,7 +79,9 @@ class SimTarget(Target):
     def active_core(self) -> str: return self.sim.core_active
     def core_outage(self, core: str | None = None) -> None: self.sim.core_outage(core)
     def core_restore(self, core: str) -> None: self.sim.core_restore(core)
-    def core_failback(self) -> bool: return self.sim.core_failback()
+    def core_failback(self, principal: str = "sup.okafor",
+                      role: str = "ATC_SHIFT_SUPERVISOR") -> bool:
+        return self.sim.core_failback(principal, role)
     def inject_predicted_score(self, score: float) -> None: self.sim.inject_predicted_score(score)
     def operator_failover(self, principal: str = "sup.okafor") -> None: self.sim.operator_failover(principal)
     def raise_core_metric(self, core: str | None, metric: str, value: float) -> None:

@@ -48,7 +48,7 @@ Local three-server store, `crates/core-state/tests/cluster.rs`, two real core no
 - **Fencing**: the lease taken from the active core by force: it stopped writing **38–45 ms** later, and acknowledged nothing after.
 - **Abandoned lease**: a holder that renews but sends no heartbeats keeps the lease for as long as it renews (4 s in the test); once renewals stop, the standby takes it **0.2–0.7 s** later.
 
-Services harness (`test-harness`, real `nexus-core` processes, `--target=services`): TC-4.3-01, TC-4.3-02 and TC-4.3-07 pass unchanged. TC-4.3-03/04 (predictive, CORE-4), TC-4.3-05 (needs commit-latency injection) and TC-4.3-08 (failback, CORE-5) are named skips.
+Services harness (`test-harness`, real `nexus-core` processes, `--target=services`): TC-4.3-01, TC-4.3-02 and TC-4.3-07 pass unchanged. TC-4.3-03/04 (predictive, CORE-4) and TC-4.3-08 (failback, CORE-5) now pass too; TC-4.3-05 (needs commit-latency injection) is a named skip.
 
 Lease (same file):
 
@@ -69,14 +69,57 @@ The active core feeds its own predicted failure score (FR-2.2, PM-6) through PM-
 
 Measured on real cores: failover started 30.06 s after the first evaluation above 0.85 (4 evaluations); the other core was serving 131 ms later. An uncorroborated 0.9 for 45 s never failed over and raised exactly one Caution. The harness's TC-4.3-03, TC-4.3-04, TC-G-07 and TC-G-08 pass against real services.
 
+## Controlled failback (CORE-5, TC-4.3-08)
+
+After an outage the other core keeps the lease. Traffic returns to the primary only when an operator asks, and only once the primary is ready:
+
+1. The primary's site comes back. Its core starts, finds the other core holding the lease, and stands by.
+2. Standing by, it copies the state stream into its own picture: at most 500 records and 60 ms per 50 ms tick, so copying never holds up its loss check. The picture is checked against the store's own range (first to last sequence, from the stream's leader). A gap counts as missing.
+   The range alone is not trusted: a store server that has just come back can answer from its own stale copy (seen once: "resynced" after 1 of 501 records). So the active core announces in its heartbeat the highest sequence it knows (`store_seq`: its confirmed writes, plus the range read through its own connection every second), and the copy must reach that too.
+3. When nothing is missing it logs `core_resynced` (`copied_writes`, `missing_after`, `took_ms`). Session records copied this way are loaded too, so an operator who signed in while the primary was away does not sign in again after failback. It keeps copying new records while it stands by, and after a failback until it has caught up.
+4. **Stable period (Product Owner decision, 2026-12-03: 60 s, the same rule as a returning edge).** The copy must stay complete for 60 s (`FAILBACK_STABLE_MS`) before the primary reports itself resynced in its heartbeat (`resynced`, `resynced_to`) and logs `core_failback_ready`. Any gap restarts the period, and a primary that was ready logs `core_failback_not_ready`. Tests and the services harness compress the period to 2 s, as ADR-011 compresses time.
+5. A shift supervisor asks the active core for the failback. It is accepted only if the person holds the `ATC_SHIFT_SUPERVISOR` role, this core is active and is not the primary, and the primary said within the last 500 ms that its copy reaches what this core knew 500 ms before (so writes may keep flowing). Otherwise it is refused with a reason (`NOT_SUPERVISOR`, `PRIMARY_NOT_RESYNCED`, `ALREADY_ON_PRIMARY`, `NOT_ACTIVE`, `FAILBACK_IN_PROGRESS`).
+6. Both outcomes are `security.audit.v1` records under the person's name and role (ALLOW `CONTROLLED_FAILBACK`, or DENY `FAILBACK_REFUSED <reason>`).
+7. An accepted failback is the orderly handover above (`core_failback_started`, then `core_failback_complete` when the lease is released): the active core keeps serving until the primary serves, so the operator's screen never goes blank.
+8. **A failback the primary does not complete aborts.** Unlike a degraded handover, the active core never releases the lease to nobody: if the primary is not serving within 1 s (it was lost again), the active core returns to ACTIVE with the lease it still holds, logs `core_failback_aborted` and raises a P2 (`CORE_FAILBACK_ABORTED`). It never stops serving.
+
+Measured on real cores (local three-server store), 20 runs each:
+- refused while the primary was down, and again when it had resynced and then gone down (its readiness went stale within 500 ms);
+- 320 records copied in 149–258 ms, 0 missing;
+- primary serving 77–186 ms after the failback was accepted (cluster test), with writes still flowing;
+- services harness (TC-4.3-08): 501 records copied, 0 missing, failback 52–177 ms;
+- no acknowledged write lost.
+
+Added 2026-12-03 (merged rebuild), local three-server store, 20 runs each of the three failback cluster tests:
+- ready 2,000 ms (the compressed stable period) after the copy completed, never sooner;
+- a non-supervisor refused and audited (`FAILBACK_REFUSED NOT_SUPERVISOR`); nothing moved;
+- a session opened while the primary was away valid on it before and after failback;
+- primary lost at the moment of an accepted failback: aborted **1,044–1,050 ms** after it started; the active core never stopped serving and kept writing;
+- primary serving 68–185 ms after the failback was accepted.
+
+Four planted bugs (anyone may approve; no abort; sessions not restored; no stable period) each failed the tests.
+
+The harness's TC-4.3-08 passes against real services; it ran only on the simulator before.
+
+Not yet: the operator console's "ready for failback" indication. The core exposes it (`Node::peer_resynced`); the console wiring comes with the console work.
+
+## Never hand over to a core that is down (found with CORE-5)
+
+Testing CORE-5 showed that 12 s into a site outage, the surviving core went DEGRADED (a store server lost for more than 5 s, CORE-2) and handed over to the core that was down. The screen went unserved for about 550 ms and writes paused for about 1.6 s, until it took the lease back.
+
+Both cores share one store, so handing over cannot make the other core better off. A core now hands over (for DEGRADED, a predicted failure, or "Fail over now") only if it heard the other core within the last 500 ms. Otherwise it stays active, logs `core_handover_held` (`NO_OTHER_CORE`), and the DEGRADED alert stands. "Fail over now" with no other core running is refused and audited (`FAIL_OVER_REFUSED NO_OTHER_CORE`). The cluster test `a_long_site_outage_never_hands_over_to_a_core_that_is_down` holds this.
+
 ## Consequences
 
 - Edges and consoles must know both cores' addresses (already true for edges via `connect_cluster`).
 - Buffered writes are bounded in memory (proposed: 10,000 or 30 s, whichever first); past that the core refuses new writes with a P1 rather than drop any.
-- The predictive trigger (CORE-4) and controlled failback (CORE-5) use the same lease.
+- The predictive trigger (CORE-4) and controlled failback (CORE-5) use the same lease and the same orderly handover.
+- Failback is never automatic: an operator asks for it, and it waits for the primary's copy.
 
 ## Product Owner review
 
 - [ ] Serve on 500 ms heartbeat silence; write only on the confirmed lease
 - [ ] "Failover in progress — writes paused" Caution while the lease is pending
 - [ ] Write buffer limit: 10,000 writes or 30 s, then refuse with a P1
+- [ ] Failback only on an operator's request, once the primary's copy is complete (CORE-5)
+- [ ] A degraded core with no other core running stays active instead of handing over

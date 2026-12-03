@@ -1,5 +1,5 @@
 //! Certificate renewal when the CA is down or many certificates expire together
-//! (HZ-2, #380; FR-3.2, TC-G-05; ADR-018).
+//! (HZ-2, #380; FR-3.2, TC-G-05; ADR-019).
 //!
 //! ```text
 //!  expiry ─ 30 d ─────── 23 d ── 21 d ─────── 14 d ──────── 7 d ──── 2 d ──── 0
@@ -33,7 +33,7 @@ pub const MINUTE_MS: u64 = 60_000;
 pub const HOUR_MS: u64 = 60 * MINUTE_MS;
 pub const DAY_MS: u64 = 24 * HOUR_MS;
 
-/// When renewal starts, when warnings are raised, and how retries back off (ADR-018).
+/// When renewal starts, when warnings are raised, and how retries back off (ADR-019).
 ///
 /// There is deliberately no field that makes any certificate last longer or be accepted
 /// later: the policy only decides *when to renew* and *when to warn*.
@@ -64,7 +64,7 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// The proposed production values (ADR-018).
+    /// The proposed production values (ADR-019).
     pub const PRODUCTION: Policy = Policy {
         renew_before_ms: 30 * DAY_MS,
         spread_ms: 7 * DAY_MS,
@@ -266,7 +266,7 @@ impl fmt::Display for CaError {
     }
 }
 
-/// The certificate authority. Production: FreeIPA (not wired in HZ-2, see ADR-018).
+/// The certificate authority. Production: FreeIPA (not wired in HZ-2, see ADR-019).
 pub trait CertificateAuthority {
     /// Asks for a new certificate for the same holder as `current`.
     fn renew(&mut self, current: &[u8], now_ms: u64) -> Result<Vec<u8>, CaError>;

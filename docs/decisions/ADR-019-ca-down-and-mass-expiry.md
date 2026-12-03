@@ -1,4 +1,4 @@
-# ADR-018 — CA down or mass expiry: renew early, spread, retry, warn; never loosen
+# ADR-019 — CA down or mass expiry: renew early, spread, retry, warn; never loosen
 
 **Story:** HZ-2 (#380) · **Status:** Proposed (built; numbers for Product Owner review) · **Date:** 2026-12-03
 **Blueprint:** FR-3.2 · **Builds on:** ADR-006 (78-hour revocation lists), ADR-012 (alert tiers) · **Tests:** `crates/cert-renewal/tests/tc_g_05.rs`, `test-harness/tests/test_hz2_ca_down.py` (TC-G-05)

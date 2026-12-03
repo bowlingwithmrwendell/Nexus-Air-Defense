@@ -102,7 +102,7 @@ def assert_backoff(events: list[dict[str, Any]], policy: dict[str, int]) -> int:
 
 
 def test_policy_matches_the_documented_numbers(engine, cfg):
-    """The engine's policy is the one in config/targets.yaml and ADR-018."""
+    """The engine's policy is the one in config/targets.yaml and ADR-019."""
     c = cfg["cert_renewal"]
     p = engine(scenario(1, [], EXPIRY_DAY - 40 * DAY))[0]
     assert p["kind"] == "policy"

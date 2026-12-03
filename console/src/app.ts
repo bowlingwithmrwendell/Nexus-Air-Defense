@@ -34,8 +34,9 @@
 //   clears site data whenever the console opens.
 // - Read-only, with one exception. The requests are GET /tracks and, since C-3, one
 //   POST /alerts/<id>/ack when the operator clicks an alert ("I've seen it"; Product Owner
-//   2026-11-28, option A). The node takes the name from the card and audits it. No other
-//   button, form or command exists: no control is offered without a verified session.
+//   2026-11-28, option A). The node takes the name from the card and audits it. Since C-7,
+//   a console served from a core also has the two failover controls (below), shown only to a
+//   shift supervisor's card and checked again by the core. No other button, form or command.
 //
 // C-3 (#215): tiered alerts, beside the scope.
 //
@@ -47,6 +48,20 @@
 //   Colour is never the only sign: each tier has its own symbol and word. Alike alerts are one
 //   line with a count, so a storm never hides a P1 (P1 is always first). ALERTING FAILED in
 //   the header when the node says its alert service has stopped (TC-G-14).
+//
+// C-7 (#378): failover controls, on a console served from a core (an edge's has none).
+//
+//   ┌ CORE FAILOVER ─────────────────────────────────────────┐
+//   │ CORE-B · ACTIVE · SECONDARY                            │
+//   │ FAILBACK READY · the primary core has resynced         │
+//   │ [ FAIL OVER NOW ]  [ APPROVE FAILBACK ]                │  ← shift supervisor only
+//   │ Refused: the primary core is not ready … (PRIMARY_…)   │  ← the core's answer
+//   └────────────────────────────────────────────────────────┘
+//
+//   Everyone sees the state (GET /failover, once a second). Only a shift supervisor's card
+//   is shown the two buttons; each is one click, one POST, no confirmation step (as C-3's
+//   acknowledgment). The core checks the card's role again, refuses anyone else and audits
+//   every request by name. Failback is enabled only while the primary reports itself ready.
 // - Every function that does arithmetic is exported and tested without a browser.
 
 /** Default display range: the radius from the node to the edge of the scope, in nautical miles. */
@@ -347,6 +362,101 @@ export function alertingNotice(frame: Frame | null): string | null {
 /** C-3: the path one click sends. */
 export function ackPath(id: number): string {
   return `/alerts/${Math.trunc(id)}/ack`;
+}
+
+/** C-7: the core's failover state, as GET /failover sends it. */
+export interface FailoverState {
+  core: string;
+  role: string;
+  primary: boolean;
+  /** The card holder is a shift supervisor: the controls are shown. */
+  may_act: boolean;
+  fail_over_now: boolean;
+  /** The restored primary reports itself resynced (CORE-5 core_failback_ready). */
+  failback_ready: boolean;
+  failback: boolean;
+  failback_blocked: string | null;
+}
+
+/** C-7: GET /failover's body, or null if anything is missing or malformed. */
+export function parseFailover(text: string): FailoverState | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof v !== "object" || v === null) return null;
+  const f = v as Record<string, unknown>;
+  const bools = ["primary", "may_act", "fail_over_now", "failback_ready", "failback"];
+  if (typeof f.core !== "string" || typeof f.role !== "string") return null;
+  if (!bools.every((k) => typeof f[k] === "boolean")) return null;
+  if (f.failback_blocked !== null && typeof f.failback_blocked !== "string") return null;
+  return {
+    core: f.core, role: f.role, primary: f.primary as boolean, may_act: f.may_act as boolean,
+    fail_over_now: f.fail_over_now as boolean, failback_ready: f.failback_ready as boolean,
+    failback: f.failback as boolean, failback_blocked: f.failback_blocked as string | null,
+  };
+}
+
+/** C-7: the two controls' paths (POST, the console's header, no body). */
+export const FAILOVER_PATHS = { now: "/failover/now", failback: "/failover/failback" } as const;
+
+const REASONS: Record<string, string> = {
+  NOT_SUPERVISOR: "only a shift supervisor may do this",
+  NOT_ACTIVE: "this core is not the active core",
+  ALREADY_ON_PRIMARY: "traffic is already on the primary core",
+  PRIMARY_NOT_RESYNCED: "the primary core is not ready: its copy is not complete",
+  FAILBACK_IN_PROGRESS: "a failback is already under way",
+  HANDOVER_IN_PROGRESS: "a hand-over is already under way",
+  NO_OTHER_CORE: "the other core is not running",
+  NO_DECISION: "the core did not answer in time",
+};
+
+/** C-7: a reason code from the core in plain words, with the code itself. */
+export function reasonText(code: string): string {
+  return `${REASONS[code] ?? "refused by the core"} (${code})`;
+}
+
+/** C-7: what the panel shows for `s` (null: the state could not be read). */
+export function failoverView(s: FailoverState | null): {
+  status: string; failback: string; controls: boolean; nowEnabled: boolean; failbackEnabled: boolean;
+} {
+  if (!s) {
+    return {
+      status: "FAILOVER STATE UNAVAILABLE", failback: "", controls: false,
+      nowEnabled: false, failbackEnabled: false,
+    };
+  }
+  const status = `${s.core} · ${s.role} · ${s.primary ? "PRIMARY" : "SECONDARY"}`;
+  let failback: string;
+  if (s.failback_ready) failback = "FAILBACK READY · the primary core has resynced";
+  else if (s.failback_blocked) failback = `Failback not available: ${reasonText(s.failback_blocked)}`;
+  else failback = "Failback available";
+  return {
+    status, failback, controls: s.may_act,
+    nowEnabled: s.may_act && s.fail_over_now,
+    failbackEnabled: s.may_act && s.failback,
+  };
+}
+
+/** C-7: the line shown after one click, from the core's reply. */
+export function actionResult(httpStatus: number, body: string): string {
+  let r: Record<string, unknown> = {};
+  try {
+    const v: unknown = JSON.parse(body);
+    if (typeof v === "object" && v !== null) r = v as Record<string, unknown>;
+  } catch {
+    // Not the core's answer (e.g. refused before it): said below.
+  }
+  const what = r.action === "FAILBACK" ? "Failback" : "Fail over now";
+  if (httpStatus === 200 && r.decision === "ALLOW") {
+    return `Accepted: ${what}, by ${typeof r.by === "string" ? r.by : "you"}`;
+  }
+  if (r.decision === "DENY" && typeof r.reason === "string") {
+    return `Refused: ${reasonText(r.reason)}`;
+  }
+  return `Not done: the console's request was refused (HTTP ${httpStatus})`;
 }
 
 /**
@@ -679,6 +789,100 @@ function renderAlerts(panel: HTMLElement, alerts: Alerts | null, onAck: (id: num
   panel.hidden = rows.length === 0;
 }
 
+/** C-7: draws the failover panel. Text only; the buttons exist only for a shift supervisor. */
+function renderFailover(
+  el: HTMLElement, s: FailoverState | null, result: string, busy: boolean,
+  onAct: (path: string) => void,
+): void {
+  const v = failoverView(s);
+  const line = (cls: string, text: string) => {
+    const d = document.createElement("div");
+    d.className = cls;
+    d.textContent = text;
+    return d;
+  };
+  const rows: HTMLElement[] = [line("fo-title", "CORE FAILOVER"), line("fo-status", v.status)];
+  if (v.failback) rows.push(line(s?.failback_ready ? "fo-ready" : "fo-note", v.failback));
+  if (v.controls) {
+    const bar = document.createElement("div");
+    bar.className = "fo-controls";
+    const button = (text: string, path: string, enabled: boolean) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "fo-action";
+      b.textContent = text;
+      b.disabled = !enabled || busy;
+      b.addEventListener("click", () => onAct(path));
+      return b;
+    };
+    bar.append(
+      button("FAIL OVER NOW", FAILOVER_PATHS.now, v.nowEnabled),
+      button("APPROVE FAILBACK", FAILOVER_PATHS.failback, v.failbackEnabled),
+    );
+    rows.push(bar);
+  } else if (s) {
+    rows.push(line("fo-note", "Controls: shift supervisor only"));
+  }
+  if (result) rows.push(line(result.startsWith("Accepted") ? "fo-ok" : "fo-refused", result));
+  el.replaceChildren(...rows);
+  el.hidden = false;
+}
+
+/** C-7: polls the core's failover state and sends the two controls. Nothing is kept. */
+function bootFailover(el: HTMLElement): void {
+  let state: FailoverState | null = null;
+  let result = "";
+  let busy = false;
+  let shown = "";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const draw = () => {
+    const key = JSON.stringify([state, result, busy]);
+    if (key === shown) return;
+    shown = key;
+    renderFailover(el, state, result, busy, (path) => void act(path));
+  };
+  const poll = async () => {
+    clearTimeout(timer);
+    const abort = new AbortController();
+    const t = setTimeout(() => abort.abort(), 1_000);
+    try {
+      const r = await fetch("/failover", { cache: "no-store", signal: abort.signal });
+      // A console without failover controls (an edge's): no panel, no more polling.
+      if (r.status === 404) {
+        el.hidden = true;
+        return;
+      }
+      state = r.ok ? parseFailover(await r.text()) : null;
+    } catch {
+      state = null;
+    } finally {
+      clearTimeout(t);
+    }
+    draw();
+    timer = setTimeout(() => void poll(), FAILOVER_POLL_MS);
+  };
+  const act = async (path: string) => {
+    if (busy) return;
+    busy = true;
+    result = "Sent…";
+    draw();
+    try {
+      const r = await fetch(path, {
+        method: "POST", cache: "no-store", headers: { "X-Nexus-Ack": "1" },
+      });
+      result = actionResult(r.status, await r.text());
+    } catch {
+      result = "Not done: no answer from the core";
+    }
+    busy = false;
+    void poll();
+  };
+  void poll();
+}
+
+/** C-7: how often the failover panel reads the core's state. */
+export const FAILOVER_POLL_MS = 1_000;
+
 function boot(): void {
   const canvas = document.getElementById("scope");
   const clock = document.getElementById("clock");
@@ -802,6 +1006,8 @@ function boot(): void {
 
   void poll();
   requestAnimationFrame(render);
+  const fo = document.getElementById("failover");
+  if (fo) bootFailover(fo);
 }
 
 if (typeof document !== "undefined") boot();

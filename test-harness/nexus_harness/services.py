@@ -714,6 +714,17 @@ class ServicesTarget(Target):
         self._need_core_pair("'Fail over now' control")
         self._core(self.active_core).call("fail_over_now", principal=principal)
 
+    def core_console_port(self, core: str) -> int:
+        """C-7: the port of the console a core serves (start the pair with core_env=console_env)."""
+        self._need_core_pair("core console")
+        ch = self._core(core)
+        if "failover_console" not in self.capabilities(self.CORES[core][0]):
+            raise Unsupported(f"failover_console on {core}")
+        port = ch.call("failover_console")["port"]
+        if port is None:
+            raise Unsupported("core console (start the core pair with core_env=console_env)")
+        return int(port)
+
     def audit_log(self) -> list[dict[str, Any]]:
         """The cores' failover decisions (security.audit.v1); other audit records are WORM-1."""
         self._need_core_pair("WORM log export")

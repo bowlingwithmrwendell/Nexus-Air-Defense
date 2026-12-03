@@ -95,6 +95,10 @@ def test_tracks_arrive_at_10_hz_and_keep_coming_when_isolated(edge):
     track = first["tracks"][0]
     assert track["id"].startswith("EDGE-US-SW-04-T")
     assert {"e", "n", "ve_kt", "vn_kt", "age_ms", "alt_ft", "squawk", "stale"} <= set(track)
+    # C-4 (#375): what the declutter filters work on. The tracker has no classifier yet, so
+    # every track is UNKNOWN, which no filter can hide (Q3). Sources are the sensors ("sac/sic").
+    assert all(tr["class"] == "UNKNOWN" for tr in first["tracks"])
+    assert all(tr["sources"] and set(tr["sources"]) <= {"0/1", "0/2"} for tr in first["tracks"])
 
     t.cut_backhaul()
     deadline = time.monotonic() + 1.0

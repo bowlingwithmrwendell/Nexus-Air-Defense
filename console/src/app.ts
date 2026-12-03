@@ -38,7 +38,8 @@
 //   The node takes the name from the card and audits it. Since C-7, a console served from a
 //   core also has the two failover controls (below), shown only to a shift supervisor's card
 //   and checked again by the core. No other button, form or command exists: no control is
-//   offered without a verified session.
+//   offered without a verified session. (C-4's declutter buttons change only what this page
+//   draws; they send nothing and keep nothing.)
 //
 // C-3 (#215): tiered alerts, beside the scope.
 //
@@ -124,6 +125,10 @@ export interface Track {
   stale: boolean;
   /** R-6: the nearest airfield within 10 NM (its ICAO code or LID), or null. */
   near: string | null;
+  /** C-4: the track's classification; UNKNOWN from a node that does not say. */
+  class: Classification;
+  /** C-4: every sensor that has updated the track ("sac/sic"); empty from a node that does not say. */
+  sources: string[];
 }
 
 /** R-6: one airfield on the map layer, east/north of the node in NM. */
@@ -275,9 +280,16 @@ export function parseFrame(text: string): Frame | null {
     if (!strOrNull(r.squawk) || !strOrNull(r.callsign) || typeof r.stale !== "boolean") return null;
     const near = r.near === undefined ? null : r.near;
     if (!strOrNull(near)) return null;
+    // C-4: a node that does not say is UNKNOWN (never hidden); a value outside the four is
+    // refused with the frame, as anything else malformed is.
+    const cls = r.class === undefined ? "UNKNOWN" : r.class;
+    if (typeof cls !== "string" || !(CLASSES as readonly string[]).includes(cls)) return null;
+    const sources = r.sources === undefined ? [] : r.sources;
+    if (!Array.isArray(sources) || !sources.every((x) => typeof x === "string")) return null;
     tracks.push({
       id: r.id, e: r.e, n: r.n, ve_kt: r.ve_kt, vn_kt: r.vn_kt, age_ms: r.age_ms,
       alt_ft: r.alt_ft, squawk: r.squawk, callsign: r.callsign, stale: r.stale, near,
+      class: cls as Classification, sources: [...(sources as string[])],
     });
   }
   const airfields: Airfield[] = [];
@@ -817,6 +829,329 @@ export function drawTracks(
   return drawn;
 }
 
+// ─── C-4 (#375): declutter filters ──────────────────────────────────────────────────────────
+//
+//   ┌ DECLUTTER ▾ ───────────────────┐        ┏━ FILTERS ON: 37 tracks hidden · 4 alert lines hidden ━┓
+//   │ Classification  FRIENDLY HIDDEN│        ┃ Hiding: FRIENDLY · below 10,000 ft · ADVISORY          ┃
+//   │                 NEUTRAL  shown │        ┃ Always shown: HOSTILE and UNKNOWN tracks, WARNING and  ┃
+//   │                 HOSTILE  always│        ┃ P1 alerts                      [ CLEAR ALL FILTERS ]   ┃
+//   │ Altitude band   below 10,000 ft│        ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+//   │ Sensor source   0/1  0/2       │         (top centre of the scope, inverted caution colours)
+//   │ Alert tier      ADVISORY CAUTION│
+//   └────────────────────────────────┘
+//
+// Rules (ADR-020):
+// - Q3 (Product Owner, 2026-12-02): a filter can never hide a HOSTILE or UNKNOWN track, or a
+//   Warning (Critical) or P1 alert. The check runs before the filter is read, and the filter is
+//   cleaned of anything else first, so a tampered filter can still hide nothing protected.
+// - Per operator, page memory only: the filters belong to the card the node names in GET /session
+//   (C-5). They are dropped when the card changes, when a signed-in session ends (sign-out,
+//   expiry, islanding), when the node has not answered for 1 s, and on reload. Nothing is
+//   written anywhere, and no request is added.
+// - While any filter is on, a banner over the scope says so and counts what is hidden.
+
+/** The four classifications a track can carry (telemetry.track.v2). */
+export const CLASSES = Object.freeze(["FRIENDLY", "NEUTRAL", "UNKNOWN", "HOSTILE"] as const);
+export type Classification = (typeof CLASSES)[number];
+/** Q3: the only classifications a filter may hide. Everything else, known or not, stays. */
+export const HIDEABLE_CLASSES: readonly string[] = Object.freeze(["FRIENDLY", "NEUTRAL"]);
+/** Q3: the only alert tiers a filter may hide (and never a P1 line). */
+export const HIDEABLE_TIERS: readonly string[] = Object.freeze(["ADVISORY", "CAUTION"]);
+/** Altitude bands: below 10,000 ft; 10,000 ft to below FL180; FL180 and above; no altitude. */
+export const BANDS = Object.freeze(["LOW", "MEDIUM", "HIGH", "NO_ALT"] as const);
+export type Band = (typeof BANDS)[number];
+export const BAND_MEDIUM_FT = 10_000;
+export const BAND_HIGH_FT = 18_000;
+const BAND_TEXT: Record<Band, string> = {
+  LOW: "below 10,000 ft", MEDIUM: "10,000 ft to FL180", HIGH: "FL180 and above", NO_ALT: "no altitude",
+};
+const SENSOR = /^[0-9]{1,3}\/[0-9]{1,3}$/;
+
+/** C-4: which band a track's altitude is in. */
+export function altitudeBand(altFt: number | null): Band {
+  if (altFt === null || !Number.isFinite(altFt)) return "NO_ALT";
+  if (altFt < BAND_MEDIUM_FT) return "LOW";
+  if (altFt < BAND_HIGH_FT) return "MEDIUM";
+  return "HIGH";
+}
+
+/** C-4: what one operator has chosen to hide. Each list holds values to hide. */
+export interface Filters {
+  classes: string[];
+  bands: string[];
+  sources: string[];
+  tiers: string[];
+}
+export const NO_FILTERS: Filters = Object.freeze({
+  classes: Object.freeze([]), bands: Object.freeze([]), sources: Object.freeze([]), tiers: Object.freeze([]),
+}) as unknown as Filters;
+export type FilterGroup = keyof Filters;
+
+/** C-4: a filter as the rules allow it, whatever it was given. Only hideable values survive;
+ *  anything odd (not a list, not text, a getter that throws) counts as no filter at all. */
+export function cleanFilters(v: unknown): Filters {
+  try {
+    if (typeof v !== "object" || v === null) return NO_FILTERS;
+    const own = (k: FilterGroup, ok: (x: string) => boolean): string[] => {
+      if (!Object.prototype.hasOwnProperty.call(v, k)) return [];
+      const list: unknown = (v as Record<string, unknown>)[k];
+      if (!Array.isArray(list)) return [];
+      const out = new Set<string>();
+      for (let i = 0; i < list.length && i < 64; i++) {
+        const x: unknown = list[i];
+        if (typeof x === "string" && ok(x)) out.add(x);
+      }
+      return [...out].sort();
+    };
+    return {
+      classes: own("classes", (x) => HIDEABLE_CLASSES.includes(x)),
+      bands: own("bands", (x) => (BANDS as readonly string[]).includes(x)),
+      sources: own("sources", (x) => SENSOR.test(x)),
+      tiers: own("tiers", (x) => HIDEABLE_TIERS.includes(x)),
+    };
+  } catch {
+    return NO_FILTERS;
+  }
+}
+
+/** C-4: is any filter on? */
+export function filtersOn(v: unknown): boolean {
+  const f = cleanFilters(v);
+  return f.classes.length + f.bands.length + f.sources.length + f.tiers.length > 0;
+}
+
+/** Q3: a track no filter may hide: anything but FRIENDLY or NEUTRAL. Written out, not looked
+ *  up, so nothing the page holds at run time can widen it. */
+export function trackProtected(t: Track): boolean {
+  const c: unknown = t.class;
+  return !(c === "FRIENDLY" || c === "NEUTRAL");
+}
+
+/** Q3: an alert line no filter may hide: a Warning (Critical), anything not Advisory or
+ *  Caution, and any P1. */
+export function alertProtected(a: AlertLine): boolean {
+  const t: unknown = a.tier;
+  return !(t === "ADVISORY" || t === "CAUTION") || a.priority === "P1";
+}
+
+/** C-4: is this track hidden? Protected tracks are decided before the filter is read. A track
+ *  seen by several sensors is hidden by the source filter only when every one is hidden. */
+export function trackHidden(t: Track, filter: unknown): boolean {
+  if (trackProtected(t)) return false;
+  const f = cleanFilters(filter);
+  if (f.classes.includes(t.class)) return true;
+  if (f.bands.includes(altitudeBand(t.alt_ft))) return true;
+  return t.sources.length > 0 && t.sources.every((x) => f.sources.includes(x));
+}
+
+/** C-4: is this alert line hidden? Protected lines are decided before the filter is read. */
+export function alertHidden(a: AlertLine, filter: unknown): boolean {
+  if (alertProtected(a)) return false;
+  return cleanFilters(filter).tiers.includes(a.tier);
+}
+
+/** C-4: the picture after the operator's filters, and how much they hide. */
+export function declutter(
+  tracks: Track[], lines: AlertLine[], filter: unknown,
+): { tracks: Track[]; lines: AlertLine[]; hiddenTracks: number; hiddenLines: number } {
+  const f = cleanFilters(filter);
+  const shownTracks = tracks.filter((t) => !trackHidden(t, f));
+  const shownLines = lines.filter((a) => !alertHidden(a, f));
+  return {
+    tracks: shownTracks, lines: shownLines,
+    hiddenTracks: tracks.length - shownTracks.length, hiddenLines: lines.length - shownLines.length,
+  };
+}
+
+/** C-4: one value's words on the panel and the banner. */
+export function filterValueText(group: FilterGroup, value: string): string {
+  if (group === "bands") return BAND_TEXT[value as Band] ?? value;
+  if (group === "sources") return `sensor ${value}`;
+  return value;
+}
+
+/** C-4: the banner while any filter is on (null when none is): what is hidden, and how much. */
+export function filterBanner(
+  filter: unknown, hiddenTracks: number, hiddenLines: number,
+): { text: string; detail: string } | null {
+  const f = cleanFilters(filter);
+  if (!filtersOn(f)) return null;
+  const n = (k: number, one: string, many: string) => `${k} ${k === 1 ? one : many} hidden`;
+  const what = (["classes", "bands", "sources", "tiers"] as FilterGroup[])
+    .flatMap((g) => f[g].map((v) => filterValueText(g, v)));
+  return {
+    text: `FILTERS ON: ${n(hiddenTracks, "track", "tracks")} · ${n(hiddenLines, "alert line", "alert lines")}`,
+    detail: `Hiding: ${what.join(" · ")}. Always shown: HOSTILE and UNKNOWN tracks, WARNING and P1 alerts.`,
+  };
+}
+
+/** C-4: one value switched between shown and hidden; the result is cleaned. */
+export function toggleFilter(filter: unknown, group: FilterGroup, value: string): Filters {
+  const f = cleanFilters(filter);
+  const list = f[group].includes(value) ? f[group].filter((x) => x !== value) : [...f[group], value];
+  return cleanFilters({ ...f, [group]: list });
+}
+
+/** C-4: whose filters these are (the card the node names), and whether that card was signed in. */
+export interface FilterHolder {
+  owner: string | null;
+  signedIn: boolean;
+  filters: Filters;
+}
+export const NO_HOLDER: FilterHolder = Object.freeze({ owner: null, signedIn: false, filters: NO_FILTERS });
+
+/** C-4: the filters after the node's latest session answer. They are dropped (everything shown)
+ *  when the answer is missing or older than {@link SESSION_STALE_MS}, when the card changes, and
+ *  when a signed-in session ends: sign-out, expiry, islanding, anything. Never kept past that. */
+export function holdFilters(prev: FilterHolder, s: Session | null, ageMs: number): FilterHolder {
+  if (s === null || !(ageMs >= 0 && ageMs < SESSION_STALE_MS)) return NO_HOLDER;
+  const signedIn = s.state === "CONTROL" && (s.reason === "SIGNED_IN" || s.reason === "COSIGN_GRANT");
+  if (s.card !== prev.owner || (prev.signedIn && !signedIn)) {
+    return { owner: s.card, signedIn, filters: NO_FILTERS };
+  }
+  return { owner: s.card, signedIn, filters: cleanFilters(prev.filters) };
+}
+
+/** C-4: the sensors offered in the source filter: those the feeds report and the tracks name. */
+export function sourceChoices(frame: Frame | null): string[] {
+  const all = new Set<string>();
+  for (const f of frame?.feeds ?? []) if (SENSOR.test(f.sensor)) all.add(f.sensor);
+  for (const t of frame?.tracks ?? []) for (const x of t.sources) if (SENSOR.test(x)) all.add(x);
+  return [...all].sort();
+}
+
+/** C-4: the filter panel. Text only; every button made here (the page has no form). */
+function renderDeclutter(
+  el: HTMLElement, holder: FilterHolder, choices: string[], open: boolean,
+  onToggle: (g: FilterGroup, v: string) => void, onOpen: () => void, onClear: () => void,
+): void {
+  const on = filtersOn(holder.filters);
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "dc-head";
+  head.textContent = `DECLUTTER ${on ? "· FILTERS ON " : ""}${open ? "▾" : "▸"}`;
+  head.setAttribute("aria-expanded", String(open));
+  head.addEventListener("click", onOpen);
+  const parts: HTMLElement[] = [head];
+  if (open && holder.owner === null) {
+    const p = document.createElement("div");
+    p.className = "dc-note";
+    p.textContent = "Filters are off: the node has not said whose card this is. Everything is shown.";
+    parts.push(p);
+  } else if (open) {
+    const groups: [FilterGroup, string, string[], readonly string[]][] = [
+      ["classes", "Classification", [...CLASSES], HIDEABLE_CLASSES],
+      ["bands", "Altitude band", [...BANDS], BANDS],
+      ["sources", "Sensor source", choices, choices],
+      ["tiers", "Alert tier", ["ADVISORY", "CAUTION", "WARNING"], HIDEABLE_TIERS],
+    ];
+    for (const [g, title, values, hideable] of groups) {
+      const row = document.createElement("div");
+      row.className = "dc-group";
+      const t = document.createElement("div");
+      t.className = "dc-title";
+      t.textContent = title;
+      row.append(t);
+      if (values.length === 0) {
+        const none = document.createElement("span");
+        none.className = "dc-note";
+        none.textContent = "no sensors reported yet";
+        row.append(none);
+      }
+      for (const v of values) {
+        const b = document.createElement("button");
+        b.type = "button";
+        const hidden = holder.filters[g].includes(v);
+        const may = hideable.includes(v);
+        b.className = `dc-value${hidden ? " hidden" : ""}${may ? "" : " always"}`;
+        b.textContent = `${filterValueText(g, v)} · ${may ? (hidden ? "HIDDEN" : "shown") : "always shown"}`;
+        b.setAttribute("aria-pressed", String(hidden));
+        b.disabled = !may;
+        if (may) b.addEventListener("click", () => onToggle(g, v));
+        row.append(b);
+      }
+      parts.push(row);
+    }
+    const note = document.createElement("div");
+    note.className = "dc-note";
+    note.textContent = `Filters for ${holder.owner}: kept only in this page, dropped at sign-out.`;
+    parts.push(note);
+    if (on) {
+      const c = document.createElement("button");
+      c.type = "button";
+      c.className = "dc-clear";
+      c.textContent = "CLEAR ALL FILTERS";
+      c.addEventListener("click", onClear);
+      parts.push(c);
+    }
+  }
+  el.replaceChildren(...parts);
+  el.hidden = false;
+}
+
+/** C-4: the "filters on" banner over the scope, with one button to clear every filter. */
+function renderFilterBanner(
+  el: HTMLElement, b: ReturnType<typeof filterBanner>, onClear: () => void,
+): void {
+  if (b === null) {
+    el.replaceChildren();
+    el.hidden = true;
+    return;
+  }
+  const text = document.createElement("div");
+  text.className = "fb-text";
+  text.textContent = b.text;
+  const detail = document.createElement("div");
+  detail.className = "fb-detail";
+  detail.textContent = b.detail;
+  const clear = document.createElement("button");
+  clear.type = "button";
+  clear.className = "fb-clear";
+  clear.textContent = "CLEAR ALL FILTERS";
+  clear.addEventListener("click", onClear);
+  el.replaceChildren(text, detail, clear);
+  el.hidden = false;
+}
+
+/** C-4: the filters for one page. Memory only; `apply` is called on every redraw. */
+function bootDeclutter(panel: HTMLElement | null, bannerEl: HTMLElement | null): {
+  apply(s: Session | null, sessionAgeMs: number, frame: Frame | null): ReturnType<typeof declutter>;
+} {
+  let holder: FilterHolder = NO_HOLDER;
+  let open = false;
+  let shownPanel = "";
+  let shownBanner = "";
+  const set = (f: Filters) => {
+    if (holder.owner !== null) holder = { ...holder, filters: cleanFilters(f) };
+  };
+  return {
+    apply(s, sessionAgeMs, frame) {
+      holder = holdFilters(holder, s, sessionAgeMs);
+      const out = declutter(frame?.tracks ?? [], frame?.alerts?.lines ?? [], holder.filters);
+      if (panel) {
+        const choices = sourceChoices(frame);
+        const key = JSON.stringify([holder, choices, open]);
+        if (key !== shownPanel) {
+          shownPanel = key;
+          renderDeclutter(panel, holder, choices, open,
+            (g, v) => set(toggleFilter(holder.filters, g, v)),
+            () => { open = !open; },
+            () => set(NO_FILTERS));
+        }
+      }
+      if (bannerEl) {
+        const b = filterBanner(holder.filters, out.hiddenTracks, out.hiddenLines);
+        const key = JSON.stringify(b);
+        if (key !== shownBanner) {
+          shownBanner = key;
+          renderFilterBanner(bannerEl, b, () => set(NO_FILTERS));
+        }
+      }
+      return out;
+    },
+  };
+}
+
 function theme(): Theme {
   const css = getComputedStyle(document.documentElement);
   const v = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback;
@@ -1141,6 +1476,8 @@ function boot(): void {
   let lastAttempt: Attempt | null = null;
   let signingIn = false;
   let shownSignIn = "";
+  // C-4: this operator's declutter filters (memory only; see bootDeclutter).
+  const filters = bootDeclutter(document.getElementById("declutter"), document.getElementById("filters-on"));
   const pollSession = async () => {
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), 1_000);
@@ -1218,11 +1555,13 @@ function boot(): void {
     const soundText = beeper.on ? "SOUND ON" : "SOUND OFF · click to enable";
     if (sound.textContent !== soundText) sound.textContent = soundText;
     sound.className = beeper.on ? "sound" : "sound off";
-    const lines = frame?.alerts?.lines ?? [];
+    // C-4: what the operator's filters leave on screen (never a protected track or alert).
+    const view = filters.apply(session, now - sessionAt, frame);
+    const lines = view.lines;
     const key = JSON.stringify(lines);
     if (key !== shown) {
       shown = key;
-      renderAlerts(panel, frame?.alerts ?? null, (id) => void ack(id));
+      renderAlerts(panel, frame?.alerts ? { ...frame.alerts, lines } : null, (id) => void ack(id));
     }
     const due = soundDue(lines, heard, now, lastWarn);
     if (due !== null) {
@@ -1237,7 +1576,7 @@ function boot(): void {
       const ppn = pixelsPerNm(w, h, RANGE_NM);
       // R-6: airfields under the tracks, in the dim text colour so tracks stay on top.
       drawAirfields(g, frame.airfields, w / 2, h / 2, ppn, colors.stale);
-      drawTracks(g, frame.tracks, w / 2, h / 2, ppn, feedAge, feedAge, colors, frame.mode === "TRAINING");
+      drawTracks(g, view.tracks, w / 2, h / 2, ppn, feedAge, feedAge, colors, frame.mode === "TRAINING");
     }
     redraws.tick(now);
     clock.textContent = utcClock(new Date());

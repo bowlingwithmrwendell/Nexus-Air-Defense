@@ -39,6 +39,17 @@ C-5 (#376): card sign-in and session state. The banner always ends in **CONTROL*
  cut off from the core: VIEW ONLY, sign-in refused (no cached logins); link back: sign in again
 ```
 
+C-4 (#375): declutter filters (ADR-020). Page memory only, no request added.
+
+```text
+ DECLUTTER ▸ (left)   hide by classification, altitude band, sensor source, alert tier
+   never hidden (Q3): HOSTILE and UNKNOWN tracks, WARNING and P1 alerts, even if tampered with
+   the filters belong to the card GET /session names; dropped at sign-out, card change,
+   a lost session answer (1 s) and reload
+ ┃ FILTERS ON: 37 tracks hidden · 4 alert lines hidden ┃  top of the scope, while any filter is on
+ ┃ Hiding: FRIENDLY · below 10,000 ft · ADVISORY ...    ┃  [ CLEAR ALL FILTERS ]
+```
+
 | Folder | What |
 |---|---|
 | `src/` | `app.ts` (the scope), `index.html`, `theme.css` |

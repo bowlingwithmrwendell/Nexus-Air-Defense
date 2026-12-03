@@ -2656,6 +2656,11 @@ mod link {
                     "alt_ft": t.altitude_baro_ft.or(t.altitude_geo_ft),
                     "squawk": t.squawk, "callsign": t.callsign,
                     "stale": t.stale,
+                    // C-4: what the console's declutter filters work on. The classification
+                    // is the track message's own; the sources are every sensor that has
+                    // updated the track ("sac/sic", as the feed-health header names them).
+                    "class": t.classification(),
+                    "sources": t.sources.keys().map(|k| k.to_string()).collect::<Vec<_>>(),
                 })
             })
             .collect();

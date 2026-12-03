@@ -166,6 +166,13 @@ impl Track {
     pub fn maneuvering(&self) -> bool {
         self.mode[1] > self.mode[0]
     }
+
+    /// The track's classification (telemetry.track.v2 `classification`). The tracker has no
+    /// classifier yet, so every track is UNKNOWN: unknown is never presented as safe. The track
+    /// message and the console's picture (C-4) both read it from here.
+    pub fn classification(&self) -> &'static str {
+        "UNKNOWN"
+    }
 }
 
 /// What happened to a measurement.
@@ -787,7 +794,7 @@ impl Tracker {
             "timestamp_utc": timestamp_utc,
             "edge_node_id": self.edge_node_id,
             "track_id": format!("{}-T{:05}", self.edge_node_id, t.id),
-            "classification": "UNKNOWN",
+            "classification": t.classification(),
             "iff_squawk": t.squawk,
             "kinematics": {
                 "latitude_deg": lat,

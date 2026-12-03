@@ -4,6 +4,10 @@
 use std::process::ExitCode;
 
 mod intake;
+// C-7: the failover panel and controls, served from the core (harness builds until the core
+// runs as a service with its failover node).
+#[cfg(feature = "harness")]
+mod console;
 
 fn main() -> ExitCode {
     let harness = std::env::args().skip(1).any(|a| a == "--harness");
@@ -54,7 +58,9 @@ fn run_harness() -> ExitCode {
         /// PM-6: every gate evaluation, logged (G-5).
         predictions: Vec<Value>,
         /// CORE-3: this core's failover node (two cores over the state store, ADR-017).
-        failover: Option<nexus_core_state::node::Node>,
+        failover: Option<std::sync::Arc<nexus_core_state::node::Node>>,
+        /// C-7: this core's console port, when started with `NAD_CONSOLE_LISTEN`.
+        console_port: Option<u16>,
         core_id: String,
         written: u64,
     }
@@ -89,6 +95,7 @@ fn run_harness() -> ExitCode {
                 "core_failover",
                 "predictive_failover",
                 "controlled_failback",
+                "failover_console",
             ]
         }
         fn handle(&mut self, op: &str, req: &Value) -> Option<Result<Value, String>> {
@@ -228,7 +235,7 @@ fn run_harness() -> ExitCode {
                             .unwrap_or(nexus_core_state::node::FAILBACK_STABLE_MS),
                     };
                     self.core_id = cfg.core_id.clone();
-                    self.failover = Some(nexus_core_state::node::Node::start(
+                    let node = std::sync::Arc::new(nexus_core_state::node::Node::start(
                         cfg,
                         move || async move {
                             let addrs = urls
@@ -243,8 +250,15 @@ fn run_harness() -> ExitCode {
                                 .map_err(|e| e.to_string())
                         },
                     ));
-                    Ok(json!({}))
+                    // C-7: the console's failover panel, if this core serves a console.
+                    let console = crate::console::start(node.clone());
+                    self.failover = Some(node);
+                    console.map(|port| {
+                        self.console_port = port;
+                        json!({})
+                    })
                 }
+                "failover_console" => Ok(json!({"port": self.console_port})),
                 "failover_status" => match &self.failover {
                     Some(n) => Ok(
                         json!({"role": n.role().map(|r| r.as_str()), "ready": n.ready(),

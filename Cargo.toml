@@ -13,6 +13,7 @@ members = [
     "crates/posture",
     "crates/revocation",
     "crates/signin",
+    "crates/cert-renewal",
     "crates/test-pki",
     "crates/containment",
     "crates/aero-reference",

@@ -64,9 +64,9 @@ tests/                       one file per plan section; test_zz_plan_status.py k
 | 4.2 N+1 failover | 8 of 8 | — |
 | 4.3 Core failover | 7 of 8 | TC-4.3-06 manual |
 | 4.4 Breach containment | 8 of 9 | TC-4.4-06 manual |
-| Gap analysis | 9 of 16 | G-02, G-03, G-05, G-06, G-15; G-13 and G-16 manual |
+| Gap analysis | 10 of 16 | G-02, G-03, G-06, G-15; G-13 and G-16 manual |
 | Scalability 3.4 | 3 of 8 | S-03, S-04, S-05, S-06; S-07 manual |
-| **Total** | **44 of 59** | 11 to build, 5 manual |
+| **Total** | **45 of 59** | 10 to build, 5 manual |
 
 Against the simulator: **59 plan and harness checks pass, with 0 expected failures**. The 15 cases not yet automated or manual-only are listed as skips with the reason. `test_zz_plan_status.py` fails if the catalog stops matching the plan's 59 cases and 33/21/5 split.
 
@@ -88,7 +88,7 @@ Staging does not exist yet, so the tests run against `nexus_harness/sim`, a mode
 Next steps:
 
 1. **Staging hooks** — fill in `config/staging.yaml` and the site hooks (HSM fault, core outage, predictor override, consensus node stop, commit latency, telemetry sequence audit) as staging comes up.
-2. **Remaining gap and capacity cases** — G-02 staged rollout, G-03 clock drift, G-05 CA expiry, G-06 spoofed tracks, G-15 alert storm, S-03 to S-06.
+2. **Remaining gap and capacity cases** — G-02 staged rollout, G-03 clock drift, G-06 spoofed tracks, G-15 alert storm, S-03 to S-06.
 3. **Hybrid sign-off** — a short form that turns "awaiting tester sign-off" into passed or failed in the evidence file.
 
 TBD cases (S-03 to S-05 today) record observed behavior and report `xfail` until the team decides the intended behavior; they never count as passed.

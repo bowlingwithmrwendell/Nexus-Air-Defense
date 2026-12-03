@@ -249,6 +249,9 @@ class ServicesTarget(Target):
         self._vip_dir: str | None = None
         self._bmc: _Bmc | None = None
         self._attest_fault: dict[str, bool] = {}
+        # RH-1: set by a test that has started the site's neighbours; then losing both hosts
+        # is a scenario this target can run (4.5), not a gap.
+        self.neighbours_up = False
         if keystore or cluster:
             missing = [k for k in KEYSTORE_ENV if not os.environ.get(k)]
             if missing:
@@ -904,7 +907,7 @@ class ServicesTarget(Target):
     def power_off(self, node: str) -> None:
         """Hard power loss: the host's process is killed outright, mid-whatever (4.2, TC-4.2-04)."""
         ch = self._node(node)
-        if len(self._alive()) == 1:
+        if len(self._alive()) == 1 and not self.neighbours_up:
             raise Unsupported("losing both edge hosts: the services target has no neighbor site (DD-04, 4.5)")
         self._pull_events()
         ch.proc.kill()

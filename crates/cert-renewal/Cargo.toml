@@ -1,0 +1,27 @@
+[package]
+name = "nexus-cert-renewal"
+description = "Certificate renewal when the CA is down or many certificates expire together (HZ-2, #380; FR-3.2, TC-G-05): early renewal spread over a window, retries with capped, jittered backoff, alerts that escalate, and nothing loosened: every certificate is still checked by the one card check."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+x509-parser.workspace = true
+# HZ-2: the renewed certificate is checked with the core's own card check before it is used
+# (one vetted path, R-2). Nothing here can make that check accept more.
+nexus-signin = { path = "../signin" }
+# Jitter for the retry backoff, from the operating system (already in the tree, A-1a).
+getrandom = "0.3"
+
+[dev-dependencies]
+nexus-test-pki.workspace = true
+# Test cards come from the throwaway test CA (E-1), which only a test build accepts.
+nexus-security = { workspace = true, features = ["test-ca"] }
+
+[[bin]]
+# A fault drill on a virtual clock with a simulated CA (TC-G-05 in the services harness).
+# It reads a scenario as JSON on stdin and prints events. No certificate, key or network.
+name = "nexus-renewal-drill"
+path = "src/bin/renewal_drill.rs"

@@ -41,6 +41,9 @@ pub const ENVELOPE: &str = "nad.track-envelope.v1";
 /// and one AES-GCM in the key store (Product Owner, 2026-11-29: "batch per update"). At 10
 /// edges × 10 Hz that is 100 key-store operations a second at the core, not 75,000.
 pub const BATCH_ENVELOPE: &str = "nad.track-batch.v1";
+/// CORE-6: between track updates an edge sends an empty sealed batch this often, so the core
+/// can tell a quiet sky from a lost site (`nexus_core_state::coverage`).
+pub const PRESENCE_EVERY_MS: u64 = 250;
 /// The message schema inside the envelope.
 pub const MESSAGE_SCHEMA: &str = "telemetry.track.v2";
 /// Bus subject for an edge's tracks: `nad.track.<edge id>`.

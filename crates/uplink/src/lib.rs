@@ -273,6 +273,8 @@ struct Shared {
     lags: Vec<u64>,
     over_since: Option<u64>,
     refused_by: BTreeMap<&'static str, u64>,
+    /// CORE-6: when each edge's last envelope (track batch or presence) was accepted.
+    last_seen: BTreeMap<String, u64>,
 }
 
 fn epoch_ms() -> u64 {
@@ -401,6 +403,11 @@ impl Intake {
                                 Ok(ts) => {
                                     sh.counts.accepted += 1;
                                     sh.counts.tracks += ts.len() as u64;
+                                    // Only an envelope that passed every check counts: the
+                                    // subject was checked against its edge (EdgeMismatch).
+                                    if let Some(edge) = subject.strip_prefix("nad.track.") {
+                                        sh.last_seen.insert(edge.to_string(), now);
+                                    }
                                 }
                                 Err(why) => {
                                     sh.counts.refused += 1;
@@ -483,6 +490,13 @@ impl Intake {
             queued,
             threads,
         })
+    }
+
+    /// CORE-6: each edge and when its last accepted envelope (tracks or presence) was opened,
+    /// in ms since the epoch. Refused envelopes never count.
+    pub fn last_seen(&self) -> BTreeMap<String, u64> {
+        let sh = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        sh.last_seen.clone()
     }
 
     /// Counts so far, with the lag of what was opened since the last call.

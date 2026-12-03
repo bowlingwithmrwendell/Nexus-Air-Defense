@@ -52,6 +52,10 @@ mod alerts;
 #[cfg(feature = "harness")]
 mod udp;
 
+/// HZ-1: the edge clock checked against the core's time (2 s drift alarm).
+#[cfg(feature = "harness")]
+mod clock;
+
 /// RH-1: a lost site's sensors re-home to the first reachable signed neighbour.
 #[cfg(feature = "harness")]
 mod rehome;
@@ -654,6 +658,7 @@ impl nexus_harness_control::Service for Svc {
             "live_feed",
             "feed_health",
             "node_mode",
+            "clock_watch",
             "rehome",
         ]
     }
@@ -907,6 +912,10 @@ impl nexus_harness_control::Service for Svc {
             );
         }
         let mut s = self.shared.lock().unwrap();
+        // HZ-1: the clock check, and the harness's clock step (stands in for `date -s`).
+        if let Some(r) = clock::handle(&mut s, op, req) {
+            return Some(r);
+        }
         Some(match op {
             // Every sign-in decision is logged, this one included (A-9).
             "login_gate" => login_gate(req).map(|r| {
@@ -1459,6 +1468,8 @@ mod link {
         pub replicate: Option<std::sync::mpsc::SyncSender<nexus_standby::Op>>,
         /// N-9: the overload rule's state (see [`overload_check`]).
         pub overload: Overload,
+        /// HZ-1: the clock check against the core's time.
+        pub clock: crate::clock::State,
     }
 
     /// N-9 (TC-S-05): the edge's stated overload rule.
@@ -1639,6 +1650,7 @@ mod link {
                 replica: false,
                 replicate: None,
                 overload: Overload::default(),
+                clock: Default::default(),
             };
             // The edge starts holding the core's current list, as it would in the field.
             push_revocations(&mut s, 0, false);
@@ -1890,7 +1902,8 @@ mod link {
 
     /// A UUID version 7 (time-ordered) for a message's event_id.
     pub fn uuid_v7() -> String {
-        let ms = SystemTime::now()
+        // HZ-1: the edge's wall clock (it can be wrong; order never comes from it).
+        let ms = crate::clock::wall_now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
@@ -1912,7 +1925,7 @@ mod link {
 
     /// The current UTC time as RFC 3339 with milliseconds, e.g. 2026-11-26T00:00:07.123Z.
     pub fn utc_now() -> String {
-        let d = SystemTime::now()
+        let d = crate::clock::wall_now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default();
         let (secs, ms) = (d.as_secs() as i64, d.subsec_millis());
@@ -2624,6 +2637,7 @@ mod link {
             }
             health_tick(&mut s, now_ms);
             overload_tick(&mut s, now_ms);
+            crate::clock::tick(&mut s, now_ms);
             forward_alerts(&mut s);
             let sample = (!s.probe_paused).then_some(s.link);
             let changed = s.monitor.tick(now_ms, sample);

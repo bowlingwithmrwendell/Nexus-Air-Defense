@@ -21,6 +21,12 @@ islanding:                      # Section 4.1
   rejoin_stable_ms: 10000       # ... for 10 s
   buffer_hours: 72
 
+clock:                          # Section 4.1, TC-G-03 (HZ-1): the edge clock against the core's time
+  drift_alarm_ms: 2000          # |offset| >= 2 s raises a Warning
+  check_every_ms: 1000          # checked every second (hold-over on the monotonic clock while isolated)
+  clear_after_ms: 10000         # clears after 10 s without a problem
+  core_silent_ms: 10000         # connected but no core time for 10 s: CLOCK_UNVERIFIED (fail safe)
+
 access:                         # Design Principle: Strict Access by Default; DD-01
   cached_logins_allowed: false  # no login is ever accepted from cached credentials
   readonly_on_island_ms_max: 100      # every session read-only within <= 100 ms of islanding

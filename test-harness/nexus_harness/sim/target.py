@@ -119,3 +119,8 @@ class SimTarget(Target):
     # storage / alerting
     def fill_disk(self, used_pct: float) -> None: self.sim.fill_disk(used_pct)
     def stop_alert_service(self) -> None: self.sim.alert_service_up = False
+
+    # ---- edge clock (TC-G-03)
+    def stop_time_sync(self) -> None: self.sim.stop_time_sync()
+    def drift_clock(self, ms: int) -> None: self.sim.drift_clock(ms)
+    def clock_status(self) -> dict[str, Any]: return self.sim.clock_status()

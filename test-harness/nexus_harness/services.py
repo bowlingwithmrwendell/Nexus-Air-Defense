@@ -1018,6 +1018,24 @@ class ServicesTarget(Target):
     def set_latency(self, ms: int) -> None:
         self._need("nexus-edge", "backhaul_faults").call("set_latency", ms=float(ms))
 
+    # ---- edge clock (HZ-1, TC-G-03): checked against the core's time ----------------------
+    # The services edge runs no PTP/NTP daemon: its reference is the core's time, so there is
+    # nothing to stop here. On staging `stop_time_sync` stops ptp4l/phc2sys/chronyd.
+    def stop_time_sync(self) -> None:
+        self._need("nexus-edge", "clock_watch")
+
+    def drift_clock(self, ms: int) -> None:
+        """Steps the edge's wall clock by `ms` (either way), as `date -s` does on staging."""
+        self._need("nexus-edge", "clock_watch").call("clock_step", ms=int(ms))
+        self._pull_events()
+
+    def clock_status(self) -> dict:
+        return self._need("nexus-edge", "clock_watch").call("clock_status")
+
+    def hold_core_time(self, held: bool = True) -> None:
+        """The core's time messages stop reaching the edge (the clock source goes silent)."""
+        self._need("nexus-edge", "clock_watch").call("core_time_hold", held=held)
+
     # ---- edge sessions (A-3): sign-in, session mode and control at the edge --------------
     # The harness signs in through a throwaway stand-in for the core's token key, built into
     # harness builds only. The edge checks every token exactly as it checks a real core's.

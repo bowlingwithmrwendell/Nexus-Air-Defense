@@ -967,6 +967,7 @@ dependencies = [
  "nexus-link-monitor",
  "nexus-node-health",
  "nexus-node-mode",
+ "nexus-rehome",
  "nexus-revocation",
  "nexus-ring-buffer",
  "nexus-schemas",
@@ -1103,6 +1104,17 @@ dependencies = [
  "p256",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "nexus-rehome"
+version = "0.1.0"
+dependencies = [
+ "nexus-node-mode",
+ "nexus-standby",
+ "p256",
+ "ring",
+ "serde_json",
 ]
 
 [[package]]

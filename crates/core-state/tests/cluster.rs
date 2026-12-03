@@ -1331,7 +1331,8 @@ async fn a_failback_waits_for_the_primary_to_resync_then_hands_back_in_order() {
 
     // A's store server has been gone more than 5 s: B's degraded rule fires, and with no
     // other core running B stays active (CORE-5 fix). Waiting for it here keeps the rule
-    // from firing at a random later point (then it would hand over to A, which is running).
+    // from firing at a random later point (it would then hold with FAILBACK_NEEDS_APPROVAL,
+    // #415: before that fix it handed the lease to A, unapproved).
     let already = b_events
         .iter()
         .find(|e| e["kind"] == "core_handover_held")
@@ -1717,4 +1718,171 @@ async fn a_failback_the_primary_does_not_complete_aborts_and_the_active_core_car
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// #415 (CORE-5): the primary's whole site (core A and its store server) is cut and restored
+/// after `NAD_415_RESTORE_AFTER_MS` (default 5000). By default service is first moved to
+/// core B with "Fail over now" (the C-7 test's order: the primary is standing by when its
+/// site is cut); `NAD_415_START=a-active` cuts core A's site while A is active instead
+/// (TC-4.3-08's order). Whatever the delay, the lease may move back to the primary only
+/// through an approved failback: once core B has held the lease, core A never becomes
+/// active again in this test (nobody approves a failback here). Every core event of both
+/// cores is printed (`--nocapture`), with one summary line, `REPRO415 …`, for counting runs.
+///
+/// The default is the case that failed before the fix (3 of 7 runs): restored at 5 s, the
+/// store server is back but not yet current, so B's "store server lost > 5 s" rule fires
+/// some 20-470 ms later, when the restarted primary may already be heard: B handed it the
+/// lease, unapproved, with no stable period.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_primary_site_cut_and_restored_never_fails_back_without_approval() {
+    use nexus_core_state::failover::Role;
+    let Some(bin) = server_binary() else { return };
+    let delay_ms: u64 = std::env::var("NAD_415_RESTORE_AFTER_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5_000);
+    let mut c = Cluster::start(bin);
+    let _ = open(&c).await;
+    let origin = origin_now();
+    let mut a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    let b = start_node(&c, "CORE-B", "CORE-A", false, 1, origin);
+    wait_roles(&a, &b, Role::Active, Role::Standby, Duration::from_secs(20)).await;
+    for k in 0..20 {
+        a.write("track", "T1", &format!("pre{k:03}"), b"{}".to_vec())
+            .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while a.pending() > 0 {
+        assert!(Instant::now() < deadline, "A's writes not confirmed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let b_first = std::env::var("NAD_415_START").as_deref() != Ok("a-active");
+    if b_first {
+        // Wait until A has heard B (the hand-over needs another core running).
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        a.fail_over_now("sup.repro415");
+        wait_roles(&a, &b, Role::Standby, Role::Active, Duration::from_secs(20)).await;
+        // As the C-7 test: the primary's copy is complete and stable before its site goes.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !b.peer_resynced() {
+            assert!(
+                Instant::now() < deadline,
+                "A never ready after the hand-over"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let _ = a.drain_events();
+    let _ = b.drain_events();
+
+    // The site goes dark: core A and its store server at once.
+    let t_cut = b.now_ms();
+    a.stop();
+    drop(a);
+    c.down(0);
+    // (time, core, what): every event and every role either core reports.
+    let mut log: Vec<(u64, &str, String)> = Vec::new();
+    let mut b_role = b.role();
+    let mut a_role: Option<Role> = None;
+    let note_events = |log: &mut Vec<(u64, &str, String)>, core: &'static str, evs: Vec<Value>| {
+        for e in evs {
+            if e["kind"] == "write_rejected" || e["kind"] == "audit" {
+                continue;
+            }
+            log.push((e["t_ms"].as_u64().unwrap_or(0), core, e.to_string()));
+        }
+    };
+    let restore_at = Instant::now() + Duration::from_millis(delay_ms);
+    while Instant::now() < restore_at {
+        note_events(&mut log, "B", b.drain_events());
+        if b.role() != b_role {
+            b_role = b.role();
+            log.push((b.now_ms(), "B", format!("role {b_role:?}")));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // The site comes back: its store server, then its core (the primary, as configured).
+    c.up(0);
+    let t_restore = b.now_ms();
+    let a = start_node(&c, "CORE-A", "CORE-B", true, 0, origin);
+    log.push((t_restore, "A", "site restored; core A restarted".into()));
+    let until = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < until {
+        note_events(&mut log, "B", b.drain_events());
+        note_events(&mut log, "A", a.drain_events());
+        if b.role() != b_role {
+            b_role = b.role();
+            log.push((b.now_ms(), "B", format!("role {b_role:?}")));
+        }
+        if a.role() != a_role {
+            a_role = a.role();
+            log.push((a.now_ms(), "A", format!("role {a_role:?}")));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    log.sort_by_key(|(t, _, _)| *t);
+    let first = |core: &str, pat: &str| {
+        log.iter()
+            .find(|(_, c, w)| *c == core && w.contains(pat))
+            .map(|(t, _, _)| t.saturating_sub(t_cut))
+    };
+    let b_serving = first("B", "\"core_failover_complete\"");
+    let b_held = first("B", "\"core_writes_resumed\"");
+    // Started with B active: B held the lease before the cut.
+    let b_held = if b_first { Some(0) } else { b_held };
+    let b_degraded = first("B", "\"to\":\"DEGRADED\"");
+    let b_handover = first("B", "\"core_failover_started\"");
+    let b_held_back = first("B", "\"core_handover_held\"");
+    let a_active = first("A", "role Some(Active)");
+    let a_ready = first("A", "\"core_failback_ready\"");
+    let b_standby_after_held = b_held.and_then(|h| {
+        log.iter()
+            .find(|(t, c, w)| {
+                *c == "B" && w.contains("role Some(Standby)") && t.saturating_sub(t_cut) > h
+            })
+            .map(|(t, _, _)| t.saturating_sub(t_cut))
+    });
+    let outcome = match (b_held, a_active) {
+        (Some(_), Some(_)) => "UNAPPROVED_FAILBACK",
+        (Some(_), None) => "B_ACTIVE_A_STANDBY",
+        (None, Some(_)) => "A_KEPT_LEASE",
+        (None, None) => "NO_CORE_ACTIVE",
+    };
+    eprintln!(
+        "--- #415 events (ms after the cut; restore at {} ms) ---",
+        t_restore - t_cut
+    );
+    for (t, core, what) in &log {
+        eprintln!("{:>6} {core} {what}", t.saturating_sub(t_cut));
+    }
+    eprintln!(
+        "REPRO415 start={} delay_ms={delay_ms} outcome={outcome} restored={} b_serving={b_serving:?} \
+         b_active={b_held:?} b_degraded={b_degraded:?} b_handover={b_handover:?} \
+         b_handover_held={b_held_back:?} b_standby_after_active={b_standby_after_held:?} \
+         a_active={a_active:?} a_failback_ready={a_ready:?} final=A:{:?},B:{:?}",
+        if b_first { "b-active" } else { "a-active" },
+        t_restore - t_cut,
+        a.role(),
+        b.role()
+    );
+    assert!(
+        b_held.is_none() || (a_active.is_none() && b_standby_after_held.is_none()),
+        "{outcome}: core B held the lease, then lost it with no failback approved"
+    );
+    assert!(
+        b_handover.is_none(),
+        "core B handed over with no failback approved"
+    );
+    if b_degraded.is_some() {
+        // B stayed active through its DEGRADED rule: the hold is logged with its reason.
+        assert!(
+            b_held_back.is_some(),
+            "DEGRADED neither handed over nor held"
+        );
+    }
+    assert_ne!(
+        outcome, "NO_CORE_ACTIVE",
+        "nobody active 15 s after the restore"
+    );
 }

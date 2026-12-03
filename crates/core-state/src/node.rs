@@ -50,6 +50,26 @@ pub const COPY_BUDGET: Duration = Duration::from_millis(60);
 /// CORE-5: once its copy is complete, a standby checks the store for new records this often.
 pub const RESYNC_CHECK_MS: u64 = 200;
 
+/// Why an automatic handover (DEGRADED, or a predicted failure) must not happen now, if so.
+///
+/// - `NO_OTHER_CORE`: the other core was not heard within 500 ms; handing over would only
+///   stop service (both cores share one store).
+/// - `FAILBACK_NEEDS_APPROVAL` (#415): this core is not the primary, so the only core to hand
+///   over to is the primary, and that is a failback. Failback is never automatic (CORE-5,
+///   ADR-017): a shift supervisor approves it, and only once the primary has resynced and
+///   stayed complete for the stable period. Found when the primary's site came back just as
+///   this core's "store server lost > 5 s" rule fired: the primary, up for 60 ms and never
+///   checked, was handed the lease.
+pub fn automatic_handover_held(fo: &Failover, primary: bool, now_ms: u64) -> Option<&'static str> {
+    if !fo.peer_alive(now_ms) {
+        Some("NO_OTHER_CORE")
+    } else if !primary {
+        Some("FAILBACK_NEEDS_APPROVAL")
+    } else {
+        None
+    }
+}
+
 /// One core's settings.
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
@@ -771,22 +791,21 @@ where
             let c = store
                 .check_health_with(check_at, &cfg.core_id, lease_nodes)
                 .await;
-            if let Some(c) = c {
-                if c.to == crate::degraded::Status::Degraded
-                    && fo.role() == Role::Active
-                    && !fo.peer_alive(t())
-                {
-                    // The store is shared: with the other core not running, handing over
-                    // would only stop service. Stay active; the DEGRADED alert stands.
+            let degraded = c
+                .filter(|c| c.to == crate::degraded::Status::Degraded && fo.role() == Role::Active);
+            if let Some(c) = degraded {
+                let cause = format!("CORE_DEGRADED {}", c.cause.as_str());
+                if let Some(reason) = automatic_handover_held(&fo, cfg.primary, t()) {
+                    // Nobody to hand over to, or only the primary, which needs an approved
+                    // failback (#415). Stay active; the DEGRADED alert stands.
                     emit(
                         json!({"kind": "core_handover_held", "t_ms": t(), "core": cfg.core_id,
-                                "cause": format!("CORE_DEGRADED {}", c.cause.as_str()),
-                                "reason": "NO_OTHER_CORE"}),
+                                "cause": cause, "reason": reason}),
                     );
-                } else if c.to == crate::degraded::Status::Degraded && fo.role() == Role::Active {
+                } else {
                     emit(
                         json!({"kind": "core_failover_started", "t_ms": t(), "core": cfg.core_id,
-                                "cause": format!("CORE_DEGRADED {}", c.cause.as_str())}),
+                                "cause": cause}),
                     );
                     let acts = fo.on(Event::SelfDegraded { at_ms: t() });
                     apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
@@ -895,11 +914,12 @@ where
                             &indicators,
                             &response,
                         ));
+                        let held = automatic_handover_held(&fo, cfg.primary, t());
                         match decision {
-                            G::RecommendFailover if !fo.peer_alive(t()) => {
+                            G::RecommendFailover if held.is_some() => {
                                 emit(json!({"kind": "core_handover_held", "t_ms": t(),
                                             "core": cfg.core_id, "cause": "PREDICTED_FAILURE",
-                                            "reason": "NO_OTHER_CORE"}));
+                                            "reason": held}));
                             }
                             G::RecommendFailover => {
                                 emit(json!({"kind": "core_failover_started", "t_ms": t(),
@@ -1194,6 +1214,29 @@ mod tests {
         // At 1000 the value from 0 ms (10) is the newest one at least 500 ms old.
         g.peer_resynced = Some((1_000, 10));
         assert!(g.peer_ready(1_000));
+    }
+
+    #[test]
+    fn only_the_primary_is_handed_over_to_automatically_never_failed_back_to() {
+        // #415: the other core heard 100 ms ago in both cases.
+        let mut fo = Failover::new(true, 0);
+        fo.on(Event::Heartbeat {
+            at_ms: 900,
+            role: Role::Standby,
+        });
+        assert_eq!(automatic_handover_held(&fo, true, 1_000), None);
+        assert_eq!(
+            automatic_handover_held(&fo, false, 1_000),
+            Some("FAILBACK_NEEDS_APPROVAL"),
+            "the secondary would be failing back to the primary"
+        );
+        // Silent 501 ms: nobody to hand over to, primary or not.
+        for primary in [true, false] {
+            assert_eq!(
+                automatic_handover_held(&fo, primary, 1_401),
+                Some("NO_OTHER_CORE")
+            );
+        }
     }
 
     /// C-7: a node with no loop: its shared state is set by the test.

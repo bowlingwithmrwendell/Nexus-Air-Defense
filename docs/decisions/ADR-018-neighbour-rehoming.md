@@ -88,3 +88,23 @@ In every run nothing was bound at a neighbour that declined, and none of its own
 - **Telling the core "no neighbour has room".** The core's coverage rule (CORE-6) already has a "no neighbour available" input that declares NO COVERAGE at once. Nothing feeds it yet, and nothing tells the core about RH-1's `sensors_rehomed` either: neighbours and the core are not connected for re-homing. RH-2 relies on CORE-6's deadline (fail safe: NO COVERAGE within 1 s of the core declaring the site lost). The proposed signal for a follow-up story: the neighbour that raises `rehome_no_neighbour_room` puts a "no neighbour has room" note inside its next sealed batch to the core (AES-GCM and HMAC in the key store, N-4/SC-2). The core accepts it only from an edge listed as that sector's neighbour, and only for a sector it already holds LOST. A missing or unproven note changes nothing: the deadline still applies.
 - **A cut between a healthy site and its neighbour** (RH-1's open point) is unchanged by RH-2. A neighbour with no room never takes the feeds, so a cut cannot move them to a full neighbour.
 - **Stale declines.** The decline markers belong to one loss of the site. Clearing them (with the route) when the site returns is RH-3's controlled return.
+
+## Amendment 2 — #394: keeping track IDs in the core's picture
+
+**Date:** 2026-12-03 · **Blueprint:** 4.5 · **Tests:** `crates/system-picture/tests/rehome_ids.rs` (8), `services/core/src/intake.rs` (1, with CORE-6's real coverage rule)
+
+```text
+ site LOST (CORE-6) ─► its tracks stale; a stale track is never joined by kinematics (CORR-1)
+ REHOMED (neighbour N) ─► Picture::rehomed(site edges, N, last heard)
+    the site's stale tracks wait; N's new tracks (also those that came before the core heard
+    of the re-home) go through carry_ids (gate 5 km, positions flown to one time):
+      same discrete Mode 3/A code, once on each side ─► the old SYS-ID, live through N
+      anything else ─► a new SYS-ID; the old one stays stale and times out (20 s)
+ LIVE (the site's own edge back) ─► Picture::site_back
+```
+
+1. **Where:** in the core's system picture (`crates/system-picture`), driven by CORE-6's coverage changes. The core runs the matching whenever its coverage rule reports REHOMED; telling the core about a re-home is RH-4 (#420).
+2. **Only the Mode 3/A part of the rule applies today.** `telemetry.track.v2` carries no 24-bit aircraft address (`additionalProperties: false`), so the core cannot match by address. Aircraft without a discrete code always get a new ID (safe side).
+3. **A stale track is never joined by kinematics, and a frozen member never splits a live aircraft.** Before #394, a new track near a stale one could take its ID by CORR-1's motion gate (a guess), and a live aircraft drifting from a lost site's frozen member could be split off under a new ID.
+4. **A track that arrived before the core heard of the re-home** is a new track for that short time. If it is a certain match, it then takes the old ID and its short-lived ID is retired (`track_id_kept` with `replaces`).
+5. **A track the neighbour already had** keeps its own live ID. Its code still counts when the core checks that a code appears only once.

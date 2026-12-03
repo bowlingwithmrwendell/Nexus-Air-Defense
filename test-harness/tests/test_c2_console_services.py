@@ -142,6 +142,14 @@ def test_the_console_offers_no_control(edge):
     assert 'fetch("/tracks"' in js
     # C-3 (#215), Product Owner 2026-11-28 (option A): one more request, the acknowledgment.
     # Before: one fetch, GET /tracks. After: two, and the second is only POST /alerts/<id>/ack.
-    assert js.count("fetch(") == 2, "GET /tracks and the C-3 acknowledgment, nothing else"
-    assert "fetch(ackPath(id)" in js and js.count('method: "POST"') == 1
+    # C-7 (#378): two more, the failover panel (GET /failover) and its control (one POST). An
+    # edge's console has no failover controls: its server answers 404 and the panel stays hidden.
+    assert js.count("fetch(") == 4, "GET /tracks, the C-3 acknowledgment, C-7's panel and control"
+    assert "fetch(ackPath(id)" in js and js.count('method: "POST"') == 2
+    assert 'fetch("/failover"' in js and "fetch(path, {" in js
+    status, _, _ = get(connect(t, pki), "/failover")
+    assert status == 404, "no failover controls on an edge's console"
+    c = connect(t, pki, "supervisor")
+    c.request("POST", "/failover/now", headers={"X-Nexus-Ack": "1"})
+    assert c.getresponse().status == 404
     assert all(m not in js for m in ('method: "PUT"', 'method: "PATCH"', 'method: "DELETE"'))

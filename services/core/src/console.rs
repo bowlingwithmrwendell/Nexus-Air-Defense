@@ -109,8 +109,6 @@ pub fn start(node: Arc<Node>) -> Result<Option<u16>, String> {
         std::net::TcpListener::bind(&addr).map_err(|e| format!("console on {addr}: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    std::thread::spawn(move || {
-        nexus_console_server::serve(listener, config, Arc::new(site), stop)
-    });
+    std::thread::spawn(move || nexus_console_server::serve(listener, config, Arc::new(site), stop));
     Ok(Some(port))
 }

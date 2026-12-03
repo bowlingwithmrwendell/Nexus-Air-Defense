@@ -101,7 +101,7 @@ Four planted bugs (anyone may approve; no abort; sessions not restored; no stabl
 
 The harness's TC-4.3-08 passes against real services; it ran only on the simulator before.
 
-Not yet: the operator console's "ready for failback" indication. The core exposes it (`Node::peer_resynced`); the console wiring comes with the console work.
+**On the console (C-7, #378).** The core serves a CORE FAILOVER panel on its console (`GET /failover`): its role, whether it is the primary, and FAILBACK READY from `Node::peer_resynced`. A shift supervisor's card (organisational unit `supervisor`, passed to the core as `ATC_SHIFT_SUPERVISOR`) is shown two single-action buttons: FAIL OVER NOW (`POST /failover/now`, `Node::request_fail_over_now`) and APPROVE FAILBACK (`POST /failover/failback`, `Node::failback`), enabled only when the core would accept them. Every request reaches the core, which checks the role itself: a request from any other card is refused `NOT_SUPERVISOR` and audited under that card holder's name (`FAIL_OVER_REFUSED …` / `FAILBACK_REFUSED …`). "Fail over now" from the console is also refused at once when this core is not active (`NOT_ACTIVE`) or a hand-over is under way (`HANDOVER_IN_PROGRESS`), and otherwise waits for the loop's decision (`NO_OTHER_CORE` stays the loop's), so the supervisor sees the reason.
 
 ## Never hand over to a core that is down (found with CORE-5)
 

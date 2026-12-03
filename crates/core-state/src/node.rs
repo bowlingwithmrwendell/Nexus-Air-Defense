@@ -59,7 +59,16 @@ pub struct NodeConfig {
     pub primary: bool,
     /// Event times are ms since this Unix time (ms), so two cores' events compare.
     pub clock_origin_unix_ms: f64,
+    /// CORE-5: how long a standing-by core's copy must stay complete before it reports itself
+    /// resynced (ready for failback): [`FAILBACK_STABLE_MS`] in service, shorter in tests.
+    pub failback_stable_ms: u64,
 }
+
+/// CORE-5: the restored primary's copy must stay complete this long before failback may be
+/// accepted (Product Owner decision, 2026-12-03: 60 s, the same rule as a returning edge).
+pub const FAILBACK_STABLE_MS: u64 = 60_000;
+/// CORE-5: only this role may ask for a failback.
+pub const FAILBACK_APPROVER_ROLE: &str = "ATC_SHIFT_SUPERVISOR";
 
 #[derive(Debug, Clone)]
 struct Pending {
@@ -299,10 +308,12 @@ impl Node {
     /// within [`RESYNC_FRESH_MS`] that its copy of the store is complete; then the loop hands
     /// over to it (no outage: this core serves until the primary does). Either way the
     /// decision is audited. `Err` gives the refusal reason.
-    pub fn failback(&self, principal: &str) -> Result<(), String> {
+    pub fn failback(&self, principal: &str, role: &str) -> Result<(), String> {
         let mut g = self.shared.lock().unwrap();
         let now = now_ms(g.origin);
-        let refused = if g.role != Some(Role::Active) {
+        let refused = if role != FAILBACK_APPROVER_ROLE {
+            Some("NOT_SUPERVISOR")
+        } else if g.role != Some(Role::Active) {
             Some("NOT_ACTIVE")
         } else if g.primary {
             Some("ALREADY_ON_PRIMARY")
@@ -324,15 +335,8 @@ impl Node {
             ),
         };
         let core = g.core_id.clone();
-        g.events.push(audit(
-            now,
-            &core,
-            principal,
-            "ATC_SHIFT_SUPERVISOR",
-            decision,
-            &[],
-            &response,
-        ));
+        g.events
+            .push(audit(now, &core, principal, role, decision, &[], &response));
         match refused {
             Some(why) => {
                 g.events
@@ -550,6 +554,9 @@ where
     // CORE-5: the standby's copy of the store, and when this standby period's resync began.
     let mut picture = crate::resync::Picture::default();
     let mut resync_since: Option<u64> = None;
+    // CORE-5: since when the copy has been complete, and whether readiness was announced.
+    let mut complete_since: Option<u64> = None;
+    let mut announced_ready = false;
     let mut last_range_check = 0u64;
     let mut tick = tokio::time::interval(Duration::from_millis(TICK_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -850,7 +857,11 @@ where
                     json!({"kind": "core_failover_started", "t_ms": t(), "core": cfg.core_id,
                             "cause": "CONTROLLED_FAILBACK", "to": cfg.peer_id, "by": principal}),
                 );
-                let acts = fo.on(Event::SelfDegraded { at_ms: t() });
+                emit(
+                    json!({"kind": "core_failback_started", "t_ms": t(), "core": cfg.core_id,
+                            "to": cfg.peer_id, "by": principal}),
+                );
+                let acts = fo.on(Event::FailbackApproved { at_ms: t() });
                 apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
             }
         } else {
@@ -905,9 +916,32 @@ where
                             .await;
                     }
                     let missing = picture.missing(first, target);
+                    let complete = missing == 0 && fo.role() == Role::Standby;
+                    let stable = complete && {
+                        let since = *complete_since.get_or_insert(now);
+                        now.saturating_sub(since) >= cfg.failback_stable_ms
+                    };
+                    if !complete {
+                        complete_since = None;
+                    }
+                    if stable && !announced_ready {
+                        announced_ready = true;
+                        emit(json!({"kind": "core_failback_ready", "t_ms": now,
+                                    "core": cfg.core_id, "resynced_to": target,
+                                    "stable_ms": cfg.failback_stable_ms}));
+                    } else if !stable && announced_ready {
+                        announced_ready = false;
+                        emit(json!({"kind": "core_failback_not_ready", "t_ms": now,
+                                    "core": cfg.core_id, "missing": missing}));
+                    }
                     {
                         let mut g = sh.lock().unwrap();
-                        g.resynced = missing == 0 && fo.role() == Role::Standby;
+                        for token in picture.take_sessions() {
+                            g.sessions.insert(token);
+                        }
+                        // Reported in the heartbeat only once the copy has held complete for
+                        // the stable period: what the active core checks before a failback.
+                        g.resynced = stable;
                         if missing == 0 {
                             g.resynced_to = target;
                             g.note_store_seq(now, target);
@@ -926,6 +960,8 @@ where
         }
         if fo.role() != Role::Standby {
             sh.lock().unwrap().resynced = false;
+            complete_since = None;
+            announced_ready = false;
             if fo.role() == Role::Active && (picture.reported() || resync_since.is_none()) {
                 resync_since = None;
             }
@@ -995,6 +1031,23 @@ fn apply(
                 emit(json!({"kind": "core_writes_resumed", "t_ms": t(), "core": cfg.core_id}));
             }
             Action::ReleaseLease => *releasing = true,
+            Action::FailbackAborted => {
+                emit(
+                    json!({"kind": "core_failback_aborted", "t_ms": t(), "core": cfg.core_id,
+                            "reason": "PRIMARY_DID_NOT_TAKE_OVER", "role": "ACTIVE"}),
+                );
+                emit(
+                    json!({"kind": "alert", "t_ms": t(), "level": "WARNING", "priority": "P2",
+                            "code": "CORE_FAILBACK_ABORTED", "origin": cfg.core_id,
+                            "message": format!("Failback aborted: {} did not take over within {} ms; {} remains active", cfg.peer_id, crate::failover::HANDOVER_WAIT_MS, cfg.core_id)}),
+                );
+            }
+            Action::FailbackComplete => {
+                emit(
+                    json!({"kind": "core_failback_complete", "t_ms": t(), "core": cfg.core_id,
+                            "to": cfg.peer_id}),
+                );
+            }
         }
     }
 }

@@ -223,6 +223,9 @@ fn run_harness() -> ExitCode {
                         peer_id: text("peer_id").to_string(),
                         primary: req["primary"].as_bool().unwrap_or(false),
                         clock_origin_unix_ms: req["clock_origin_unix_ms"].as_f64().unwrap_or(0.0),
+                        failback_stable_ms: req["failback_stable_ms"]
+                            .as_u64()
+                            .unwrap_or(nexus_core_state::node::FAILBACK_STABLE_MS),
                     };
                     self.core_id = cfg.core_id.clone();
                     self.failover = Some(nexus_core_state::node::Node::start(
@@ -325,7 +328,7 @@ fn run_harness() -> ExitCode {
                     None => Err("failover not started".into()),
                 },
                 "core_failback" => match &self.failover {
-                    Some(n) => Ok(match n.failback(text("principal")) {
+                    Some(n) => Ok(match n.failback(text("principal"), text("role")) {
                         Ok(()) => json!({"accepted": true}),
                         Err(why) => json!({"accepted": false, "reason": why}),
                     }),

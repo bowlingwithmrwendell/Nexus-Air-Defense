@@ -466,6 +466,9 @@ class ServicesTarget(Target):
     CORES = {"CORE-A": ("nexus-core", 0), "CORE-B": ("nexus-core-b", 1)}
     RAFT_MEMBERS = {"CORE-REGION-1": 0, "CORE-REGION-2": 1, "CORE-REGION-3": 2}
     SESSION = "harness-operator-session"
+    # CORE-5: the restored primary's stable period before failback (60 s in service; time-
+    # compressed here as ADR-011 does, so TC-4.3-08 runs in seconds).
+    FAILBACK_STABLE_MS = 2_000
 
     def _start_core_pair(self) -> None:
         if "core_failover" not in self.capabilities("nexus-core"):
@@ -525,7 +528,8 @@ class ServicesTarget(Target):
         origin = float(self._edge_env["NAD_CLOCK_ORIGIN_UNIX_MS"])
         self.services[ch].call("failover_start", core_id=core, peer_id=peer,
                                primary=(core == "CORE-A"), urls=urls,
-                               clock_origin_unix_ms=origin)
+                               clock_origin_unix_ms=origin,
+                               failback_stable_ms=self.FAILBACK_STABLE_MS)
 
     def _nats_up(self, i: int) -> None:
         proc = subprocess.Popen([self._nats_bin, "-c", self._nats_confs[i]],
@@ -637,14 +641,15 @@ class ServicesTarget(Target):
             time.sleep(0.05)
         self._pull_events()
 
-    def core_failback(self, principal: str = "sup.okafor") -> bool:
+    def core_failback(self, principal: str = "sup.okafor",
+                      role: str = "ATC_SHIFT_SUPERVISOR") -> bool:
         """CORE-5: the operator's controlled failback, asked of the serving core. True if it
         was accepted; refused (and audited) until the primary has resynced."""
         self._need_core_pair("core failback")
         core = self._serving_core()
         if core is None:
             return False
-        r = self._core(core).call("core_failback", principal=principal)
+        r = self._core(core).call("core_failback", principal=principal, role=role)
         self._pull_events()
         return bool(r["accepted"])
 

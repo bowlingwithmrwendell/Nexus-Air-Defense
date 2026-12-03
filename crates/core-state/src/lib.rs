@@ -270,6 +270,15 @@ impl Store {
             match tokio::time::timeout(left, self.stream.get_raw_message(seq)).await {
                 Ok(Ok(m)) => {
                     let id = m.headers.get("Nats-Msg-Id").map(|v| v.as_str().to_string());
+                    // Sessions opened while this core was away: an operator must not have to
+                    // sign in again after failback.
+                    if let Some(token) = m
+                        .subject
+                        .as_str()
+                        .strip_prefix(&format!("{SUBJECT_PREFIX}.session."))
+                    {
+                        picture.note_session(token);
+                    }
                     picture.insert(seq, id);
                     n += 1;
                     seq += 1;

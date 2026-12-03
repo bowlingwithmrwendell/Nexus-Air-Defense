@@ -26,6 +26,8 @@ pub struct Picture {
     copied: usize,
     /// The resync has been reported (once per standby period).
     reported: bool,
+    /// Session tokens copied and not yet taken by the node.
+    sessions: Vec<String>,
 }
 
 impl Picture {
@@ -42,6 +44,16 @@ impl Picture {
             .map(|(s, _)| s + 1)
             .unwrap_or(first)
             .max(first)
+    }
+
+    /// A session record was copied (its token).
+    pub fn note_session(&mut self, token: &str) {
+        self.sessions.push(token.to_string());
+    }
+
+    /// The session tokens copied since the last call.
+    pub fn take_sessions(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.sessions)
     }
 
     /// Adds one copied record.

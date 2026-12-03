@@ -32,6 +32,8 @@ ASSUMPTIONS = {
     "neighbor": "Each site has one paired neighbor (EDGE-US-SW-07); re-homing takes 300-1200 ms.",
     "no_coverage_ms": "When re-homing is impossible, NO COVERAGE is declared 100-600 ms after both nodes are lost.",
     "reconnect_sessions": "After reconnect, on-site sessions stay read-only until the operator logs in again.",
+    "edge_clock": "The edge checks its wall clock against the core's time every 1 s (hold-over on its "
+                  "monotonic clock while isolated, which a step of the wall clock does not move).",
 }
 
 PREDICTOR_EVAL_MS = 10_000
@@ -137,6 +139,7 @@ class Simulator:
         self.seq = 0
         self._seq_frac = 0.0
         self.buffer = SeqRanges()
+        self.buffer_stamps: dict[int, int] = {}      # range start -> edge wall-clock stamp (ms)
         self.core_received = SeqRanges()
         self.updates_by_second: dict[int, int] = {}
 
@@ -188,6 +191,13 @@ class Simulator:
         self.disk_used_pct = 40.0
         self._disk_alarmed = False
         self.dropped_events = 0
+
+        # ---- edge clock (TC-G-03, HZ-1): offset of the edge's wall clock from true (core) time
+        self.time_sync_running = True
+        self.edge_clock_offset_ms = 0
+        self.clock_alarm: dict[str, Any] | None = None
+        self._clock_next = 0
+        self._clock_ok_since: int | None = None
 
         # ---- alerting (FR-4.2, TC-G-14)
         self.alert_service_up = True
@@ -246,6 +256,7 @@ class Simulator:
         self._telemetry(dt)
         self._disk_monitor()
         self._core_monitor()
+        self._clock_monitor()
 
     # ------------------------------------------------------------------ events
     def _emit_health(self, node: EdgeNode, status: str) -> None:
@@ -364,11 +375,13 @@ class Simulator:
                       read_only=len(self.edge_sessions), remote_ended=len(remote))
 
     def _leave_isolated(self) -> None:
-        # chronological replay of the encrypted ring buffer, then live telemetry resumes
+        # replay of the encrypted ring buffer, then live telemetry resumes. Ordered by sequence
+        # number, never by the edge clock's stamps (HZ-1: the clock may have jumped).
         replayed = self.buffer.total()
-        for s, e in self.buffer.ranges:
+        for s, e in sorted(self.buffer.ranges, key=lambda r: r[0]):
             self.core_received.add(s, e)
         self.buffer = SeqRanges()
+        self.buffer_stamps = {}
         self.edge_status = HEALTHY
         self.isolated_since = None
         self._isolation_cause = None
@@ -398,6 +411,7 @@ class Simulator:
                 self.dropped_events += n
             else:
                 self.buffer.add(start, end)
+                self.buffer_stamps[start] = self.edge_wall_ms
         else:
             self.core_received.add(start, end)
 
@@ -406,6 +420,55 @@ class Simulator:
             self._disk_alarmed = True
             self.log.emit(self.now, self.vip_owner.name, "disk_alarm", used_pct=self.disk_used_pct)
             self.raise_alert("P2", f"{self.vip_owner.name} storage {self.disk_used_pct:.0f}% full")
+
+    # ------------------------------------------------------------------ edge clock (TC-G-03)
+    @property
+    def edge_wall_ms(self) -> int:
+        """The edge's wall clock (virtual ms): true time plus whatever it has drifted or been stepped."""
+        return self.now + self.edge_clock_offset_ms
+
+    def stop_time_sync(self) -> None:
+        self.time_sync_running = False
+        self.log.emit(self.now, self.vip_owner.name, "time_sync_stopped")
+
+    def drift_clock(self, ms: int) -> None:
+        self.edge_clock_offset_ms += int(ms)
+        self.log.emit(self.now, self.vip_owner.name, "clock_stepped", ms=int(ms),
+                      step_ms=self.edge_clock_offset_ms)
+
+    def _clock_monitor(self) -> None:
+        """HZ-1: |offset| >= 2 s raises a Warning; it clears after 10 s under 2 s. Connected the
+        offset is read against the core's time; isolated it is held over on the monotonic clock,
+        which sees a step of the wall clock just the same."""
+        c = self.cfg["clock"]
+        if self.now < self._clock_next:
+            return
+        self._clock_next = self.now + c["check_every_ms"]
+        offset = self.edge_clock_offset_ms
+        source = "CORE" if self.wan_ok and self.edge_status != ISOLATED else "HOLDOVER"
+        node = self.vip_owner.name
+        if abs(offset) >= c["drift_alarm_ms"]:
+            self._clock_ok_since = None
+            if self.clock_alarm is None:
+                self.clock_alarm = {"alarm": "CLOCK_DRIFT", "offset_ms": offset, "reference": source}
+                self.log.emit(self.now, node, "clock_alarm", **self.clock_alarm)
+                self.raise_alert("WARNING", f"{node} clock is {offset / 1000:+.1f} s off the core's time; "
+                                            "islanding and replay stay ordered by sequence number")
+            else:
+                self.clock_alarm.update(offset_ms=offset, reference=source)
+        elif self.clock_alarm is not None:
+            if self._clock_ok_since is None:
+                self._clock_ok_since = self.now
+            if self.now - self._clock_ok_since >= c["clear_after_ms"]:
+                self.log.emit(self.now, node, "clock_alarm_cleared", was=self.clock_alarm["alarm"],
+                              offset_ms=offset)
+                self.clock_alarm = None
+                self._clock_ok_since = None
+
+    def clock_status(self) -> dict[str, Any]:
+        return {"alarm": dict(self.clock_alarm) if self.clock_alarm else None,
+                "estimate": {"offset_ms": self.edge_clock_offset_ms},
+                "step_ms": self.edge_clock_offset_ms}
 
     def update_rate_hz(self, from_s: int, to_s: int) -> float:
         """Worst per-track update rate over whole seconds [from_s, to_s)."""

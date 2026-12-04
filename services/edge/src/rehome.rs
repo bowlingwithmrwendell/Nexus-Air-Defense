@@ -22,6 +22,13 @@
 //! the bus confirms it or [`NOTE_SEND_FOR_MS`] has passed: `rehome_note_sent`, or
 //! `rehome_note_unsent` and a Caution (the core then relies on CORE-6's deadline).
 //!
+//! RH-5 (#421): a second witness. When the site's signed configuration needs the core (the
+//! default), the neighbour listens on `nad.witness.<node>` for the core's statements, sealed
+//! with its own link keys (`nexus_track_link::open_witness`). After its beacons say the site is
+//! lost it claims only when the core also holds the site lost ([`nexus_rehome::judge_witness`]);
+//! if the core still hears the site (a cut link) or says nothing (unreachable), it takes nothing,
+//! audits it and raises an advisory or a Caution. Both witnesses are logged with the decision.
+//!
 //! The sensors' secondary feed path and the route are simulated in the harness (as N-7's
 //! virtual IP); the decision logic is `nexus-rehome`. Settings come in the request; the key
 //! store settings and PIN from the environment, never the channel.
@@ -33,8 +40,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nexus_keystore::{KeyStore, SecretKey, SecretKind};
 use nexus_rehome::{
-    beacon_tracks, may_claim_now, FeedRoute, Kind, Note, NoteKind, Room, RouteError, SiteConfig,
-    SiteLost, SiteWatch, P1_AUDIENCE,
+    beacon_tracks, judge_witness, may_claim_now, FeedRoute, Judged, Kind, Note, NoteKind, Room,
+    RouteError, SiteConfig, SiteLost, SiteWatch, Witness, WitnessRule, P1_AUDIENCE,
 };
 use nexus_security::access::{audit_event, Decision, LoginRequest};
 use nexus_standby::{DetectorConfig, Heartbeat, Mac};
@@ -446,9 +453,39 @@ pub fn watch_start(
         s.events.push(
             json!({"kind": "rehome_watching", "t_ms": t, "node": node, "site": site,
             "rank": rank, "neighbours": cfg.neighbours, "set_by": cfg.set_by,
-            "tells_core": core.is_some()}),
+            "tells_core": core.is_some(), "witness": cfg.witness.as_str()}),
         );
     }
+    // RH-5: the core's statements arrive on their own thread and wait in the inbox; the watch
+    // opens them with this node's keys (in its own key store session).
+    let inbox: Inbox = Arc::default();
+    let listener = match (&core, cfg.witness) {
+        (Some(c), WitnessRule::Core) => {
+            let q = inbox.clone();
+            match nexus_uplink::Listener::start(
+                &c.bus,
+                &nexus_track_link::witness_subject(&node),
+                move |subject, payload| {
+                    let rx = started.elapsed().as_millis() as u64;
+                    let mut g = q.lock().unwrap();
+                    if g.len() < 64 {
+                        g.push((subject, payload, rx));
+                    }
+                },
+            ) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    let mut s = shared.lock().unwrap();
+                    let t = link::now_ms(&s);
+                    s.events
+                        .push(json!({"kind": "rehome_witness_unheard", "t_ms": t,
+                        "site": site, "node": node, "error": e.to_string()}));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     std::thread::spawn(move || {
         let run = Run {
             shared,
@@ -459,11 +496,20 @@ pub fn watch_start(
             route,
             status,
             core,
+            inbox,
+            _listener: listener,
+            seen: Mutex::new(nexus_track_link::WitnessSeen::default()),
+            latest: Mutex::new(None),
+            refused_witness_ms: Mutex::new(None),
+            evidence: Mutex::new(None),
         };
         run.watch(sock, mac, dcfg, stop);
     });
     Ok(w)
 }
+
+/// RH-5: the core's statements as they arrived (subject, envelope, when), not yet opened.
+type Inbox = Arc<Mutex<Vec<(String, Vec<u8>, u64)>>>;
 
 struct Run {
     shared: Arc<Mutex<link::Shared>>,
@@ -474,6 +520,15 @@ struct Run {
     route: FeedRoute,
     status: Arc<Mutex<Value>>,
     core: Option<CoreLink>,
+    /// RH-5: the core's statements as they arrived (subject, envelope, when), not yet opened.
+    inbox: Inbox,
+    _listener: Option<nexus_uplink::Listener>,
+    seen: Mutex<nexus_track_link::WitnessSeen>,
+    /// The latest statement about this site that opened, and when it arrived.
+    latest: Mutex<Option<(Witness, u64)>>,
+    refused_witness_ms: Mutex<Option<u64>>,
+    /// Both witnesses' evidence for this decision, for the decision's log and audit.
+    evidence: Mutex<Option<Value>>,
 }
 
 impl Run {
@@ -516,14 +571,20 @@ impl Run {
                     }
                 }
             }
+            self.drain_witness(&mac);
             if let Some(l) = w.poll(self.now()) {
                 break l;
             }
         };
         self.on_lost(&lost);
+        // RH-5: the second witness. Without it, nothing is taken.
+        let Some(base) = self.await_witness(&lost, &mac, &stop) else {
+            return;
+        };
         // Rank 1 at once; a lower rank leaves the ones above it the hold-off first, unless
         // every one of them has already declined (RH-2: no waiting on a neighbour that said no).
-        while !may_claim_now(&self.cfg, self.rank, lost.observed_ms, self.now(), |n| {
+        // RH-5: the hold-off counts from when both witnesses agreed.
+        while !may_claim_now(&self.cfg, self.rank, base, self.now(), |n| {
             self.route.declined(n)
         }) {
             if stop.load(Ordering::Relaxed) {
@@ -534,6 +595,151 @@ impl Run {
         if let Some(note) = self.take(&lost) {
             self.tell_core(&note, &mac, &stop);
         }
+    }
+
+    /// RH-5: opens the core's statements that have arrived. A statement that does not open
+    /// (forged, another node's, replayed, too old) says nothing: counted, and an event at most
+    /// once a minute.
+    fn drain_witness(&self, mac: &StoreMac) {
+        let items = std::mem::take(&mut *self.inbox.lock().unwrap());
+        let Some(core) = &self.core else {
+            return;
+        };
+        for (subject, payload, rx) in items {
+            let epoch = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let opened = {
+                let store = mac.store.lock().unwrap();
+                nexus_track_link::open_witness(
+                    &store,
+                    &core.keys,
+                    &subject,
+                    &payload,
+                    epoch,
+                    &mut self.seen.lock().unwrap(),
+                )
+            };
+            let read = opened
+                .map_err(|r| r.code())
+                .and_then(|v| Witness::from_json(&v).ok_or("WITNESS_MALFORMED"));
+            match read {
+                Ok(w) if w.site == self.cfg.site_id => {
+                    self.status.lock().unwrap()["core_says"] =
+                        json!({"state": w.says.as_str(), "silent_ms": w.silent_ms, "rx_ms": rx});
+                    *self.latest.lock().unwrap() = Some((w, rx));
+                }
+                Ok(_) => {} // about another site this node watches elsewhere
+                Err(code) => {
+                    {
+                        let mut st = self.status.lock().unwrap();
+                        st["refused_witness"] =
+                            json!(st["refused_witness"].as_u64().unwrap_or(0) + 1);
+                    }
+                    let mut last = self.refused_witness_ms.lock().unwrap();
+                    if last.is_none_or(|t| rx >= t + REFUSED_EVENT_EVERY_MS) {
+                        *last = Some(rx);
+                        let mut s = self.shared.lock().unwrap();
+                        s.events
+                            .push(json!({"kind": "rehome_witness_refused", "t_ms": rx,
+                            "site": self.cfg.site_id, "reason": code}));
+                    }
+                }
+            }
+        }
+    }
+
+    /// RH-5: after the beacons said the site is lost, waits for the core. Returns when both
+    /// agreed (the time to count the hold-off from), or `None` when nothing may be taken.
+    fn await_witness(&self, lost: &SiteLost, mac: &StoreMac, stop: &AtomicBool) -> Option<u64> {
+        let site = &self.cfg.site_id;
+        let beacons = json!({"says": "LOST", "at_ms": lost.at_ms, "observed_ms": lost.observed_ms,
+            "hosts": lost.hosts.iter().map(|(h, c)| json!({"host": h, "cause": c.code()}))
+                .collect::<Vec<_>>()});
+        if self.cfg.witness == WitnessRule::None {
+            *self.evidence.lock().unwrap() = Some(json!({"witness": "none", "beacons": beacons}));
+            let mut s = self.shared.lock().unwrap();
+            s.events
+                .push(json!({"kind": "rehome_witnesses", "t_ms": lost.observed_ms,
+                "site": site, "node": self.node, "witness": "none", "verdict": "BEACONS_ONLY",
+                "beacons": beacons, "core": null}));
+            return Some(lost.observed_ms);
+        }
+        let judged = loop {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            self.drain_witness(mac);
+            let now = self.now();
+            let latest = self.latest.lock().unwrap().clone();
+            let j = judge_witness(
+                lost.observed_ms,
+                now,
+                latest.as_ref().map(|(w, rx)| (w, *rx)),
+            );
+            if j != Judged::Wait {
+                break (j, latest, now);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let (j, latest, now) = judged;
+        let core = latest.as_ref().map_or(json!(null), |(w, rx)| {
+            json!({"says": w.says.as_str(), "silent_ms": w.silent_ms, "rx_ms": rx,
+                   "age_ms": now.saturating_sub(*rx)})
+        });
+        let evidence = json!({"witness": "core", "verdict": j.code(), "beacons": beacons,
+            "core": core, "waited_ms": now.saturating_sub(lost.observed_ms)});
+        *self.evidence.lock().unwrap() = Some(evidence.clone());
+        let mut s = self.shared.lock().unwrap();
+        let t = link::now_ms(&s);
+        let mut ev = evidence.clone();
+        ev["kind"] = json!("rehome_witnesses");
+        ev["t_ms"] = json!(t);
+        ev["site"] = json!(site);
+        ev["node"] = json!(self.node);
+        s.events.push(ev);
+        let hosts = self.cfg.hosts.join(", ");
+        let (level, why) = match &j {
+            Judged::Agree { at_ms, .. } => return Some(*at_ms),
+            Judged::Wait => unreachable!("the loop above ends only on a decision"),
+            Judged::SiteLiveAtCore { silent_ms } => (
+                "ADVISORY",
+                format!(
+                    "the link between site {site} ({hosts}) and neighbour {} appears cut: {} \
+                     lost the site's beacons, but the core still hears the site (last {silent_ms} \
+                     ms ago); {} does not take its feeds",
+                    self.node, self.node, self.node
+                ),
+            ),
+            Judged::Missing => (
+                "CAUTION",
+                format!(
+                    "{} lost site {site}'s beacons but has no current word from the core (the \
+                     second witness); it does not take the site's feeds. If the site is gone, \
+                     the core declares its sector NO COVERAGE",
+                    self.node
+                ),
+            ),
+        };
+        self.status.lock().unwrap()["not_taken"] = json!({"reason": j.code(), "t_ms": t});
+        s.events
+            .push(json!({"kind": "rehome_not_taken", "t_ms": t, "site": site,
+            "node": self.node, "rank": self.rank, "reason": j.code()}));
+        s.events.push(
+            json!({"kind": "alert", "t_ms": t, "level": level, "priority": "P3",
+            "code": j.code(), "audience": P1_AUDIENCE, "message": why.clone()}),
+        );
+        rehome_audit(
+            &mut s,
+            t,
+            &self.node,
+            site,
+            Decision::Deny,
+            &["SITE_EDGES_LOST", j.code()],
+            &format!("{why}; witnesses: {evidence}"),
+        );
+        None
     }
 
     /// RH-4: the note goes to the core inside a sealed batch of this node's own (N-4), never
@@ -710,21 +916,23 @@ impl Run {
             sensors.push(id.to_string());
         }
         self.status.lock().unwrap()["rehomed"] = json!({"at_ms": t, "sensors": sensors});
+        let witnesses = self.evidence.lock().unwrap().clone().unwrap_or(json!(null));
         let msg = format!(
             "Site {site} lost both edge hosts; its {} sensors re-homed to {} (neighbour {} of {}) \
-             over the secondary feed path, {} ms after the site was lost; room: {}",
+             over the secondary feed path, {} ms after the site was lost; room: {}; witnesses: {}",
             sensors.len(),
             self.node,
             self.rank,
             self.cfg.neighbours.len(),
             t.saturating_sub(lost.at_ms),
-            room.sum()
+            room.sum(),
+            witnesses
         );
         s.events.push(
             json!({"kind": "sensors_rehomed", "t_ms": t, "at_ms": t, "site": site,
             "neighbor": self.node, "rank": self.rank, "path": "secondary", "sensors": sensors,
             "lost_at_ms": lost.at_ms, "own_tracks": room.own,
-            "incoming_tracks": room.incoming, "limit": room.limit}),
+            "incoming_tracks": room.incoming, "limit": room.limit, "witnesses": witnesses}),
         );
         s.events.push(
             json!({"kind": "alert", "t_ms": t, "level": "WARNING", "priority": "P1",

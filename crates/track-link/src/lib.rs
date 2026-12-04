@@ -296,6 +296,128 @@ pub fn seal_batch_with_notes(
     }))
 }
 
+/// RH-5 (#421): the core's witness statement to one neighbour, sealed with that neighbour's own
+/// link keys. Its own envelope name goes into the AES-GCM associated data, so a batch the edge
+/// sealed itself can never be read as a witness (and the edge never seals one).
+pub const WITNESS_ENVELOPE: &str = "nad.core-witness.v1";
+/// RH-5: a witness statement older than this is refused (the neighbour needs a current one).
+pub const WITNESS_MAX_AGE_MS: u64 = 2_000;
+/// RH-5: allowed clock skew between the core and an edge for a witness statement.
+pub const WITNESS_MAX_SKEW_MS: u64 = 1_000;
+
+/// RH-5: the subject the core posts `edge_id`'s witness statements on.
+pub fn witness_subject(edge_id: &str) -> String {
+    format!("nad.witness.{edge_id}")
+}
+
+/// RH-5: seals one statement for the neighbour whose `keys` these are. `id` is a UUIDv7 made
+/// by the core (age and replay are checked on it).
+pub fn seal_witness(
+    store: &KeyStore,
+    keys: &LinkKeys,
+    id: &str,
+    statement: Value,
+) -> Result<Value, SealError> {
+    let body = serde_json::to_vec(&json!({"witness_schema": WITNESS_ENVELOPE, "id": id,
+        "to": keys.edge_id, "statement": statement}))
+    .map_err(|e| SealError::NotOurTrack(format!("witness not serialisable: {e}")))?;
+    let tag = store.hmac_sha384(&keys.hmac, &body)?;
+    let mut plain = Vec::with_capacity(tag.len() + body.len());
+    plain.extend_from_slice(&tag);
+    plain.extend_from_slice(&body);
+    let sealed = store.aes_gcm_seal(
+        &keys.aes,
+        &aad_for(WITNESS_ENVELOPE, &keys.edge_id, &keys.key_id),
+        &plain,
+    )?;
+    Ok(
+        json!({"envelope": WITNESS_ENVELOPE, "edge_id": keys.edge_id, "key_id": keys.key_id,
+              "sealed": B64.encode(sealed)}),
+    )
+}
+
+/// RH-5: the statement ids a neighbour has already accepted (replays refused), by time.
+#[derive(Debug, Default)]
+pub struct WitnessSeen {
+    ids: HashSet<String>,
+    by_time: BTreeSet<(u64, String)>,
+}
+
+/// RH-5: opens a witness statement taken off `bus_subject` with this edge's own `keys`. The
+/// checks: the subject is this edge's witness subject, the envelope names this edge and key,
+/// AES-GCM (associated data bound to the witness envelope), HMAC over the exact body, addressed
+/// to this edge, age, skew and replay. Returns the statement (still to be read by the caller).
+pub fn open_witness(
+    store: &KeyStore,
+    keys: &LinkKeys,
+    bus_subject: &str,
+    envelope: &[u8],
+    now_ms: u64,
+    seen: &mut WitnessSeen,
+) -> Result<Value, Refusal> {
+    use Refusal::*;
+    let env: Value = serde_json::from_slice(envelope).map_err(|_| MalformedEnvelope)?;
+    let field = |k: &str| env.get(k).and_then(Value::as_str);
+    if field("envelope") != Some(WITNESS_ENVELOPE) {
+        return Err(MalformedEnvelope);
+    }
+    if bus_subject != witness_subject(&keys.edge_id) || field("edge_id") != Some(&keys.edge_id) {
+        return Err(EdgeMismatch);
+    }
+    if field("key_id") != Some(&keys.key_id) {
+        return Err(UnknownKey);
+    }
+    let sealed = B64
+        .decode(field("sealed").ok_or(MalformedEnvelope)?)
+        .map_err(|_| MalformedEnvelope)?;
+    let plain = store
+        .aes_gcm_open(
+            &keys.aes,
+            &aad_for(WITNESS_ENVELOPE, &keys.edge_id, &keys.key_id),
+            &sealed,
+        )
+        .map_err(|_| BadTag)?
+        .ok_or(BadTag)?;
+    if plain.len() <= BATCH_TAG {
+        return Err(MalformedMessage);
+    }
+    let (tag, body) = plain.split_at(BATCH_TAG);
+    if !store
+        .hmac_sha384_verify(&keys.hmac, body, tag)
+        .map_err(|_| BadSignature)?
+    {
+        return Err(BadSignature);
+    }
+    let mut v: Value = serde_json::from_slice(body).map_err(|_| MalformedMessage)?;
+    if v["witness_schema"].as_str() != Some(WITNESS_ENVELOPE) {
+        return Err(MalformedMessage);
+    }
+    if v["to"].as_str() != Some(&keys.edge_id) {
+        return Err(EdgeMismatch);
+    }
+    let id = v["id"].as_str().ok_or(MalformedMessage)?.to_string();
+    let at = uuid_v7_ms(&id).ok_or(MalformedMessage)?;
+    if at > now_ms.saturating_add(WITNESS_MAX_SKEW_MS) {
+        return Err(FromFuture);
+    }
+    let oldest = now_ms.saturating_sub(WITNESS_MAX_AGE_MS);
+    if at < oldest {
+        return Err(TooOld);
+    }
+    while let Some(first) = seen.by_time.first().cloned() {
+        if first.0 >= oldest {
+            break;
+        }
+        seen.by_time.remove(&first);
+        seen.ids.remove(&first.1);
+    }
+    if !seen.ids.insert(id.clone()) {
+        return Err(Replayed);
+    }
+    seen.by_time.insert((at, id));
+    Ok(v["statement"].take())
+}
+
 /// RH-4 (#420): one batch as the core opened it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Opened {

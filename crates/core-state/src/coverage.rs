@@ -299,6 +299,14 @@ impl CoverageRule {
         out
     }
 
+    /// RH-5 (#421): when the core last accepted a sealed message from the sector's site.
+    pub fn last_seen(&self, sector: &str) -> Option<u64> {
+        self.sites
+            .iter()
+            .find(|s| s.cfg.sector == sector)
+            .map(|s| s.last_seen_ms)
+    }
+
     /// A sector's coverage now.
     pub fn status(&self, sector: &str) -> Option<Coverage> {
         self.sites

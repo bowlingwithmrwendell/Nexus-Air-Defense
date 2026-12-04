@@ -33,6 +33,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use nexus_keystore::{KeyStore, SigningKey};
 use nexus_posture::{hex, unhex, PostureSource, PostureVerifier, Refusal as PostureRefusal};
 use nexus_security::access::{audit_event, Decision, LoginRequest};
+use nexus_security::authz::valid_site;
+pub use nexus_security::authz::Identity;
 use nexus_security::issuer::{check_issuer_allowed, IssuerRefusal};
 use nexus_security::MAX_GRANT_SECONDS;
 use p256::ecdsa::signature::Verifier;
@@ -62,6 +64,10 @@ pub enum Refusal {
     CertExpired,
     CertNotACard,
     CertNoRole,
+    /// A-11: the card names more than one role or more than one site.
+    CertAttributeAmbiguous,
+    /// A-11: the card's site is not a well-formed site name.
+    CertSiteInvalid,
     CertRevoked,
     RevocationListStale,
     CardProofInvalid,
@@ -87,6 +93,8 @@ impl Refusal {
             Self::CertExpired => "CARD_CERT_EXPIRED",
             Self::CertNotACard => "CARD_CERT_NOT_A_CARD",
             Self::CertNoRole => "CARD_CERT_NO_ROLE",
+            Self::CertAttributeAmbiguous => "CARD_CERT_ATTRIBUTE_AMBIGUOUS",
+            Self::CertSiteInvalid => "CARD_CERT_SITE_INVALID",
             Self::CertRevoked => "CARD_CERT_REVOKED",
             Self::RevocationListStale => "REVOCATION_LIST_STALE",
             Self::CardProofInvalid => "CARD_PROOF_INVALID",
@@ -172,6 +180,9 @@ pub struct Grant {
     pub token: String,
     pub principal: String,
     pub role: String,
+    /// A-11: the card's site, carried in the token as `site`. `None`: the holder may view but
+    /// holds no action anywhere (`nexus_security::authz`).
+    pub site: Option<String>,
     pub expires_at: u64,
 }
 
@@ -242,7 +253,8 @@ impl TrustStore {
     /// Also used at the edge for the isolated two-person co-sign (A-5a), so there is one
     /// card check, not two (R-2).
     /// Checks a sign-in card: [`TrustStore::check_card_for`] with the sign-in roles
-    /// (`operator`, `supervisor`). Unchanged by R-2: no other role can sign in.
+    /// (`operator`, `supervisor`, and since A-11 `engineer`). Unchanged by R-2: no other role
+    /// can sign in.
     pub fn check_card(&self, cert_der: &[u8], now: i64) -> Result<(String, String), Refusal> {
         self.check_card_for(cert_der, now, SIGN_IN_ROLES)
     }
@@ -256,6 +268,21 @@ impl TrustStore {
         now: i64,
         roles: &[&str],
     ) -> Result<(String, String), Refusal> {
+        self.check_identity(cert_der, now, roles)
+            .map(|id| (id.principal, id.role))
+    }
+
+    /// A-11: [`TrustStore::check_card_for`], also reading the certificate's site (its locality,
+    /// `L`). The role is the certificate's one OU and the site its one `L`: two of either is
+    /// refused as ambiguous, and a malformed site is refused. No `L` is accepted here, as
+    /// `site: None`, which holds no action (`nexus_security::authz`). Service certificates
+    /// (E-3) pass with `roles = SERVICE_ROLES`.
+    pub fn check_identity(
+        &self,
+        cert_der: &[u8],
+        now: i64,
+        roles: &[&str],
+    ) -> Result<Identity, Refusal> {
         check_issuer_allowed(cert_der).map_err(issuer_refusal)?;
         let (_, ca) =
             X509Certificate::from_der(&self.ca_der).map_err(|_| Refusal::CertUnreadable)?;
@@ -290,16 +317,40 @@ impl TrustStore {
         let first = |it: &mut dyn Iterator<Item = &AttributeTypeAndValue<'_>>| {
             it.next().and_then(|a| a.as_str().ok()).map(str::to_string)
         };
+        // A-11: one role and at most one site per certificate. A card that names two of
+        // either could be read either way, so it is refused (fail closed).
+        if cert.subject().iter_organizational_unit().count() > 1
+            || cert.subject().iter_locality().count() > 1
+        {
+            return Err(Refusal::CertAttributeAmbiguous);
+        }
         let role = first(&mut cert.subject().iter_organizational_unit())
             .filter(|r| roles.contains(&r.as_str()))
             .ok_or(Refusal::CertNoRole)?;
         let principal = first(&mut cert.subject().iter_common_name()).ok_or(Refusal::CertNoRole)?;
-        Ok((principal, role))
+        let site = match cert.subject().iter_locality().next() {
+            None => None,
+            Some(l) => match l.as_str() {
+                Ok(s) if valid_site(s) => Some(s.to_string()),
+                _ => return Err(Refusal::CertSiteInvalid),
+            },
+        };
+        Ok(Identity {
+            principal,
+            role,
+            site,
+        })
     }
 }
 
-/// The roles that may sign in to a console (A-1a). Nothing else, whatever its card says.
-pub const SIGN_IN_ROLES: &[&str] = &["operator", "supervisor"];
+/// The roles that may sign in to a console (A-1a; A-11 adds `engineer`). Nothing else,
+/// whatever its card says. Signing in only opens a session: what each role may then do is
+/// `nexus_security::authz` (an engineer pushes configuration and never controls tracks).
+pub const SIGN_IN_ROLES: &[&str] = &["operator", "supervisor", "engineer"];
+
+/// A-11: the role an automated service's certificate carries. Services never sign in at a
+/// console; they present their own certificate, checked with [`TrustStore::check_identity`].
+pub const SERVICE_ROLES: &[&str] = &["service"];
 
 /// Signature algorithms accepted on card certificates. SHA-1 and anything else is refused.
 fn strong_algorithm(oid: &Oid<'_>) -> bool {
@@ -413,7 +464,13 @@ impl<S: TokenSigner> SignInService<S> {
     ) -> Result<Grant, Refusal> {
         let now_s = unix(now);
         // a. The card certificate.
-        let (principal, role) = self.trust.check_card(req.card_cert, now_s)?;
+        let Identity {
+            principal,
+            role,
+            site,
+        } = self
+            .trust
+            .check_identity(req.card_cert, now_s, SIGN_IN_ROLES)?;
         *who = (principal.clone(), role.clone());
         // b. The card holds the private key: it signed our fresh, unused challenge.
         let issued = self
@@ -430,7 +487,7 @@ impl<S: TokenSigner> SignInService<S> {
         let exp = now_s as u64 + self.token_ttl.as_secs();
         let mut jti = [0u8; 16];
         getrandom::fill(&mut jti).expect("operating system random number generator");
-        let claims: BTreeMap<&str, Value> = [
+        let mut claims: BTreeMap<&str, Value> = [
             ("aud", json!(AUDIENCE)),
             ("device", json!(req.device_id)),
             ("exp", json!(exp)),
@@ -441,6 +498,10 @@ impl<S: TokenSigner> SignInService<S> {
         ]
         .into_iter()
         .collect();
+        // A-11: the site from the card, signed into the token with everything else.
+        if let Some(site) = &site {
+            claims.insert("site", json!(site));
+        }
         let claims = serde_json::to_vec(&claims).expect("claims serialise");
         let sig = self
             .signer
@@ -450,6 +511,7 @@ impl<S: TokenSigner> SignInService<S> {
             token: format!("{TOKEN_PREFIX}.{}.{}", hex(&claims), hex(&sig)),
             principal,
             role,
+            site,
             expires_at: exp,
         })
     }

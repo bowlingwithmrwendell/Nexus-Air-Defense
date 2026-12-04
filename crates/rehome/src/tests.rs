@@ -816,3 +816,43 @@ fn a_replayed_beacon_is_refused_by_the_watch_even_after_the_loss() {
         1_764_800_000_000_000
     );
 }
+
+// ---- RH-4 (#420): the note the neighbour puts in its sealed batch ----------------------------
+
+#[test]
+fn a_note_names_the_site_and_reads_back_unchanged() {
+    for kind in [NoteKind::SensorsRehomed, NoteKind::NoNeighbourRoom] {
+        let n = Note::new(kind, "SW-04");
+        let v = n.to_json();
+        assert_eq!(v["note_schema"], NOTE_SCHEMA);
+        assert_eq!(v["kind"], kind.as_str());
+        // The sender is never in the note: the core takes it from the sealed batch.
+        assert!(
+            v.get("neighbour").is_none() && v.get("from").is_none(),
+            "{v}"
+        );
+        assert_eq!(Note::parse(&v), Ok(n));
+    }
+}
+
+#[test]
+fn a_note_that_is_not_exactly_a_re_home_note_is_refused() {
+    let good = Note::new(NoteKind::SensorsRehomed, "SW-04").to_json();
+    let mut bad = vec![json!(null), json!("sensors_rehomed"), json!({})];
+    for (k, changed) in [
+        ("note_schema", json!("nad.rehome-note.v0")),
+        ("kind", json!("sensors_unhomed")),
+        ("kind", json!(null)),
+        ("site", json!("")),
+        ("site", json!("SW 04")),
+        ("site", json!("S".repeat(65))),
+        ("site", json!(4)),
+    ] {
+        let mut v = good.clone();
+        v[k] = changed;
+        bad.push(v);
+    }
+    for v in bad {
+        assert_eq!(Note::parse(&v), Err("REHOME_NOTE_MALFORMED"), "{v}");
+    }
+}

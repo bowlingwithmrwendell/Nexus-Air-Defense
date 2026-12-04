@@ -73,6 +73,7 @@ fn token(sub: &str, iat: u64) -> String {
         ("iat", json!(iat)),
         ("jti", json!(format!("{sub}-{iat}"))),
         ("role", json!("operator")),
+        ("site", json!("EDGE-US-SW-04")),
         ("sub", json!(sub)),
     ]
     .into_iter()
@@ -113,7 +114,9 @@ fn isolated_site(holders: &[&str], signer: Box<dyn GrantSigner>) -> Site {
     let pki = TestPki::generate().unwrap();
     let trust = TrustStore::new(&pki.ca.cert_der, &pki.crl_der).unwrap();
     let check = CoreTokenCheck::new(&core_key().verifying_key().to_sec1_bytes()).unwrap();
-    let mut e = EdgeSessions::new(EDGE, check).with_cosign(CoSign::new(trust, signer).unwrap());
+    let mut e = EdgeSessions::new(EDGE, check)
+        .with_site("EDGE-US-SW-04")
+        .with_cosign(CoSign::new(trust, signer).unwrap());
     let t0 = SystemTime::now();
     for h in holders {
         let (d, ev) = e.open(
@@ -402,6 +405,7 @@ fn co_sign_is_only_for_an_isolated_edge_with_a_working_key_store() {
     let trust = TrustStore::new(&pki.ca.cert_der, &pki.crl_der).unwrap();
     let check = CoreTokenCheck::new(&core_key().verifying_key().to_sec1_bytes()).unwrap();
     let mut e = EdgeSessions::new(EDGE, check)
+        .with_site("EDGE-US-SW-04")
         .with_cosign(CoSign::new(trust, Box::new(SoftGrants(soft_key()))).unwrap());
     let t0 = SystemTime::now();
     e.open(
@@ -439,7 +443,7 @@ fn co_sign_is_only_for_an_isolated_edge_with_a_working_key_store() {
 
     // An edge with no co-sign desk never grants.
     let check = CoreTokenCheck::new(&core_key().verifying_key().to_sec1_bytes()).unwrap();
-    let mut bare = EdgeSessions::new(EDGE, check);
+    let mut bare = EdgeSessions::new(EDGE, check).with_site("EDGE-US-SW-04");
     assert!(bare.cosign_challenge(t0).is_none());
 }
 

@@ -2639,35 +2639,37 @@ mod link {
     /// C-2: the air picture for the console. Positions are east/north of the site in NM as last
     /// estimated, velocities in knots, and `age_ms` says how old each estimate is, so the console
     /// can move live tracks smoothly between updates. Stale tracks are marked, never hidden.
-    pub fn picture(s: &Shared, now_ms: u64) -> crate::display::Picture {
-        let tracks: Vec<Value> = s
+    ///
+    /// C-4: this only copies what the picture needs while the shared lock is held; the tracks'
+    /// JSON is written by [`PendingPicture::finish`] after the lock is released (TC-S-01).
+    pub fn picture(s: &Shared, now_ms: u64) -> PendingPicture {
+        let rows = s
             .tracker
             .tracks()
-            .map(|t| {
+            .map(|t| crate::display::TrackRow {
+                id: t.id,
+                e: t.x[0],
+                n: t.x[1],
+                ve_kt: t.x[2] * 3600.0,
+                vn_kt: t.x[3] * 3600.0,
+                age_ms: now_ms.saturating_sub(t.last_ms),
+                alt_ft: t.altitude_baro_ft.or(t.altitude_geo_ft),
+                squawk: t.squawk.clone(),
+                callsign: t.callsign.clone(),
+                stale: t.stale,
                 // R-6: the nearest airfield, from the track's position (display only).
-                let near =
-                    crate::airfields::nearest(&s.airfields, t.x[0], t.x[1]).map(|f| f.id.clone());
-                json!({
-                    "near": near,
-                    "id": format!("{EDGE_NODE_ID}-T{:05}", t.id),
-                    "e": t.x[0], "n": t.x[1],
-                    "ve_kt": t.x[2] * 3600.0, "vn_kt": t.x[3] * 3600.0,
-                    "age_ms": now_ms.saturating_sub(t.last_ms),
-                    "alt_ft": t.altitude_baro_ft.or(t.altitude_geo_ft),
-                    "squawk": t.squawk, "callsign": t.callsign,
-                    "stale": t.stale,
-                    // C-4: what the console's declutter filters work on. The classification
-                    // is the track message's own; the sources are every sensor that has
-                    // updated the track ("sac/sic", as the feed-health header names them).
-                    "class": t.classification(),
-                    "sources": t.sources.keys().map(|k| k.to_string()).collect::<Vec<_>>(),
-                })
+                near: crate::airfields::nearest(&s.airfields, t.x[0], t.x[1]).map(|f| f.id.clone()),
+                // C-4: what the console's declutter filters work on. The classification is
+                // the track message's own; the sources are every sensor that has updated the
+                // track ("sac/sic", as the feed-health header names them).
+                class: t.classification(),
+                sources: t.sources.keys().map(|k| (k.sac, k.sic)).collect(),
             })
             .collect();
-        crate::display::Picture {
+        PendingPicture {
             at_ms: now_ms,
             link: s.monitor.status().as_str(),
-            tracks_json: Value::Array(tracks).to_string(),
+            rows,
             // R-3: every console sees whether the aerodrome data is out of date.
             airfields_json: crate::airfields::layer_json(s),
             feeds_json: feeds_json(s),
@@ -2680,6 +2682,32 @@ mod link {
         }
     }
 
+    /// C-4: a picture whose tracks are not yet written as JSON (see [`picture`]).
+    pub struct PendingPicture {
+        at_ms: u64,
+        link: &'static str,
+        rows: Vec<crate::display::TrackRow>,
+        airfields_json: String,
+        feeds_json: String,
+        mode: &'static str,
+        aero_json: String,
+    }
+
+    impl PendingPicture {
+        /// Writes the tracks' JSON. Called with no lock held.
+        pub fn finish(self) -> crate::display::Picture {
+            crate::display::Picture {
+                at_ms: self.at_ms,
+                link: self.link,
+                tracks_json: crate::display::tracks_json(EDGE_NODE_ID, &self.rows),
+                airfields_json: self.airfields_json,
+                feeds_json: self.feeds_json,
+                mode: self.mode,
+                aero_json: self.aero_json,
+            }
+        }
+    }
+
     pub fn spawn_monitor(
         shared: Arc<Mutex<Shared>>,
         started: Instant,
@@ -2687,6 +2715,7 @@ mod link {
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || loop {
             std::thread::sleep(TICK);
+            let mut pending: Option<PendingPicture> = None;
             let mut s = shared.lock().unwrap();
             // Read the clock only once the lock is held (bug #216): read before, a tick that
             // waited for the lock stamped islanding earlier than the cut that caused it.
@@ -2708,16 +2737,16 @@ mod link {
             forward_alerts(&mut s);
             let sample = (!s.probe_paused).then_some(s.link);
             let changed = s.monitor.tick(now_ms, sample);
-            // C-2: a new air picture for the display, at most every 50 ms. Lock order is always
-            // shared → feed; the display thread takes only the feed, so it never waits on us.
+            // C-2: a new air picture for the display, at most every 50 ms. The display thread
+            // takes only the feed, so it never waits on us. C-4: the rows are copied here and
+            // the JSON is written after the shared lock is released (end of the tick).
             if changed.is_some()
                 || s.picture_ms
                     .is_none_or(|p| now_ms.saturating_sub(p) >= PICTURE_EVERY_MS)
             {
                 crate::airfields::refresh(&mut s);
-                let p = picture(&s, now_ms);
+                pending = Some(picture(&s, now_ms));
                 s.picture_ms = Some(now_ms);
-                feed.lock().unwrap().picture = Some(p);
             }
             if let Some(c) = changed {
                 record(&mut s.events, &c);
@@ -2758,6 +2787,13 @@ mod link {
             // A-5b: a grant that runs out ends on the tick it expires.
             for audit in s.sessions.expire_grants(SystemTime::now()) {
                 audit_locked(&mut s, now_ms, audit);
+            }
+            // C-4: the picture's JSON is written with the shared lock released, so ingest
+            // never waits on the display. Only the feed's own lock is taken to hand it over.
+            drop(s);
+            if let Some(p) = pending {
+                let p = p.finish();
+                feed.lock().unwrap().picture = Some(p);
             }
         })
     }

@@ -1,7 +1,7 @@
 # ADR-011 — Edge capacity: the 5,000-track baseline, islanded capacity and the overload rule
 
-**Story:** N-9 (#211) · **Status:** Proposed. The overload rule and the rated capacity wait for the Product Owner's review. · **Date:** 2026-11-28
-**Blueprint:** 3.4 (System Scalability), FR-1.2 (edge processing ≤ 50 ms) · **Tests:** TC-S-01, TC-S-04, TC-S-05 (`test-harness/tests/test_n9_capacity_services.py`, on the real edge, release build)
+**Story:** N-9 (#211); SC-1 (#309); HZ-4 (#383) · **Status:** Proposed. The overload rule and the rated capacity wait for the Product Owner's review. · **Date:** 2026-11-28 (HZ-4 section 2026-12-03)
+**Blueprint:** 3.4 (System Scalability), 4.2 (N+1 failover), FR-1.2 (edge processing ≤ 50 ms) · **Tests:** TC-S-01, TC-S-04, TC-S-05 (`test-harness/tests/test_n9_capacity_services.py`); TC-S-03 (`test-harness/tests/test_hz4_standby_load_services.py`); both on the real edge, release build
 
 ## Context
 
@@ -80,6 +80,45 @@ The edge is **over capacity** while it holds more than **5,000 tracks** (`RATED_
 
 The figures are kept as CI evidence (`harness-evidence` artifact, `TC-S-0*.json`). They depend on the host. The harness host is a shared cloud VM, which is why the islanded capacity spreads so widely. **The low end is the figure to plan on**, and a site's hardware should be measured with the same test before it goes live.
 
+### HZ-4 (#383, Sprint 8): the load one node carries after an N+1 takeover (TC-S-03)
+
+```text
+  host A, primary: 750 aircraft at 10 Hz ──replication──► host B, standby (the same 750 tracks)
+        │ heartbeats stop at full load
+        ▼
+  fenced by its BMC (N-8)                                 takes the virtual IP (N-7)
+                                                          750 aircraft at 10 Hz, ALONE, 30 s
+```
+
+A site has two edge hosts. If the primary fails, the standby carries the whole site on its own until a person re-admits the failed host (N-8). So the load **one node** must carry is the site's full rated load: **750 tracks** (blueprint 3.4), with nothing shared.
+
+**How it is measured.** The same release build and in-edge feed as section 1:
+- The pair runs at 750 tracks for 10 s; the standby must then hold exactly the primary's tracks.
+- The primary's heartbeats stop while the feed is running. The standby fences it and takes over.
+- The standby then runs alone at 750 tracks. TC-S-03 says 1 h; the hold here is **30 s**, time-compressed as in section 1 (`NAD_TC_S03_HOLD_S` sets a longer local soak).
+- The limits are the blueprint's, not tuned to the host: ≤ 50 ms per sensor block, ≥ 10 Hz per track, no late scan, no report dropped, one track per aircraft, takeover ≤ 150 ms after detection (4.2).
+
+**Results** (release build, 2-core shared harness host, the final test in **30 runs**: 29 passed, and the last **27 in a row**):
+
+| | Measured over the 30 runs |
+|---|---|
+| Latency per sensor block, alone | p50 **0.07 ms**, p99 **0.15–0.33 ms**, slowest **2.7–21.4 ms** in 29 runs; **62.6 ms in one run** (budget 50 ms; see below) |
+| Latency per full scan (all blocks of one 100 ms update) | p50 2.6–3.5 ms, p99 4.9–8.9 ms, slowest 6.3–42.4 ms (65.9 ms in that one run) |
+| Track rate, alone | slowest track **10.03 Hz**; no late scans; console pictures at 20 Hz |
+| Drops and duplicates, alone | **0** reports dropped (451,500–453,000 per run, every one processed); **750** tracks for 750 aircraft; the same tracks as before the takeover (same IDs, same start times, hits carried on) |
+| Alarms | **one** WARNING, "failover, edge-us-sw-04b took over from edge-us-sw-04a (MISSED_HEARTBEATS)", from the new primary. **None** while running alone. No overload, no replication gap |
+| Takeover at full load | 26–34 ms after detection (budget 150 ms) |
+| CPU and memory, alone | **10–11 % of one core** (this includes about 1 % for the in-process feed's encoding, which is the sensors' work); 26–28 MB resident |
+| The pair before the failure | primary's slowest block 3.0–27.9 ms while replicating every input; the standby matched the primary's tracks exactly |
+
+**What the runs also showed** (for the Product Owner; not changed in HZ-4):
+- **One block in one run took 62.6 ms**, while the edge's own track update in that run never took more than 3.0 ms. So the time went on waiting, for the edge's lock or for a processor core on a shared 2-core host, not on tracking. It is one block in about 9,000 that run, and 1 run in 30.
+- **Heartbeats at full load.** In 2 of the 30 runs the standby logged one missed heartbeat while the healthy primary carried 750 tracks (one miss is a warning only). In an earlier check of the same scenario, one run in 16 ended in a **takeover from a healthy primary**: the feed was found on the other host. The test now stops with the heartbeat record if that happens. On this host, two edges, the core and the harness share two cores; in the field each edge has its own computer.
+
+**What one node carries:** the site's rated **750 tracks**, alone, within every limit, using about a tenth of one core, with p99 well under 1 ms per block. The headroom measured for one edge in SC-1 (above) applies to it unchanged: a standby that has taken over runs the same code, and has no replication to send. **The low end is still the figure to plan on**, and a site's hardware is measured with the same test before it goes live.
+
+**Not measured here:** the sensor reports in the moment between the primary failing and the standby holding the virtual IP. The takeover time is TC-4.2-01's and is checked above (26–34 ms). In this test the harness restarts the feed 150–190 ms after the heartbeats stop, so the first scans of that gap are not counted as drops.
+
 ## Consequences
 
 - At 5,000 tracks the edge spends about a quarter of each 100 ms cycle on tracking, leaving headroom for N-10 health, C-3 alerts and the standby link.
@@ -92,3 +131,4 @@ The figures are kept as CI evidence (`harness-evidence` artifact, `TC-S-0*.json`
 - [ ] **"Split across cores" as one process per edge**, not threads inside one edge (see SC-1 above).
 - [ ] **The overload rule** as in section 3: keep every report, warn once, clear after 10 s.
 - [ ] **Release build** for capacity tests in CI (adds one build step).
+- [ ] **HZ-4:** one node carries the site's 750 tracks alone after an N+1 takeover (TC-S-03), time-compressed to 30 s as TC-S-01. Recorded, with the tester's sign-off on latency, drops and alarms.

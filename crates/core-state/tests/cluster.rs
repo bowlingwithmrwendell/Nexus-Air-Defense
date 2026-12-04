@@ -1886,3 +1886,75 @@ async fn a_primary_site_cut_and_restored_never_fails_back_without_approval() {
         "nobody active 15 s after the restore"
     );
 }
+
+/// #449: on the secondary, "Fail over now" goes to the primary, so it is a failback: refused
+/// `PRIMARY_NOT_RESYNCED` (and audited) until the restored primary is failback ready, then
+/// carried out as a failback (the primary active, the secondary standing by).
+#[tokio::test(flavor = "multi_thread")]
+async fn fail_over_now_on_the_secondary_waits_for_the_primary_to_be_failback_ready() {
+    use nexus_core_state::failover::Role;
+    let Some(bin) = server_binary() else { return };
+    let c = Cluster::start(bin);
+    let _ = open(&c).await;
+    let origin = origin_now();
+    let (a, b) = core_a_lost_and_restored(&c, origin).await;
+    // B must have heard the restored A, or the refusal would be NO_OTHER_CORE.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !b.peer_resynced(),
+        "A already failback ready: the stable period ({FB_STABLE_MS} ms) has not passed"
+    );
+    let t_asked = b.now_ms();
+    assert_eq!(
+        b.request_fail_over_now("sup.okafor", FAILBACK_APPROVER_ROLE),
+        Err("PRIMARY_NOT_RESYNCED".into())
+    );
+    let mut b_events = Vec::new();
+    let refused = collect_until(&b, &mut b_events, Duration::from_secs(1), |e| {
+        e["kind"] == "audit"
+            && e["payload"]["automated_response_taken"] == "FAIL_OVER_REFUSED PRIMARY_NOT_RESYNCED"
+    })
+    .await;
+    assert!(refused.is_some(), "refusal audited: {b_events:?}");
+    let p = &refused.unwrap()["payload"];
+    assert_eq!(p["actor"]["principal_id"], "sup.okafor");
+    assert_eq!(p["decision"], "DENY");
+    // Nothing moved.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    b_events.extend(b.drain_events());
+    assert_eq!(
+        (a.role(), b.role()),
+        (Some(Role::Standby), Some(Role::Active))
+    );
+    assert!(
+        !b_events
+            .iter()
+            .any(|e| e["kind"] == "core_failover_started"),
+        "no hand-over started: {b_events:?}"
+    );
+
+    // Once A is failback ready, the same control goes through, as a failback.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !b.peer_resynced() {
+        assert!(Instant::now() < deadline, "A never failback ready");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ready_after = b.now_ms() - t_asked;
+    let t_ok = b.now_ms();
+    assert_eq!(
+        b.request_fail_over_now("sup.okafor", FAILBACK_APPROVER_ROLE),
+        Ok(())
+    );
+    wait_roles(&a, &b, Role::Active, Role::Standby, Duration::from_secs(15)).await;
+    let back_ms = b.now_ms() - t_ok;
+    let started = collect_until(&b, &mut b_events, Duration::from_secs(2), |e| {
+        e["kind"] == "core_failback_started"
+    })
+    .await;
+    assert!(started.is_some(), "carried out as a failback: {b_events:?}");
+    b_events.extend(b.drain_events());
+    assert!(b_events.iter().any(|e| e["kind"] == "audit"
+        && e["payload"]["automated_response_taken"] == "OPERATOR_FAIL_OVER_NOW"
+        && e["payload"]["decision"] == "ALLOW"));
+    eprintln!("BUG449_READY_AFTER_REFUSAL_MS {ready_after} PRIMARY_ACTIVE_AFTER_MS {back_ms}");
+}

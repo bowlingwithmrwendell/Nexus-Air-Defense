@@ -50,6 +50,27 @@ pub const COPY_BUDGET: Duration = Duration::from_millis(60);
 /// CORE-5: once its copy is complete, a standby checks the store for new records this often.
 pub const RESYNC_CHECK_MS: u64 = 200;
 
+/// Why a supervisor's "Fail over now" on the active core is refused now, if so (#449).
+///
+/// - `NO_OTHER_CORE`: the other core was not heard within 500 ms.
+/// - `PRIMARY_NOT_RESYNCED`: this core is not the primary, so failing over is failing back,
+///   and the primary is not failback ready (its copy complete for the stable period, said
+///   within the last 500 ms): the same check, and refusal, as "Approve failback" (CORE-5).
+pub fn fail_over_now_refused(
+    fo: &Failover,
+    primary: bool,
+    peer_ready: bool,
+    now_ms: u64,
+) -> Option<&'static str> {
+    if !fo.peer_alive(now_ms) {
+        Some("NO_OTHER_CORE")
+    } else if !primary && !peer_ready {
+        Some("PRIMARY_NOT_RESYNCED")
+    } else {
+        None
+    }
+}
+
 /// Why an automatic handover (DEGRADED, or a predicted failure) must not happen now, if so.
 ///
 /// - `NO_OTHER_CORE`: the other core was not heard within 500 ms; handing over would only
@@ -330,8 +351,9 @@ impl Node {
     /// C-7: "Fail over now" from the console, pressed by `principal` holding `role` (both from
     /// their card). Refused at once, and audited, unless `role` is the shift supervisor's
     /// ([`FAILBACK_APPROVER_ROLE`]), this core is active and no hand-over is already under way.
-    /// Otherwise the loop decides on its next tick (refusing `NO_OTHER_CORE` when the other core
-    /// is not running) and audits it; this waits up to [`FAIL_OVER_DECIDE_MS`] for that
+    /// Otherwise the loop decides on its next tick and audits it: it refuses `NO_OTHER_CORE`
+    /// when the other core is not running and, on the secondary, `PRIMARY_NOT_RESYNCED` until
+    /// the primary is failback ready (#449: failing over to the primary is a failback, CORE-5); this waits up to [`FAIL_OVER_DECIDE_MS`] for that
     /// decision. A request the loop has not taken by then is withdrawn and refused. `Err` gives
     /// the refusal reason.
     pub fn request_fail_over_now(&self, principal: &str, role: &str) -> Result<(), String> {
@@ -819,7 +841,12 @@ where
                 let mut g = sh.lock().unwrap();
                 (g.predicted_score, g.metrics.clone(), g.fail_over_now.take())
             };
-            if let Some(principal) = operator.as_ref().filter(|_| !fo.peer_alive(t())) {
+            // #449: on the secondary, the only core to fail over to is the primary: that is a
+            // failback, so it needs the primary failback ready (CORE-5), as "Approve failback".
+            let refused = operator.as_ref().and_then(|_| {
+                fail_over_now_refused(&fo, cfg.primary, sh.lock().unwrap().peer_ready(t()), t())
+            });
+            if let (Some(principal), Some(why)) = (operator.as_ref(), refused) {
                 emit(audit(
                     t(),
                     &cfg.core_id,
@@ -827,9 +854,11 @@ where
                     "ATC_SHIFT_SUPERVISOR",
                     nexus_security::access::Decision::Deny,
                     &[],
-                    "FAIL_OVER_REFUSED NO_OTHER_CORE",
+                    &format!("FAIL_OVER_REFUSED {why}"),
                 ));
-                sh.lock().unwrap().fail_over_outcome = Some(Err("NO_OTHER_CORE".into()));
+                emit(json!({"kind": "core_fail_over_refused", "t_ms": t(),
+                            "core": cfg.core_id, "reason": why, "by": principal}));
+                sh.lock().unwrap().fail_over_outcome = Some(Err(why.into()));
             } else if let Some(principal) = operator {
                 sh.lock().unwrap().fail_over_outcome = Some(Ok(()));
                 emit(audit(
@@ -845,7 +874,17 @@ where
                     json!({"kind": "core_failover_started", "t_ms": t(), "core": cfg.core_id,
                             "cause": "OPERATOR_FAIL_OVER_NOW", "by": principal}),
                 );
-                let acts = fo.on(Event::SelfDegraded { at_ms: t() });
+                let acts = if cfg.primary {
+                    fo.on(Event::SelfDegraded { at_ms: t() })
+                } else {
+                    // A failback: carried out as one (it aborts and stays active if the
+                    // primary does not take over, instead of releasing the lease to nobody).
+                    emit(
+                        json!({"kind": "core_failback_started", "t_ms": t(), "core": cfg.core_id,
+                                "to": cfg.peer_id, "by": principal}),
+                    );
+                    fo.on(Event::FailbackApproved { at_ms: t() })
+                };
                 apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
             } else if let Some(score) = score {
                 if now.saturating_sub(last_prediction) >= PREDICTOR_EVAL_MS {
@@ -1234,6 +1273,36 @@ mod tests {
         for primary in [true, false] {
             assert_eq!(
                 automatic_handover_held(&fo, primary, 1_401),
+                Some("NO_OTHER_CORE")
+            );
+        }
+    }
+
+    #[test]
+    fn fail_over_now_on_the_secondary_needs_the_primary_failback_ready() {
+        // #449: the other core heard 100 ms ago.
+        let mut fo = Failover::new(true, 0);
+        fo.on(Event::Heartbeat {
+            at_ms: 900,
+            role: Role::Standby,
+        });
+        assert_eq!(
+            fail_over_now_refused(&fo, true, false, 1_000),
+            None,
+            "primary: unchanged"
+        );
+        assert_eq!(
+            fail_over_now_refused(&fo, false, false, 1_000),
+            Some("PRIMARY_NOT_RESYNCED")
+        );
+        assert_eq!(
+            fail_over_now_refused(&fo, false, true, 1_000),
+            None,
+            "failback ready"
+        );
+        for (primary, ready) in [(true, true), (false, true), (false, false)] {
+            assert_eq!(
+                fail_over_now_refused(&fo, primary, ready, 1_401),
                 Some("NO_OTHER_CORE")
             );
         }

@@ -148,6 +148,11 @@ def test_a_supervisor_fails_over_and_approves_failback_from_the_console(cores):
     assert s["failback_blocked"] == "PRIMARY_NOT_RESYNCED", s
     status, body = act(t, pki, other, "failback", "supervisor")
     assert status == 403 and body["reason"] == "PRIMARY_NOT_RESYNCED", (status, body)
+    # #449: "Fail over now" on the secondary would go to the primary: a failback, so it is
+    # not offered either, and refused (here the primary is down: NO_OTHER_CORE).
+    assert s["fail_over_now"] is False, s
+    status, body = act(t, pki, other, "now", "supervisor")
+    assert status == 403 and body["reason"] in ("NO_OTHER_CORE", "PRIMARY_NOT_RESYNCED"), (status, body)
     t.wait(6000, step=50)              # as TC-4.3-08: the site stays dark past the 5 s rule
     assert t._core_role(other) == "ACTIVE", core_events(t)
 
@@ -158,6 +163,7 @@ def test_a_supervisor_fails_over_and_approves_failback_from_the_console(cores):
         assert time.monotonic() < deadline, f"failback never shown ready: {s}\n{core_events(t)}"
         time.sleep(0.05)
     assert s["failback"] is True and s["failback_blocked"] is None, s
+    assert s["fail_over_now"] is True, "offered once the primary is failback ready (#449)"
     assert state(t, pki, other, "operator")["may_act"] is False, "still no control for an operator"
 
     # One click: "Approve failback".

@@ -51,6 +51,7 @@ pub fn token(sub: &str, iat: u64) -> String {
         ("iat", json!(iat)),
         ("jti", json!(format!("{sub}-{iat}"))),
         ("role", json!("operator")),
+        ("site", json!("EDGE-US-SW-04")),
         ("sub", json!(sub)),
     ]
     .into_iter()
@@ -80,6 +81,7 @@ pub fn isolated_site() -> Site {
     let trust = TrustStore::new(&pki.ca.cert_der, &pki.crl_der).unwrap();
     let check = CoreTokenCheck::new(&core_token_key().verifying_key().to_sec1_bytes()).unwrap();
     let mut e = EdgeSessions::new(EDGE, check)
+        .with_site("EDGE-US-SW-04")
         .with_cosign(CoSign::new(trust, Box::new(SoftGrants(random_key()))).unwrap());
     let t0 = SystemTime::now() - Duration::from_secs(120);
     let (d, ev) = e.open(

@@ -27,6 +27,7 @@ fn token(sub: &str, iat: u64, jti: &str) -> String {
         ("iat", json!(iat)),
         ("jti", json!(jti)),
         ("role", json!("operator")),
+        ("site", json!("EDGE-US-SW-04")),
         ("sub", json!(sub)),
     ]
     .into_iter()
@@ -46,7 +47,7 @@ struct Edge {
 fn rejoined() -> Edge {
     let t0 = SystemTime::now() - Duration::from_secs(120);
     let check = CoreTokenCheck::new(&core_key().verifying_key().to_sec1_bytes()).unwrap();
-    let mut e = EdgeSessions::new("edge-a", check);
+    let mut e = EdgeSessions::new("edge-a", check).with_site("EDGE-US-SW-04");
     let first = token("op.alvarez", secs(t0), "aaaa");
     let (d, _) = e.open(
         "op.alvarez",
@@ -132,7 +133,7 @@ fn another_persons_sign_in_cannot_take_over_the_session() {
 #[test]
 fn no_new_sign_in_is_accepted_while_still_isolated() {
     let check = CoreTokenCheck::new(&core_key().verifying_key().to_sec1_bytes()).unwrap();
-    let mut e = EdgeSessions::new("edge-a", check);
+    let mut e = EdgeSessions::new("edge-a", check).with_site("EDGE-US-SW-04");
     let t0 = SystemTime::now() - Duration::from_secs(120);
     open(&mut e, &token("op.alvarez", secs(t0), "aaaa"), t0);
     e.islanded(t0 + Duration::from_secs(60));
@@ -169,7 +170,7 @@ fn the_token_already_held_is_not_a_new_sign_in_even_within_the_same_second() {
     // Cut, new sign-in and a second cut all in the same second: the issue time alone cannot
     // tell the tokens apart, so the token id must.
     let check = CoreTokenCheck::new(&core_key().verifying_key().to_sec1_bytes()).unwrap();
-    let mut e = EdgeSessions::new("edge-a", check);
+    let mut e = EdgeSessions::new("edge-a", check).with_site("EDGE-US-SW-04");
     let t0 = UNIX_EPOCH + Duration::from_secs(secs(SystemTime::now()) - 120);
     open(&mut e, &token("op.alvarez", secs(t0), "aaaa"), t0);
     let t_cut = t0 + Duration::from_secs(60);
@@ -187,7 +188,7 @@ fn the_token_already_held_is_not_a_new_sign_in_even_within_the_same_second() {
 #[test]
 fn the_same_person_signing_in_again_renews_a_control_session() {
     let check = CoreTokenCheck::new(&core_key().verifying_key().to_sec1_bytes()).unwrap();
-    let mut e = EdgeSessions::new("edge-a", check);
+    let mut e = EdgeSessions::new("edge-a", check).with_site("EDGE-US-SW-04");
     let t0 = SystemTime::now() - Duration::from_secs(600);
     open(&mut e, &token("op.alvarez", secs(t0), "aaaa"), t0);
     let t1 = t0 + Duration::from_secs(500);

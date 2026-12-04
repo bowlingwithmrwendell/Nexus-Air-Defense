@@ -1050,8 +1050,14 @@ class ServicesTarget(Target):
     # ---- edge sessions (A-3): sign-in, session mode and control at the edge --------------
     # The harness signs in through a throwaway stand-in for the core's token key, built into
     # harness builds only. The edge checks every token exactly as it checks a real core's.
-    def edge_login(self, principal: str, local: bool = True) -> str:
-        r = self._need("nexus-edge", "edge_sessions").call("edge_login", principal=principal, local=local)
+    def edge_login(self, principal: str, local: bool = True, **identity: Any) -> str:
+        """A-11: `role="engineer"` and `site="EDGE-US-SE-02"` (or `site=None`, a card naming no
+        site) change what the test core signs in; by default an operator at the edge's own site."""
+        unknown = set(identity) - {"role", "site"}
+        if unknown:
+            raise TypeError(f"edge_login: unknown {sorted(unknown)}")
+        r = self._need("nexus-edge", "edge_sessions").call("edge_login", principal=principal, local=local,
+                                                            **identity)
         self._pull_events()
         return r["decision"]
 

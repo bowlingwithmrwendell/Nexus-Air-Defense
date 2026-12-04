@@ -1222,6 +1222,7 @@ dependencies = [
 name = "nexus-system-picture"
 version = "0.1.0"
 dependencies = [
+ "nexus-rehome",
  "serde_json",
 ]
 

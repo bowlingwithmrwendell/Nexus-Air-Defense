@@ -89,7 +89,27 @@ In every run nothing was bound at a neighbour that declined, and none of its own
 - **A cut between a healthy site and its neighbour** (RH-1's open point) is unchanged by RH-2. A neighbour with no room never takes the feeds, so a cut cannot move them to a full neighbour.
 - **Stale declines.** The decline markers belong to one loss of the site. Clearing them (with the route) when the site returns is RH-3's controlled return.
 
-## Amendment 2 — RH-4 (#420): neighbours tell the core
+## Amendment 2 — #394: keeping track IDs in the core's picture
+
+**Date:** 2026-12-03 · **Blueprint:** 4.5 · **Tests:** `crates/system-picture/tests/rehome_ids.rs` (8), `services/core/src/intake.rs` (1, with CORE-6's real coverage rule)
+
+```text
+ site LOST (CORE-6) ─► its tracks stale; a stale track is never joined by kinematics (CORR-1)
+ REHOMED (neighbour N) ─► Picture::rehomed(site edges, N, last heard)
+    the site's stale tracks wait; N's new tracks (also those that came before the core heard
+    of the re-home) go through carry_ids (gate 5 km, positions flown to one time):
+      same discrete Mode 3/A code, once on each side ─► the old SYS-ID, live through N
+      anything else ─► a new SYS-ID; the old one stays stale and times out (20 s)
+ LIVE (the site's own edge back) ─► Picture::site_back
+```
+
+1. **Where:** in the core's system picture (`crates/system-picture`), driven by CORE-6's coverage changes. The core runs the matching whenever its coverage rule reports REHOMED; telling the core about a re-home is RH-4 (#420).
+2. **Only the Mode 3/A part of the rule applies today.** `telemetry.track.v2` carries no 24-bit aircraft address (`additionalProperties: false`), so the core cannot match by address. Aircraft without a discrete code always get a new ID (safe side).
+3. **A stale track is never joined by kinematics, and a frozen member never splits a live aircraft.** Before #394, a new track near a stale one could take its ID by CORR-1's motion gate (a guess), and a live aircraft drifting from a lost site's frozen member could be split off under a new ID.
+4. **A track that arrived before the core heard of the re-home** is a new track for that short time. If it is a certain match, it then takes the old ID and its short-lived ID is retired (`track_id_kept` with `replaces`).
+5. **A track the neighbour already had** keeps its own live ID. Its code still counts when the core checks that a code appears only once.
+
+## Amendment 3 — RH-4 (#420): neighbours tell the core
 
 **Date:** 2026-12-03 · **Blueprint:** 4.5 · **Tests:** `crates/core-state` `rehome_notes` (10 unit tests), `crates/rehome` (2), `crates/track-link/tests/link.rs` (1, key store), `services/core/tests/run.rs` (3, the shipped core over mTLS NATS), `services/edge/tests/run.rs` `rh4` (2, the neighbour edge itself, harness build)
 

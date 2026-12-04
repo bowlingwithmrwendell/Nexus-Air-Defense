@@ -808,9 +808,12 @@ fn a_listed_neighbours_rehome_note_moves_a_lost_sector_to_rehomed() {
     assert_eq!(acc[0]["from"], json!(n1));
     assert_eq!(acc[0]["audit"]["decision"], "ALLOW");
     assert_eq!(rehomed["neighbour"], json!(n1));
+    // Since #394 (track IDs across a re-home, merged before RH-4): the site's old track stays
+    // stale until the neighbour's own track for that aircraft arrives and is matched; this test
+    // sends no neighbour track, so the one old track is still shown stale, never live.
     assert_eq!(
-        rehomed["stale_tracks"], 0,
-        "the neighbour carries them: {rehomed}"
+        rehomed["stale_tracks"], 1,
+        "the old track waits for the neighbour's matching track: {rehomed}"
     );
     let (lost_ms, re_ms) = (
         site_lost[0]["t_ms"].as_u64().unwrap(),

@@ -23,6 +23,9 @@
 //! * While isolated, no session opens at all.
 //! * Control needs a session in `CONTROL` mode **and** a connected edge **and** an unexpired
 //!   token. Anything else is `DENY`.
+//! * A-11: **and** the holder's role holds that action at this edge's own site
+//!   (`nexus_security::authz`, [`EdgeSessions::with_site`]). Default deny: an unknown action or
+//!   role, no site on either side, or another site's card is refused and audited.
 //! * Seeing never stops: every open session, read-only included, can view.
 //! * Rejoining the core changes no mode. Sessions stay `READ_ONLY` until the operator signs
 //!   in again at the core (A-8, #35): a **new** token for the same person, issued after the
@@ -51,6 +54,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use nexus_revocation::RevocationGuard;
 use nexus_security::access::{audit_event, Decision, LinkState, LoginRequest};
+use nexus_security::authz;
 use nexus_security::MAX_GRANT_SECONDS;
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature, VerifyingKey};
@@ -94,6 +98,8 @@ pub struct TokenClaims {
     pub issued_at: u64,
     pub expires_at: u64,
     pub token_id: String,
+    /// A-11: the holder's site, from their card through the core. `None` holds no action.
+    pub site: Option<String>,
 }
 
 /// Checks core tokens with the core's public key only.
@@ -166,6 +172,12 @@ impl CoreTokenCheck {
             issued_at: iat,
             expires_at: exp,
             token_id: text("jti")?,
+            // A-11: absent is allowed (the holder then holds no action); present but not
+            // text is a malformed token.
+            site: match claims.get("site") {
+                None => None,
+                Some(v) => Some(v.as_str().ok_or(TokenRefusal::Malformed)?.to_string()),
+            },
         })
     }
 }
@@ -275,6 +287,8 @@ pub struct EdgeSessions {
     isolated_actions: Vec<IsolatedAction>,
     /// When the edge last rejoined (A-7b: the isolation window in the P1).
     rejoined_at: Option<u64>,
+    /// A-11: the site this edge serves. Unset: no control action is allowed (fail closed).
+    site: Option<String>,
 }
 
 /// One control action taken under an isolated grant, with both cards that allowed it.
@@ -321,7 +335,15 @@ impl EdgeSessions {
             sync_pending: false,
             isolated_actions: Vec::new(),
             rejoined_at: None,
+            site: None,
         }
+    }
+
+    /// A-11: the site this edge serves (from its signed site configuration). Control actions
+    /// are decided by `nexus_security::authz` against it: without it, none is allowed.
+    pub fn with_site(mut self, site: &str) -> Self {
+        self.site = Some(site.to_string());
+        self
     }
 
     /// Adds the core's revocation lists (A-6) to this edge (A-7a).
@@ -927,6 +949,17 @@ impl EdgeSessions {
             return (Decision::Deny, ev);
         };
         let (isolated_grant, refusal) = self.control_refusal(s, now);
+        // A-11: and the role, action and site rule (default deny; FR-3.1, Q4).
+        let refusal = refusal.or_else(|| {
+            let id = authz::Identity {
+                principal: s.claims.principal.clone(),
+                role: s.claims.role.clone(),
+                site: s.claims.site.clone(),
+            };
+            authz::authorize(&id, action, self.site.as_deref())
+                .err()
+                .map(authz::Refusal::indicator)
+        });
         let (decision, inds, response): (Decision, Vec<&str>, &str) = match refusal {
             Some(r) => (Decision::Deny, vec![r], "ACTION_REFUSED"),
             None => (Decision::Allow, vec![], "NONE"),

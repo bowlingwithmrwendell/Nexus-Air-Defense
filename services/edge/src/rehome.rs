@@ -15,6 +15,13 @@
 //!     lost the race: rehome_stood_back, nothing bound
 //! ```
 //!
+//! RH-4 (#420): the neighbour tells the core. With `core` in the watch request (the bus files
+//! and this node's link key id), the neighbour that sent `sensors_rehomed`, or the one that sent
+//! `rehome_no_neighbour_room`, seals a note (`nexus_rehome::Note`) into a batch of its own with
+//! its own N-4 link keys and publishes it on `nad.track.<node>` (`nexus_uplink::Sender`), until
+//! the bus confirms it or [`NOTE_SEND_FOR_MS`] has passed: `rehome_note_sent`, or
+//! `rehome_note_unsent` and a Caution (the core then relies on CORE-6's deadline).
+//!
 //! The sensors' secondary feed path and the route are simulated in the harness (as N-7's
 //! virtual IP); the decision logic is `nexus-rehome`. Settings come in the request; the key
 //! store settings and PIN from the environment, never the channel.
@@ -26,11 +33,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use nexus_keystore::{KeyStore, SecretKey, SecretKind};
 use nexus_rehome::{
-    beacon_tracks, may_claim_now, FeedRoute, Kind, Room, RouteError, SiteConfig, SiteLost,
-    SiteWatch, P1_AUDIENCE,
+    beacon_tracks, may_claim_now, FeedRoute, Kind, Note, NoteKind, Room, RouteError, SiteConfig,
+    SiteLost, SiteWatch, P1_AUDIENCE,
 };
 use nexus_security::access::{audit_event, Decision, LoginRequest};
 use nexus_standby::{DetectorConfig, Heartbeat, Mac};
+use nexus_track_link::LinkKeys;
+use nexus_uplink::{BusConfig, Sender};
 use serde_json::{json, Value};
 
 use crate::cluster;
@@ -38,6 +47,47 @@ use crate::link;
 
 /// A refused beacon raises at most one event a minute (every one is counted).
 const REFUSED_EVENT_EVERY_MS: u64 = 60_000;
+/// RH-4: how long the neighbour keeps trying to get its note to the core (a late
+/// `sensors_rehomed` still ends a NO COVERAGE gap; the core refuses notes older than 10 s).
+pub const NOTE_SEND_FOR_MS: u64 = 5_000;
+/// RH-4: the wait between two tries.
+const NOTE_RETRY_MS: u64 = 100;
+
+/// RH-4: where this neighbour's notes go: the bus, and its own N-4 link keys.
+struct CoreLink {
+    bus: BusConfig,
+    keys: LinkKeys,
+}
+
+/// `core` in the watch request: `{"bus_url", "bus_ca", "bus_cert", "bus_key", "key_id"}`
+/// (paths and a key id only). Asked for but unusable refuses the watch (fail closed).
+fn core_link(
+    req: &Value,
+    node: &str,
+    mac: &StoreMac,
+    mode: nexus_node_mode::Mode,
+) -> Result<Option<CoreLink>, String> {
+    let Some(c) = req.get("core") else {
+        return Ok(None);
+    };
+    let get = |k: &str| c.get(k).and_then(Value::as_str).map(str::to_string);
+    let bus = BusConfig::from_lookup(|k| match k {
+        "NAD_BUS_URL" => get("bus_url"),
+        "NAD_BUS_CA" => get("bus_ca"),
+        "NAD_BUS_CERT" => get("bus_cert"),
+        "NAD_BUS_KEY" => get("bus_key"),
+        _ => None,
+    })
+    .map_err(|e| format!("core: {e}"))?;
+    let key_id = get("key_id")
+        .filter(|k| !k.is_empty())
+        .ok_or("core: key_id is required")?;
+    let store = mac.store.lock().map_err(|_| "key store lock poisoned")?;
+    // Sealed with this node's own link keys: the core reads the sender from them.
+    let keys = LinkKeys::load_in(&store, mode, node, &key_id)
+        .map_err(|e| format!("LINK_KEYS_MISSING: {node} key {key_id}: {e}"))?;
+    Ok(Some(CoreLink { bus, keys }))
+}
 
 /// The beacon key's label in the key store: one per site, shared by the site's hosts and its
 /// signed neighbours (key ceremony, ADR-008).
@@ -368,6 +418,8 @@ pub fn watch_start(
     };
     let generate = req.get("generate").and_then(Value::as_bool) == Some(true);
     let mac = open_mac(&shared, &label_of(req, &site), generate)?;
+    let mode = shared.lock().unwrap().mode;
+    let core = core_link(req, &node, &mac, mode)?;
     let port = num("beacon_port", 0);
     let sock = UdpSocket::bind(("127.0.0.1", port as u16))
         .map_err(|e| format!("beacon port {port}: {e}"))?;
@@ -393,7 +445,8 @@ pub fn watch_start(
         let t = link::now_ms(&s);
         s.events.push(
             json!({"kind": "rehome_watching", "t_ms": t, "node": node, "site": site,
-            "rank": rank, "neighbours": cfg.neighbours, "set_by": cfg.set_by}),
+            "rank": rank, "neighbours": cfg.neighbours, "set_by": cfg.set_by,
+            "tells_core": core.is_some()}),
         );
     }
     std::thread::spawn(move || {
@@ -405,6 +458,7 @@ pub fn watch_start(
             rank,
             route,
             status,
+            core,
         };
         run.watch(sock, mac, dcfg, stop);
     });
@@ -419,6 +473,7 @@ struct Run {
     rank: usize,
     route: FeedRoute,
     status: Arc<Mutex<Value>>,
+    core: Option<CoreLink>,
 }
 
 impl Run {
@@ -476,7 +531,84 @@ impl Run {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        self.take(&lost);
+        if let Some(note) = self.take(&lost) {
+            self.tell_core(&note, &mac, &stop);
+        }
+    }
+
+    /// RH-4: the note goes to the core inside a sealed batch of this node's own (N-4), never
+    /// while holding the tracking lock. Retried until the bus confirms it or NOTE_SEND_FOR_MS.
+    fn tell_core(&self, note: &Note, mac: &StoreMac, stop: &AtomicBool) {
+        let site = &self.cfg.site_id;
+        let Some(core) = &self.core else {
+            let mut s = self.shared.lock().unwrap();
+            let t = link::now_ms(&s);
+            s.events.push(
+                json!({"kind": "rehome_note_not_sent", "t_ms": t, "site": site,
+                "note": note.kind.as_str(), "reason": "NO_CORE_LINK"}),
+            );
+            return;
+        };
+        let start = self.now();
+        let mut attempts = 0u32;
+        let mut last_error = String::new();
+        let mut sender: Option<Sender> = None;
+        while !stop.load(Ordering::Relaxed) {
+            attempts += 1;
+            if sender.is_none() {
+                match Sender::connect(&core.bus, &self.node) {
+                    Ok(x) => sender = Some(x),
+                    Err(e) => last_error = e.to_string(),
+                }
+            }
+            if let Some(x) = sender.as_mut() {
+                let batch_id = link::uuid_v7();
+                let sent = match mac.store.lock() {
+                    Ok(store) => x.send_notes(
+                        &store,
+                        &core.keys,
+                        &batch_id,
+                        Vec::new(),
+                        vec![note.to_json()],
+                    ),
+                    Err(_) => Err(nexus_uplink::UplinkError::Seal(
+                        "key store lock poisoned".into(),
+                    )),
+                };
+                match sent {
+                    Ok(()) => {
+                        let mut s = self.shared.lock().unwrap();
+                        let t = link::now_ms(&s);
+                        s.events.push(json!({"kind": "rehome_note_sent", "t_ms": t,
+                            "site": site, "node": self.node, "note": note.kind.as_str(),
+                            "batch_id": batch_id, "attempts": attempts,
+                            "ms": t.saturating_sub(start)}));
+                        return;
+                    }
+                    Err(e) => {
+                        last_error = e.to_string();
+                        sender = None;
+                    }
+                }
+            }
+            if self.now().saturating_sub(start) >= NOTE_SEND_FOR_MS {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(NOTE_RETRY_MS));
+        }
+        let mut s = self.shared.lock().unwrap();
+        let t = link::now_ms(&s);
+        s.events.push(
+            json!({"kind": "rehome_note_unsent", "t_ms": t, "site": site,
+            "node": self.node, "note": note.kind.as_str(), "attempts": attempts,
+            "error": last_error}),
+        );
+        s.events.push(
+            json!({"kind": "alert", "t_ms": t, "level": "CAUTION", "priority": "P3",
+            "message": format!("{} could not tell the core that {site}: {} ({last_error}); \
+                the core relies on its own deadline for that sector", self.node,
+                note.kind.as_str())}),
+        );
     }
 
     fn on_lost(&self, l: &SiteLost) {
@@ -521,7 +653,8 @@ impl Run {
         Ok(())
     }
 
-    fn take(&self, lost: &SiteLost) {
+    /// RH-4: returns the note for the core, if this node has one to send.
+    fn take(&self, lost: &SiteLost) -> Option<Note> {
         let site = self.cfg.site_id.clone();
         // All under the tracking lock: the feed route moves while it is held, so the first
         // datagram on the new path waits for it and finds its source already bound.
@@ -540,13 +673,12 @@ impl Run {
             "reason": room.code(), "own_tracks": room.own, "incoming_tracks": room.incoming,
             "limit": room.limit, "t_ms": t});
         if !room.fits() {
-            self.decline(&mut s, t, &room);
-            return;
+            return self.decline(&mut s, t, &room);
         }
         if let Err(why) = self.prepare(&mut s, t) {
             drop(s);
             self.failed(t, "REHOME_SENSOR_CONFLICT", &why);
-            return;
+            return None;
         }
         match self.route.claim(&self.cfg, &self.node) {
             Ok(()) => {}
@@ -555,12 +687,12 @@ impl Run {
                 s.events
                     .push(json!({"kind": "rehome_stood_back", "t_ms": t, "site": site,
                     "node": self.node, "rank": self.rank, "owner": owner}));
-                return;
+                return None;
             }
             Err(e) => {
                 drop(s);
                 self.failed(t, e.code(), &e.to_string());
-                return;
+                return None;
             }
         }
         let mut sensors = Vec::new();
@@ -573,7 +705,7 @@ impl Run {
             if let Err(e) = s.feeds.bind(id, x.source) {
                 drop(s);
                 self.failed(t, "REHOME_BIND_FAILED", &e.to_string());
-                return;
+                return None;
             }
             sensors.push(id.to_string());
         }
@@ -607,13 +739,14 @@ impl Run {
             &["SITE_EDGES_LOST"],
             &msg,
         );
+        Some(Note::new(NoteKind::SensorsRehomed, &site))
     }
 
     /// RH-2: no room (or the site's load unknown): nothing registered, nothing bound, no own
     /// track touched. The decline is written next to the feed route so the next neighbour goes
     /// at once. When every signed neighbour has declined, one of them says nobody will take the
     /// site, and CORE-6 marks the sector NO COVERAGE.
-    fn decline(&self, s: &mut link::Shared, t: u64, room: &Room) {
+    fn decline(&self, s: &mut link::Shared, t: u64, room: &Room) -> Option<Note> {
         let site = &self.cfg.site_id;
         let why = room.sum();
         let written = self.route.decline(&self.cfg, &self.node, &why);
@@ -638,7 +771,7 @@ impl Run {
                 json!({"kind": "rehome_decline_unrecorded", "t_ms": t, "site": site,
                 "node": self.node, "reason": e.code(), "detail": e.to_string()}),
             );
-            return;
+            return None;
         }
         if self.route.first_to_see_none(&self.cfg) {
             s.events
@@ -651,7 +784,9 @@ impl Run {
                     has room for its tracks (all {} declined; {}: {why}); nobody takes its \
                     sensors, so its sector shows NO COVERAGE", self.cfg.neighbours.len(),
                     self.node)}));
+            return Some(Note::new(NoteKind::NoNeighbourRoom, site));
         }
+        None
     }
 
     fn failed(&self, t: u64, code: &str, why: &str) {

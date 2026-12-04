@@ -13,7 +13,12 @@
 //! {"event":"track_accepted","edge_node_id":"EDGE-…","track_id":"…","event_id":"…"}
 //! {"event":"track_refused","audit":{…security.audit.v1, decision DENY…}}
 //! {"event":"intake_counts","received":…,"accepted":…,"refused":…}   (every 10 s)
+//! {"event":"rehome_note_accepted"|"rehome_note_held"|"rehome_note_refused",…}   (RH-4)
 //! ```
+//!
+//! RH-4 (#420): with `NAD_REHOME_SITES` (each sector's signed site configuration, verified with
+//! `NAD_MODE_KEY`), a listed neighbour's re-home note, inside its sealed batch, moves a LOST
+//! sector to REHOMED or straight to NO COVERAGE (`nexus_core_state::rehome_notes`).
 //!
 //! Fails closed: a missing or unsigned mode, a missing setting, a key store that will not open or
 //! an edge whose keys (for this mode) are not in the store stops the core before it subscribes ("refused to start"). Nothing secret is
@@ -23,7 +28,8 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nexus_core_state::coverage::{parse_sites, CoverageRule, SiteConfig};
+use nexus_core_state::coverage::{parse_sites, Change, Coverage, CoverageRule, SiteConfig};
+use nexus_core_state::rehome_notes::{self, NoteDesk, SignedNeighbours};
 
 use nexus_keystore::{pin_from_env, KeyStore, KeyStoreConfig};
 use nexus_node_mode::Mode;
@@ -68,6 +74,22 @@ fn named(mut v: Value) -> Value {
     v
 }
 
+/// RH-1 (#394): the system picture follows the coverage changes. REHOMED: the neighbour now
+/// carries the site's sensors, so its new tracks keep the site's system IDs where the match is
+/// certain. LIVE: the site's own edges are back. Returns the picture's track-ID events.
+fn picture_follows(p: &mut nexus_system_picture::Picture, changes: &[Change]) -> Vec<Value> {
+    for c in changes {
+        match (c.to, &c.neighbour) {
+            (Coverage::Rehomed, Some(n)) => {
+                p.rehomed(&c.edges, n, c.last_seen_ms);
+            }
+            (Coverage::Live, _) => p.site_back(&c.edges),
+            _ => {}
+        }
+    }
+    p.drain_events()
+}
+
 fn line(v: Value) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{v}");
@@ -83,6 +105,50 @@ struct Ready {
     edges: usize,
     /// CORE-6: the sites from `NAD_SITES`, if set.
     sites: Option<Vec<SiteConfig>>,
+    /// RH-4: each sector's signed neighbour list, from `NAD_REHOME_SITES`.
+    neighbours: SignedNeighbours,
+}
+
+/// RH-4 (#420): `SECTOR=/path/site.json[;SECTOR=…]` (`NAD_REHOME_SITES`): each sector's signed
+/// site configuration, the same file RH-1's neighbours verify. Each must verify with the
+/// configuration key (`NAD_MODE_KEY`, as the core's own mode), be for that sector, and name
+/// exactly that sector's edges (`NAD_SITES`) as its hosts. Anything else refuses to start: the
+/// core never takes a neighbour's word on an unproven list.
+pub fn signed_neighbours(
+    text: &str,
+    key_hex: Option<&str>,
+    sites: &[SiteConfig],
+) -> Result<SignedNeighbours, String> {
+    let mut out = SignedNeighbours::default();
+    for part in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let (sector, path) = part
+            .split_once('=')
+            .map(|(a, b)| (a.trim(), b.trim()))
+            .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+            .ok_or_else(|| format!("REHOME_SITES_MALFORMED: {part:?} is not SECTOR=path"))?;
+        let site = sites
+            .iter()
+            .find(|s| s.sector == sector)
+            .ok_or_else(|| format!("REHOME_SITE_UNKNOWN: {sector} is not in NAD_SITES"))?;
+        if out.of(sector).is_some() {
+            return Err(format!("REHOME_SITES_MALFORMED: {sector} named twice"));
+        }
+        let cfg = nexus_rehome::load(Some(path), key_hex, sector)
+            .map_err(|e| format!("{}: {sector}: {e}", e.code()))?;
+        let mut hosts = cfg.hosts.clone();
+        let mut edges = site.edges.clone();
+        hosts.sort();
+        edges.sort();
+        if hosts != edges {
+            return Err(format!(
+                "REHOME_SITE_HOSTS_MISMATCH: {sector}'s signed hosts {:?} are not its edges {:?} \
+                 in NAD_SITES",
+                cfg.hosts, site.edges
+            ));
+        }
+        out.insert(sector, cfg.neighbours);
+    }
+    Ok(out)
 }
 
 /// Everything before the first subscription; any error here means the core does not start.
@@ -142,6 +208,21 @@ fn prepare() -> Result<Ready, String> {
         })?;
         receiver.trust(keys);
     }
+    // RH-4: the signed neighbour lists (checked against NAD_SITES).
+    let neighbours = match (
+        std::env::var("NAD_REHOME_SITES")
+            .ok()
+            .filter(|v| !v.trim().is_empty()),
+        &sites,
+    ) {
+        (None, _) => SignedNeighbours::default(),
+        (Some(_), None) => {
+            return Err("REHOME_SITES_WITHOUT_SITES: NAD_REHOME_SITES needs NAD_SITES".into())
+        }
+        (Some(text), Some(sites)) => {
+            signed_neighbours(&text, std::env::var("NAD_MODE_KEY").ok().as_deref(), sites)?
+        }
+    };
     if let Some(sites) = &sites {
         CoverageRule::new(sites.clone(), 0)?;
         for e in sites.iter().flat_map(|s| &s.edges) {
@@ -159,6 +240,7 @@ fn prepare() -> Result<Ready, String> {
         receiver,
         edges: edges.len(),
         sites,
+        neighbours,
     })
 }
 
@@ -171,6 +253,7 @@ pub fn run() -> Result<(), String> {
         receiver,
         edges: n,
         sites,
+        neighbours,
     } = prepare()?;
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get());
     // CORR-1: one system track per aircraft across edges. Its local frame is centred on
@@ -231,6 +314,37 @@ pub fn run() -> Result<(), String> {
     let mut coverage = sites
         .map(|s| CoverageRule::new(s, epoch_ms()))
         .transpose()?;
+    // RH-4: which sectors a neighbour's re-home note can speak for. A sector with no signed
+    // list still has CORE-6's deadline; that it cannot be told sooner is a Caution, never silent.
+    if let Some(c) = &coverage {
+        let all: Vec<String> = c
+            .to_json()
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["sector"].as_str().map(str::to_string))
+            .collect();
+        let listed: Vec<Value> = all
+            .iter()
+            .filter_map(|s| {
+                neighbours
+                    .of(s)
+                    .map(|n| json!({"sector": s, "neighbours": n}))
+            })
+            .collect();
+        line(json!({"event": "rehome_notes_watch", "sectors": listed}));
+        let off: Vec<&String> = all.iter().filter(|s| neighbours.of(s).is_none()).collect();
+        if !off.is_empty() {
+            line(
+                json!({"event": "alert", "level": "CAUTION", "priority": "P3",
+                "code": "REHOME_NOTES_OFF", "origin": "core", "sectors": off,
+                "message": format!("No signed neighbour list for {}: re-home notes for them are \
+                    refused, and NO COVERAGE waits for the deadline", off.iter()
+                    .map(|s| s.as_str()).collect::<Vec<_>>().join(", "))}),
+            );
+        }
+    }
+    let mut desk = NoteDesk::new(neighbours);
     match &coverage {
         Some(c) => line(json!({"event": "coverage_watch", "sectors": c.to_json()})),
         None => line(
@@ -248,16 +362,27 @@ pub fn run() -> Result<(), String> {
             for (edge, at) in intake.last_seen() {
                 changes.extend(cov.seen(&edge, at));
             }
+            // RH-4: the neighbours' notes, then the rule, then the notes held for the rule.
+            let mut judged = Vec::new();
+            for n in intake.take_notes() {
+                let j = desk.receive(cov, &n.edge, &n.note, n.batch_ms, now);
+                changes.extend(j.changes);
+                judged.extend(j.lines);
+            }
             changes.extend(cov.tick(now));
+            let j = desk.tick(cov, now);
+            changes.extend(j.changes);
+            judged.extend(j.lines);
             if !changes.is_empty() {
-                let stale = {
+                let (stale, carried) = {
                     let mut g = picture.lock().unwrap_or_else(|e| e.into_inner());
                     match g.as_mut() {
                         Some(p) => {
                             p.set_lost_edges(cov.lost_edges());
-                            p.live_and_stale().1
+                            let carried = picture_follows(p, &changes);
+                            (p.live_and_stale().1, carried)
                         }
-                        None => 0,
+                        None => (0, Vec::new()),
                     }
                 };
                 for c in changes {
@@ -267,7 +392,29 @@ pub fn run() -> Result<(), String> {
                     }
                 }
                 line(json!({"event": "coverage", "sectors": cov.to_json()}));
+                for v in carried {
+                    line(named(v));
+                }
             }
+            for v in judged {
+                line(named(v));
+            }
+        } else {
+            for n in intake.take_notes() {
+                for v in rehome_notes::refuse_unwatched(&n.edge, &n.note, now).lines {
+                    line(named(v));
+                }
+            }
+        }
+        // RH-1 (#394): track IDs kept as the neighbour's new tracks arrive.
+        let carried = picture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .map(|p| p.drain_events())
+            .unwrap_or_default();
+        for v in carried {
+            line(named(v));
         }
         if last_counts.elapsed() < COUNTS_EVERY {
             continue;
@@ -304,6 +451,69 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RH-1 (#394) wired to CORE-6's real coverage rule: the site lost, then REHOMED, keeps
+    /// the certain match's system ID; LIVE again ends the re-home.
+    #[test]
+    fn the_picture_keeps_ids_when_the_coverage_rule_says_rehomed() {
+        use nexus_system_picture::{Picture, Report};
+        let sites = parse_sites("SW-04=EDGE-SW-04A+EDGE-SW-04B").unwrap();
+        let mut cov = CoverageRule::new(sites, 0).unwrap();
+        let mut p = Picture::new(32.9, -97.04);
+        let rep = |edge: &str, id: &str, t_ms: u64, sq: &str| Report {
+            edge: edge.into(),
+            track_id: id.into(),
+            t_ms,
+            e: 300.0 / 3600.0 * t_ms as f64 / 1000.0,
+            n: 0.0,
+            ve: 300.0 / 3600.0,
+            vn: 0.0,
+            speed_kt: 300.0,
+            heading_deg: 90.0,
+            alt_ft: Some(9_000.0),
+            squawk: Some(sq.into()),
+            cov: [[0.0064, 0.0], [0.0, 0.0064]],
+        };
+        for t in (0..=500).step_by(250) {
+            cov.seen("EDGE-SW-04A", t);
+            p.update_report(rep("EDGE-SW-04A", "A-1", t, "4521"));
+            p.update_report(rep("EDGE-SW-04A", "A-2", t, "1200"));
+        }
+        let (old, vfr) = (
+            p.system_id("EDGE-SW-04A", "A-1").unwrap(),
+            p.system_id("EDGE-SW-04A", "A-2").unwrap(),
+        );
+        let mut all = Vec::new();
+        for t in (550..=1_600).step_by(50) {
+            let ch = cov.tick(t);
+            p.set_lost_edges(cov.lost_edges());
+            all.extend(picture_follows(&mut p, &ch));
+        }
+        assert_eq!(cov.status("SW-04"), Some(Coverage::Lost));
+        let ch: Vec<Change> = cov
+            .rehomed("SW-04", "EDGE-SW-07A", 1_700)
+            .into_iter()
+            .collect();
+        p.set_lost_edges(cov.lost_edges());
+        all.extend(picture_follows(&mut p, &ch));
+        assert!(
+            p.is_stale(old) && p.is_stale(vfr),
+            "nothing live until matched"
+        );
+        p.update_report(rep("EDGE-SW-07A", "N-1", 2_000, "4521"));
+        p.update_report(rep("EDGE-SW-07A", "N-2", 2_000, "1200"));
+        all.extend(p.drain_events());
+        assert_eq!(p.system_id("EDGE-SW-07A", "N-1"), Some(old));
+        assert_ne!(p.system_id("EDGE-SW-07A", "N-2"), Some(vfr));
+        assert_eq!(p.live_and_stale(), (2, 1));
+        let kinds: Vec<&str> = all.iter().filter_map(|e| e["kind"].as_str()).collect();
+        assert_eq!(kinds, vec!["track_ids_carried", "track_id_kept"]);
+        // The site's own edge back: LIVE, nothing stale any more.
+        let ch: Vec<Change> = cov.seen("EDGE-SW-04B", 2_100).into_iter().collect();
+        p.set_lost_edges(cov.lost_edges());
+        picture_follows(&mut p, &ch);
+        assert_eq!(p.live_and_stale().1, 0);
+    }
 
     #[test]
     fn trusted_edges_must_be_named_one_by_one() {

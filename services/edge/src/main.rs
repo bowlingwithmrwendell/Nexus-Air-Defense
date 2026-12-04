@@ -1020,7 +1020,17 @@ impl nexus_harness_control::Service for Svc {
                 if principal.is_empty() {
                     return Some(Err("principal is required".into()));
                 }
-                let token = s.test_core.mint(principal, link::DEVICE);
+                // A-11: the role and site the test core signs in (default: an operator at
+                // this edge's site; `"site": null` for a card that names none).
+                let role = req
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("operator");
+                let site = match req.get("site") {
+                    None => Some(link::SITE_ID),
+                    Some(v) => v.as_str(),
+                };
+                let token = s.test_core.mint_as(principal, link::DEVICE, 0, role, site);
                 let origin = if local {
                     nexus_edge_access::Origin::Console
                 } else {
@@ -1449,6 +1459,8 @@ mod link {
 
     /// Device id the harness signs in from.
     pub const DEVICE: &str = "edge-a-console";
+    /// A-11: the site this harness edge serves (the test PKI's `TEST_SITE`).
+    pub const SITE_ID: &str = "EDGE-US-SW-04";
 
     pub struct Shared {
         pub link: Sample,
@@ -1661,7 +1673,9 @@ mod link {
                 events: Vec::new(),
                 stop: false,
                 started,
-                sessions: EdgeSessions::new(NODE_ID, check).with_revocations(guard),
+                sessions: EdgeSessions::new(NODE_ID, check)
+                    .with_site(SITE_ID)
+                    .with_revocations(guard),
                 console_cosign: nexus_edge_access::ConsoleCoSign::new(),
                 card_reader: None,
                 test_core,
@@ -2642,6 +2656,19 @@ mod link {
 
         /// The same token, issued `ago_s` seconds ago (A-10: a token past its life).
         pub fn mint_at(&self, principal: &str, device: &str, ago_s: u64) -> String {
+            self.mint_as(principal, device, ago_s, "operator", Some(SITE_ID))
+        }
+
+        /// A-11: a token for `role` at `site` (`None`: no site claim), as the core issues one
+        /// from the holder's card.
+        pub fn mint_as(
+            &self,
+            principal: &str,
+            device: &str,
+            ago_s: u64,
+            role: &str,
+            site: Option<&str>,
+        ) -> String {
             use p256::ecdsa::signature::Signer;
             let iat = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -2651,10 +2678,13 @@ mod link {
             let mut jti = [0u8; 16];
             getrandom::fill(&mut jti).expect("operating system random number generator");
             // Keys in sorted order, as the core writes them.
-            let claims = json!({
+            let mut claims = json!({
                 "aud": "nexus-core", "device": device, "exp": iat + 900, "iat": iat,
-                "jti": nexus_edge_access::hex(&jti), "role": "operator", "sub": principal,
+                "jti": nexus_edge_access::hex(&jti), "role": role, "sub": principal,
             });
+            if let Some(site) = site {
+                claims["site"] = json!(site);
+            }
             let raw = serde_json::to_vec(&claims).expect("claims serialise");
             let sig: p256::ecdsa::Signature = self.0.sign(&raw);
             format!(

@@ -735,6 +735,75 @@ impl FeedRoute {
 }
 
 // ---------------------------------------------------------------------------------------------
+// RH-4 (#420): the neighbour tells the core
+// ---------------------------------------------------------------------------------------------
+
+/// The note's schema: one entry in a sealed batch's `notes` (N-4, `nexus_track_link`).
+pub const NOTE_SCHEMA: &str = "nad.rehome-note.v1";
+
+/// What the neighbour tells the core about a lost site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteKind {
+    /// This neighbour now carries the site's sensors (RH-1's `sensors_rehomed`).
+    SensorsRehomed,
+    /// Every signed neighbour declined: nobody will carry them (RH-2's
+    /// `rehome_no_neighbour_room`).
+    NoNeighbourRoom,
+}
+
+impl NoteKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NoteKind::SensorsRehomed => "sensors_rehomed",
+            NoteKind::NoNeighbourRoom => "rehome_no_neighbour_room",
+        }
+    }
+}
+
+/// A re-home note. It names the site only: **who** sent it is never read from the note but
+/// from the sealed batch it came in (the N-4 keys of the sending edge), so a note cannot speak
+/// for another neighbour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub kind: NoteKind,
+    pub site: String,
+}
+
+impl Note {
+    pub fn new(kind: NoteKind, site: &str) -> Self {
+        Note {
+            kind,
+            site: site.to_string(),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({"note_schema": NOTE_SCHEMA, "kind": self.kind.as_str(),
+                           "site": self.site})
+    }
+
+    /// Reads a note. Anything else (another schema, an unknown kind, a missing, empty, long or
+    /// unprintable site) is refused with `REHOME_NOTE_MALFORMED`.
+    pub fn parse(v: &Value) -> Result<Note, &'static str> {
+        const BAD: &str = "REHOME_NOTE_MALFORMED";
+        if v.get("note_schema").and_then(Value::as_str) != Some(NOTE_SCHEMA) {
+            return Err(BAD);
+        }
+        let kind = match v.get("kind").and_then(Value::as_str) {
+            Some("sensors_rehomed") => NoteKind::SensorsRehomed,
+            Some("rehome_no_neighbour_room") => NoteKind::NoNeighbourRoom,
+            _ => return Err(BAD),
+        };
+        let site = v
+            .get("site")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_graphic()))
+            .ok_or(BAD)?;
+        Ok(Note::new(kind, site))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Track IDs across the move (#394)
 // ---------------------------------------------------------------------------------------------
 

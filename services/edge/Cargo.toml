@@ -74,4 +74,7 @@ nexus-test-pki.workspace = true
 nexus-bus = { path = "../../crates/bus" }
 # CORE-6: the core's coverage rule, run against the shipped edges' presence.
 nexus-core-state = { path = "../../crates/core-state" }
+# RH-4 harness tests: the test plays the site's hosts (signed N-7 beacons) for the neighbour.
+nexus-standby = { path = "../../crates/standby" }
+nexus-rehome = { path = "../../crates/rehome" }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }

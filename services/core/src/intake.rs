@@ -23,7 +23,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nexus_core_state::coverage::{parse_sites, CoverageRule, SiteConfig};
+use nexus_core_state::coverage::{parse_sites, Change, Coverage, CoverageRule, SiteConfig};
 
 use nexus_keystore::{pin_from_env, KeyStore, KeyStoreConfig};
 use nexus_node_mode::Mode;
@@ -66,6 +66,22 @@ fn named(mut v: Value) -> Value {
         v["event"] = k;
     }
     v
+}
+
+/// RH-1 (#394): the system picture follows the coverage changes. REHOMED: the neighbour now
+/// carries the site's sensors, so its new tracks keep the site's system IDs where the match is
+/// certain. LIVE: the site's own edges are back. Returns the picture's track-ID events.
+fn picture_follows(p: &mut nexus_system_picture::Picture, changes: &[Change]) -> Vec<Value> {
+    for c in changes {
+        match (c.to, &c.neighbour) {
+            (Coverage::Rehomed, Some(n)) => {
+                p.rehomed(&c.edges, n, c.last_seen_ms);
+            }
+            (Coverage::Live, _) => p.site_back(&c.edges),
+            _ => {}
+        }
+    }
+    p.drain_events()
 }
 
 fn line(v: Value) {
@@ -250,14 +266,15 @@ pub fn run() -> Result<(), String> {
             }
             changes.extend(cov.tick(now));
             if !changes.is_empty() {
-                let stale = {
+                let (stale, carried) = {
                     let mut g = picture.lock().unwrap_or_else(|e| e.into_inner());
                     match g.as_mut() {
                         Some(p) => {
                             p.set_lost_edges(cov.lost_edges());
-                            p.live_and_stale().1
+                            let carried = picture_follows(p, &changes);
+                            (p.live_and_stale().1, carried)
                         }
-                        None => 0,
+                        None => (0, Vec::new()),
                     }
                 };
                 for c in changes {
@@ -267,7 +284,20 @@ pub fn run() -> Result<(), String> {
                     }
                 }
                 line(json!({"event": "coverage", "sectors": cov.to_json()}));
+                for v in carried {
+                    line(named(v));
+                }
             }
+        }
+        // RH-1 (#394): track IDs kept as the neighbour's new tracks arrive.
+        let carried = picture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .map(|p| p.drain_events())
+            .unwrap_or_default();
+        for v in carried {
+            line(named(v));
         }
         if last_counts.elapsed() < COUNTS_EVERY {
             continue;
@@ -304,6 +334,69 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RH-1 (#394) wired to CORE-6's real coverage rule: the site lost, then REHOMED, keeps
+    /// the certain match's system ID; LIVE again ends the re-home.
+    #[test]
+    fn the_picture_keeps_ids_when_the_coverage_rule_says_rehomed() {
+        use nexus_system_picture::{Picture, Report};
+        let sites = parse_sites("SW-04=EDGE-SW-04A+EDGE-SW-04B").unwrap();
+        let mut cov = CoverageRule::new(sites, 0).unwrap();
+        let mut p = Picture::new(32.9, -97.04);
+        let rep = |edge: &str, id: &str, t_ms: u64, sq: &str| Report {
+            edge: edge.into(),
+            track_id: id.into(),
+            t_ms,
+            e: 300.0 / 3600.0 * t_ms as f64 / 1000.0,
+            n: 0.0,
+            ve: 300.0 / 3600.0,
+            vn: 0.0,
+            speed_kt: 300.0,
+            heading_deg: 90.0,
+            alt_ft: Some(9_000.0),
+            squawk: Some(sq.into()),
+            cov: [[0.0064, 0.0], [0.0, 0.0064]],
+        };
+        for t in (0..=500).step_by(250) {
+            cov.seen("EDGE-SW-04A", t);
+            p.update_report(rep("EDGE-SW-04A", "A-1", t, "4521"));
+            p.update_report(rep("EDGE-SW-04A", "A-2", t, "1200"));
+        }
+        let (old, vfr) = (
+            p.system_id("EDGE-SW-04A", "A-1").unwrap(),
+            p.system_id("EDGE-SW-04A", "A-2").unwrap(),
+        );
+        let mut all = Vec::new();
+        for t in (550..=1_600).step_by(50) {
+            let ch = cov.tick(t);
+            p.set_lost_edges(cov.lost_edges());
+            all.extend(picture_follows(&mut p, &ch));
+        }
+        assert_eq!(cov.status("SW-04"), Some(Coverage::Lost));
+        let ch: Vec<Change> = cov
+            .rehomed("SW-04", "EDGE-SW-07A", 1_700)
+            .into_iter()
+            .collect();
+        p.set_lost_edges(cov.lost_edges());
+        all.extend(picture_follows(&mut p, &ch));
+        assert!(
+            p.is_stale(old) && p.is_stale(vfr),
+            "nothing live until matched"
+        );
+        p.update_report(rep("EDGE-SW-07A", "N-1", 2_000, "4521"));
+        p.update_report(rep("EDGE-SW-07A", "N-2", 2_000, "1200"));
+        all.extend(p.drain_events());
+        assert_eq!(p.system_id("EDGE-SW-07A", "N-1"), Some(old));
+        assert_ne!(p.system_id("EDGE-SW-07A", "N-2"), Some(vfr));
+        assert_eq!(p.live_and_stale(), (2, 1));
+        let kinds: Vec<&str> = all.iter().filter_map(|e| e["kind"].as_str()).collect();
+        assert_eq!(kinds, vec!["track_ids_carried", "track_id_kept"]);
+        // The site's own edge back: LIVE, nothing stale any more.
+        let ch: Vec<Change> = cov.seen("EDGE-SW-04B", 2_100).into_iter().collect();
+        p.set_lost_edges(cov.lost_edges());
+        picture_follows(&mut p, &ch);
+        assert_eq!(p.live_and_stale().1, 0);
+    }
 
     #[test]
     fn trusted_edges_must_be_named_one_by_one() {

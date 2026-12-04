@@ -16,12 +16,27 @@
 //!  a member silent for 20 s leaves; a system track with no members is dropped
 //! ```
 //!
+//! RH-1 (#394; blueprint 4.5): keeping track IDs when a lost site's sensors re-home.
+//!
+//! ```text
+//!  site LOST (CORE-6) ─► its tracks shown stale; a stale track is never joined by kinematics
+//!  neighbour carries the site's sensors (REHOMED) ─► Picture::rehomed(site edges, neighbour)
+//!     the site's last-known tracks wait; each new track from the neighbour (also those that
+//!     arrived just before the core heard of the re-home) goes through RH-1's carry_ids:
+//!       same discrete Mode 3/A code, found once on each side, within CARRY_GATE_M
+//!         ─► it takes the old system ID (SYS-…): the same aircraft, live again, one track
+//!       anything else ─► a new system ID; the old one stays stale until it times out
+//!  site's own edge back (LIVE) ─► Picture::site_back
+//! ```
+//!
 //! The track message carries no aircraft address, so joining is by kinematics, altitude and
 //! squawk. Fused position: each member flown to the newest report time, weighted by its
 //! inverse covariance (members treated as independent; their radars are). Pure logic, time
 //! passed in.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use nexus_rehome::{carry_ids, Carried, Known};
 
 use serde_json::{json, Value};
 
@@ -43,6 +58,10 @@ const TIMING_VAR_NM2: f64 = 0.0004;
 const M_PER_NM: f64 = 1852.0;
 const NM_PER_DEG_LAT: f64 = 60.0;
 const CELL_NM: f64 = 5.0;
+/// RH-1 (#394): the most a re-homed track may be from the site's last-known track (both flown
+/// to the same time) to keep its ID. The match itself is the unique discrete Mode 3/A code;
+/// the gate only stops two far-apart aircraft that happen to share it.
+pub const CARRY_GATE_M: f64 = 5_000.0;
 
 /// One edge's report of a track, in the core's local frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -193,6 +212,8 @@ struct Member {
 #[derive(Debug, Clone)]
 pub struct SystemTrack {
     pub id: u64,
+    /// Report time of the first report it was given.
+    born_ms: u64,
     /// edge id → its member.
     members: BTreeMap<String, Member>,
 }
@@ -259,6 +280,27 @@ pub struct Counts {
     pub split: u64,
     pub left: u64,
     pub dropped: u64,
+    /// RH-1 (#394): re-homed tracks that kept the lost site's system ID.
+    pub kept: u64,
+}
+
+/// RH-1 (#394): one site's sensors now carried by a neighbour.
+#[derive(Debug, Clone)]
+struct Rehome {
+    site_edges: BTreeSet<String>,
+    neighbour: String,
+    /// The site's last-known system tracks not matched yet.
+    waiting: BTreeSet<u64>,
+}
+
+/// The aircraft's discrete-or-not Mode 3/A code from a squawk (`"4521"`); a Mode 5 squawk is
+/// not a Mode 3/A code.
+fn mode3a(squawk: &Option<String>) -> Option<u16> {
+    let s = squawk.as_deref()?;
+    if s.len() != 4 {
+        return None;
+    }
+    u16::from_str_radix(s, 8).ok()
 }
 
 /// The core's system picture.
@@ -272,7 +314,13 @@ pub struct Picture {
     index: HashMap<(String, String), u64>,
     /// CORE-6: edges of sites with no coverage. A system track held only by these edges is
     /// shown stale, never live.
-    lost_edges: std::collections::HashSet<String>,
+    lost_edges: HashSet<String>,
+    /// RH-1 (#394): edges whose sensors a neighbour now carries. Their members are frozen: shown
+    /// stale, never joined, never fused with live reports.
+    retired: HashSet<String>,
+    rehomes: Vec<Rehome>,
+    /// RH-1 (#394): what happened to track IDs, for the core's log ([`Picture::drain_events`]).
+    events: Vec<Value>,
     pub counts: Counts,
 }
 
@@ -290,6 +338,9 @@ impl Picture {
             tracks: HashMap::new(),
             index: HashMap::new(),
             lost_edges: Default::default(),
+            retired: Default::default(),
+            rehomes: Vec::new(),
+            events: Vec::new(),
             counts: Counts::default(),
         }
     }
@@ -304,7 +355,12 @@ impl Picture {
     pub fn is_stale(&self, id: u64) -> bool {
         self.tracks
             .get(&id)
-            .is_some_and(|st| st.members.keys().all(|e| self.lost_edges.contains(e)))
+            .is_some_and(|st| st.members.keys().all(|e| self.edge_down(e)))
+    }
+
+    /// The edge's site is lost (CORE-6) or its sensors are carried by a neighbour (RH-1).
+    fn edge_down(&self, edge: &str) -> bool {
+        self.lost_edges.contains(edge) || self.retired.contains(edge)
     }
 
     /// (live, stale) system tracks.
@@ -346,13 +402,20 @@ impl Picture {
             self.refresh(sid, r);
             return sid;
         }
+        // RH-1 (#394): a new track from a neighbour carrying a lost site's sensors keeps the
+        // site's ID when the match is certain.
+        if let Some(sid) = self.carry_new(&r) {
+            return sid;
+        }
         // A new edge track: nearest compatible system track that has no member from this edge.
+        // A stale track (frozen at the site's last report) is never joined by kinematics: that
+        // would be a guess (RH-1: a certain match, or a new ID).
         let best = self
             .candidates(&r)
             .into_iter()
             .filter_map(|sid| {
                 let st = &self.tracks[&sid];
-                if st.members.contains_key(&r.edge) {
+                if st.members.contains_key(&r.edge) || self.is_stale(sid) {
                     return None;
                 }
                 st.members
@@ -366,8 +429,14 @@ impl Picture {
                 self.counts.joined += 1;
                 sid
             }
-            None => self.create(),
+            None => self.create(r.t_ms),
         };
+        self.attach(sid, r);
+        sid
+    }
+
+    fn attach(&mut self, sid: u64, r: Report) {
+        let key = (r.edge.clone(), r.track_id.clone());
         self.tracks.get_mut(&sid).expect("exists").members.insert(
             r.edge.clone(),
             Member {
@@ -376,10 +445,9 @@ impl Picture {
             },
         );
         self.index.insert(key, sid);
-        sid
     }
 
-    fn create(&mut self) -> u64 {
+    fn create(&mut self, born_ms: u64) -> u64 {
         let sid = self.next;
         self.next += 1;
         self.counts.created += 1;
@@ -387,6 +455,7 @@ impl Picture {
             sid,
             SystemTrack {
                 id: sid,
+                born_ms,
                 members: BTreeMap::new(),
             },
         );
@@ -414,13 +483,16 @@ impl Picture {
     }
 
     fn refresh(&mut self, sid: u64, r: Report) {
+        let (lost, retired) = (&self.lost_edges, &self.retired);
         let st = self.tracks.get_mut(&sid).expect("indexed");
         let edge = r.edge.clone();
-        // Does the updated member still agree with the others?
+        // Does the updated member still agree with the others? A member from a lost or
+        // re-homed site is frozen: a live aircraft drifting away from it is not a wrong join,
+        // and must never be split off under a new ID.
         let agrees = st
             .members
             .iter()
-            .filter(|(e, _)| **e != edge)
+            .filter(|(e, _)| **e != edge && !lost.contains(*e) && !retired.contains(*e))
             .all(|(_, m)| compatible(&m.last, &r));
         let m = st.members.get_mut(&edge).expect("indexed member");
         m.last = r;
@@ -428,7 +500,7 @@ impl Picture {
         if m.disagree >= SPLIT_AFTER && st.members.len() > 1 {
             let member = st.members.remove(&edge).expect("present");
             let key = (edge, member.last.track_id.clone());
-            let new = self.create();
+            let new = self.create(member.last.t_ms);
             self.tracks.get_mut(&new).expect("created").members.insert(
                 key.0.clone(),
                 Member {
@@ -438,6 +510,197 @@ impl Picture {
             );
             self.index.insert(key, new);
             self.counts.split += 1;
+        }
+    }
+
+    /// RH-1 (#394): the neighbour `neighbour` now carries the sensors of the site whose edges
+    /// are `site_edges` (CORE-6's REHOMED; `since_ms` is when the core last heard from the
+    /// site). The site's last-known tracks stay stale and wait for a certain match; tracks the
+    /// neighbour started since the site was lost are matched now, and later ones as they come.
+    /// Returns how many tracks kept their ID now.
+    pub fn rehomed(&mut self, site_edges: &[String], neighbour: &str, since_ms: u64) -> usize {
+        let site: BTreeSet<String> = site_edges.iter().cloned().collect();
+        self.retired.extend(site.iter().cloned());
+        self.rehomes.retain(|h| h.site_edges.is_disjoint(&site));
+        // A track the neighbour (or any live edge) also holds keeps its ID through that member;
+        // the site's frozen members leave it.
+        let shared: Vec<u64> = self
+            .tracks
+            .values()
+            .filter(|st| {
+                st.members.keys().any(|e| site.contains(e))
+                    && st.members.keys().any(|e| !self.edge_down(e))
+            })
+            .map(|st| st.id)
+            .collect();
+        for sid in shared {
+            self.drop_members(sid, &site);
+        }
+        let waiting: BTreeSet<u64> = self
+            .tracks
+            .values()
+            .filter(|st| st.members.keys().all(|e| site.contains(e)))
+            .map(|st| st.id)
+            .collect();
+        let site_tracks = waiting.len();
+        self.rehomes.push(Rehome {
+            site_edges: site.clone(),
+            neighbour: neighbour.to_string(),
+            waiting,
+        });
+        let h = self.rehomes.len() - 1;
+        // Tracks the neighbour started (alone) since the site went quiet: they may be the
+        // site's aircraft, reported before the core heard of the re-home.
+        let mut kept = 0;
+        for (old, new_sid) in self.match_waiting(h, None) {
+            let Some(st) = self.tracks.get(&new_sid) else {
+                continue;
+            };
+            let movable = st.members.len() == 1
+                && st.members.contains_key(neighbour)
+                && st.born_ms >= since_ms;
+            if !movable {
+                continue;
+            }
+            let st = self.tracks.remove(&new_sid).expect("checked");
+            for (edge, m) in st.members {
+                self.index.remove(&(edge.clone(), m.last.track_id.clone()));
+                self.keep(h, old, m.last, Some(new_sid));
+            }
+            kept += 1;
+        }
+        let stale = self.rehomes[h].waiting.len();
+        self.events
+            .push(json!({"kind": "track_ids_carried", "neighbour": neighbour,
+            "edges": site.iter().collect::<Vec<_>>(), "site_tracks": site_tracks,
+            "kept": kept, "waiting_stale": stale}));
+        kept
+    }
+
+    /// RH-1 (#394): the site's own edge is back (CORE-6's LIVE): its members are live again and
+    /// its re-home is over.
+    pub fn site_back(&mut self, site_edges: &[String]) {
+        for e in site_edges {
+            self.retired.remove(e);
+        }
+        self.rehomes
+            .retain(|h| !site_edges.iter().any(|e| h.site_edges.contains(e)));
+    }
+
+    /// RH-1 (#394): track-ID events since the last call, for the core's log.
+    pub fn drain_events(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// A new edge track from a re-home neighbour: the site's system ID it keeps, if the match
+    /// is certain.
+    fn carry_new(&mut self, r: &Report) -> Option<u64> {
+        let h = self.rehomes.iter().position(|h| h.neighbour == r.edge)?;
+        let old = self
+            .match_waiting(h, Some(r))
+            .into_iter()
+            .find(|(_, new_sid)| *new_sid == 0)
+            .map(|(old, _)| old)?;
+        self.keep(h, old, r.clone(), None);
+        Some(old)
+    }
+
+    /// Runs RH-1's `carry_ids` for re-home `h`: the site's waiting tracks against every track
+    /// the neighbour holds now (and `extra`, a new one not in the picture yet, given system id
+    /// 0). Returns (old system id, matched system id) for every certain match.
+    fn match_waiting(&mut self, h: usize, extra: Option<&Report>) -> Vec<(u64, u64)> {
+        // Tracks timed out or no longer only the site's are not waiting any more.
+        let still: BTreeSet<u64> = {
+            let hm = &self.rehomes[h];
+            hm.waiting
+                .iter()
+                .copied()
+                .filter(|sid| {
+                    self.tracks
+                        .get(sid)
+                        .is_some_and(|st| st.members.keys().all(|e| hm.site_edges.contains(e)))
+                })
+                .collect()
+        };
+        self.rehomes[h].waiting = still;
+        let hm = &self.rehomes[h];
+        if hm.waiting.is_empty() {
+            return Vec::new();
+        }
+        let mut fresh: Vec<(u64, &Report)> = self
+            .tracks
+            .values()
+            .filter_map(|st| st.members.get(&hm.neighbour).map(|m| (st.id, &m.last)))
+            .collect();
+        if let Some(r) = extra {
+            fresh.push((0, r));
+        }
+        let t = fresh
+            .iter()
+            .map(|(_, r)| r.t_ms)
+            .chain(hm.waiting.iter().map(|sid| self.tracks[sid].newest().t_ms))
+            .max()
+            .unwrap_or(0);
+        let known = |id: u64, r: &Report| {
+            let (e, n) = r.at(t);
+            Known {
+                id: id.to_string(),
+                // The track message carries no 24-bit address (telemetry.track.v2).
+                address: None,
+                mode3a: mode3a(&r.squawk),
+                lat: self.ref_lat + n / NM_PER_DEG_LAT,
+                lon: self.ref_lon + e / (NM_PER_DEG_LAT * self.ref_lat.to_radians().cos()),
+            }
+        };
+        let last: Vec<Known> = hm
+            .waiting
+            .iter()
+            .map(|sid| known(*sid, self.tracks[sid].newest()))
+            .collect();
+        let fresh: Vec<Known> = fresh.iter().map(|(sid, r)| known(*sid, r)).collect();
+        carry_ids(&last, &fresh, CARRY_GATE_M)
+            .carried
+            .into_iter()
+            .filter_map(|c| match c {
+                Carried::Kept { new_id, old_id } => {
+                    Some((old_id.parse().ok()?, new_id.parse().ok()?))
+                }
+                Carried::New { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The re-homed report `r` keeps system id `old`: the site's frozen members leave it, and
+    /// it is live again through the neighbour's member.
+    fn keep(&mut self, h: usize, old: u64, r: Report, replaces: Option<u64>) {
+        let site = self.rehomes[h].site_edges.clone();
+        self.rehomes[h].waiting.remove(&old);
+        self.drop_members(old, &site);
+        let (edge, track_id) = (r.edge.clone(), r.track_id.clone());
+        self.attach(old, r);
+        self.counts.kept += 1;
+        let mut e = json!({"kind": "track_id_kept", "system_track": format!("SYS-{old:06}"),
+                           "edge_node_id": edge, "track_id": track_id, "by": "MODE_3A"});
+        if let Some(n) = replaces {
+            e["replaces"] = json!(format!("SYS-{n:06}"));
+        }
+        self.events.push(e);
+    }
+
+    /// Removes the members of `edges` from a system track (never its last member).
+    fn drop_members(&mut self, sid: u64, edges: &BTreeSet<String>) {
+        let Some(st) = self.tracks.get_mut(&sid) else {
+            return;
+        };
+        let gone: Vec<(String, String)> = st
+            .members
+            .iter()
+            .filter(|(e, _)| edges.contains(*e))
+            .map(|(e, m)| (e.clone(), m.last.track_id.clone()))
+            .collect();
+        for k in gone {
+            st.members.remove(&k.0);
+            self.index.remove(&k);
         }
     }
 

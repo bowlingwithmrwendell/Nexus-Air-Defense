@@ -1,4 +1,4 @@
-# ADR-020 — Declutter filters: what they can hide, where they live, and the banner
+# ADR-022 — Declutter filters: what they can hide, where they live, and the banner
 
 **Story:** C-4 (#375; tasks #430, #431) · **Status:** Q3 accepted (Product Owner, 2026-12-02); the rest proposed with the PR. · **Date:** 2026-12-03
 **Blueprint:** FR-4.2 · **Tests:** `console/test/declutter.test.mjs`; `test_c2_console_services.py` (the edge sends what the filters work on)

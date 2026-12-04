@@ -840,7 +840,7 @@ export function drawTracks(
 //   │ Alert tier      ADVISORY CAUTION│
 //   └────────────────────────────────┘
 //
-// Rules (ADR-020):
+// Rules (ADR-022):
 // - Q3 (Product Owner, 2026-12-02): a filter can never hide a HOSTILE or UNKNOWN track, or a
 //   Warning (Critical) or P1 alert. The check runs before the filter is read, and the filter is
 //   cleaned of anything else first, so a tampered filter can still hide nothing protected.

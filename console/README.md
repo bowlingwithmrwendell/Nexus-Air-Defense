@@ -39,7 +39,7 @@ C-5 (#376): card sign-in and session state. The banner always ends in **CONTROL*
  cut off from the core: VIEW ONLY, sign-in refused (no cached logins); link back: sign in again
 ```
 
-C-4 (#375): declutter filters (ADR-020). Page memory only, no request added.
+C-4 (#375): declutter filters (ADR-022). Page memory only, no request added.
 
 ```text
  DECLUTTER ▸ (left)   hide by classification, altitude band, sensor source, alert tier

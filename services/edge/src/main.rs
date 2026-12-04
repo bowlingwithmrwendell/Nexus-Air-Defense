@@ -64,6 +64,10 @@ mod rehome;
 #[cfg(feature = "harness")]
 mod trust;
 
+/// #457: heartbeat datagrams with the kernel's arrival time (SO_TIMESTAMPNS).
+#[cfg(feature = "harness")]
+mod hb_rx;
+
 /// N-7: the edge clock. Both hosts of a pair count from one origin (NAD_CLOCK_ORIGIN_UNIX_MS,
 /// set by whoever starts the second host) so their events and heartbeat times compare.
 #[cfg(feature = "harness")]

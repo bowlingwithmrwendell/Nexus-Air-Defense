@@ -43,7 +43,7 @@ use nexus_standby::{
 };
 use serde_json::{json, Value};
 
-use crate::{link, trust};
+use crate::{hb_rx, link, trust};
 
 /// Replication frames the primary may queue for a standby that is slow or not yet connected.
 /// Past this the standby is out of step: the primary says so and stops replicating.
@@ -52,6 +52,10 @@ pub const QUEUE: usize = 1 << 16;
 pub const CATCH_UP_MS: u64 = 20;
 /// A refused heartbeat raises at most one Warning a minute (every one is still logged).
 pub const REFUSED_ALERT_EVERY_MS: u64 = 60_000;
+
+/// #457: the most queued heartbeats read in one pass before the detector decides (far more
+/// than can queue at 20 a second; a flood of junk cannot hold the loop).
+const DRAIN_MAX: usize = 64;
 /// N-8: how long a standby waits for the BMC to confirm the failed primary is off.
 pub const FENCE_WAIT_MS: u64 = 60;
 /// N-8: who P1 alerts about the site go to.
@@ -160,6 +164,8 @@ pub struct State {
     pub degraded: bool,
     /// HZ-5: this host's key store failed and it has stood down (it stays down).
     pub untrusted: bool,
+    /// #457: how heartbeat arrival is timed here ("kernel", or "receive_time" as a fallback).
+    pub rx_stamp: &'static str,
     /// N-8: where the heartbeats go (the other host).
     peer_hb: SocketAddr,
     /// N-8: the site's BMC (simulated by the harness).
@@ -342,6 +348,7 @@ pub fn start(
             detected: false,
             degraded: false,
             untrusted: false,
+            rx_stamp: "none",
             peer_hb,
             bmc,
             cfg,
@@ -412,6 +419,7 @@ impl Cluster {
             "last_heartbeat_ms": c.detector.last_heartbeat_ms(),
             "heartbeats_sent": c.heartbeats_sent,
             "refused": c.refused,
+            "heartbeat_rx_stamp": c.rx_stamp,
             "attestation_ok": c.attestation_ok,
             "degraded": c.degraded,
             "trusted": !c.untrusted && trust::node().failure().is_none(),
@@ -604,8 +612,30 @@ impl Cluster {
     }
 
     /// Standby: every heartbeat checked; misses counted; takeover on failure.
+    ///
+    /// #457: a heartbeat counts from when it *arrived* (the kernel's timestamp), and every
+    /// heartbeat already waiting in the socket is read before the detector is asked anything.
+    /// So a standby whose own thread was held up (a paused VM, a loaded host) does not take
+    /// the primary's queued heartbeats for silence. A primary that really is silent is still
+    /// declared failed at 3 intervals + grace (4.2): nothing arrives to read.
     fn receive(self, sock: Arc<UdpSocket>) {
         let mut buf = [0u8; 512];
+        let stamp = hb_rx::enable(&sock);
+        {
+            self.state.lock().unwrap().rx_stamp = stamp.as_str();
+            let t = ms(self.started);
+            let note = match stamp {
+                hb_rx::Stamp::Kernel => "heartbeat arrival stamped by the kernel",
+                hb_rx::Stamp::ReceiveTime => {
+                    "no kernel timestamps on this host: heartbeat arrival is the receive time"
+                }
+            };
+            push(
+                &self.shared,
+                vec![json!({"kind": "heartbeat_rx_stamp", "t_ms": t,
+                            "stamp": stamp.as_str(), "detail": note})],
+            );
+        }
         loop {
             if self.stop.load(Ordering::SeqCst) {
                 return;
@@ -614,12 +644,29 @@ impl Cluster {
             let now = ms(self.started);
             let wait = deadline.map_or(50, |d| d.saturating_sub(now)).clamp(1, 50);
             let _ = sock.set_read_timeout(Some(Duration::from_millis(wait)));
-            let got = sock
-                .recv_from(&mut buf)
-                .ok()
-                .map(|(n, _)| buf[..n].to_vec());
-            let rx = ms(self.started);
-            let decoded = got.map(|w| Heartbeat::decode(&w, &*self.mac));
+            // Wait for one datagram (up to the next deadline). Then, whatever that wait gave,
+            // read every one already queued: a wait that "timed out" while this thread was held
+            // up can still leave heartbeats in the socket (found in the 20-run check).
+            let mut got = vec![];
+            let stamp_read = |d: hb_rx::Datagram, got: &mut Vec<(u64, Vec<u8>)>| {
+                let read_at = ms(self.started);
+                let age = d.age.as_millis() as u64;
+                got.push((read_at.saturating_sub(age), d.bytes));
+            };
+            if let Ok(Some(d)) = hb_rx::recv(&sock, &mut buf, true) {
+                stamp_read(d, &mut got);
+            }
+            while got.len() < DRAIN_MAX {
+                match hb_rx::recv(&sock, &mut buf, false) {
+                    Ok(Some(d)) => stamp_read(d, &mut got),
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            let decoded: Vec<_> = got
+                .into_iter()
+                .map(|(rx, w)| (rx, Heartbeat::decode(&w, &*self.mac)))
+                .collect();
+            let mut rx = ms(self.started);
             if trust::node().failure().is_some() {
                 // HZ-5: this standby's key store failed. It cannot tell a live primary from a
                 // dead one, so it never takes over; the heartbeat thread stands it down now.
@@ -635,27 +682,31 @@ impl Cluster {
                     return;
                 }
                 let mut verdicts = vec![];
-                let refused = match decoded {
-                    None => None,
-                    Some(Err(e)) => Some(format!("KEY_STORE: {e}")),
-                    Some(Ok(Err(r))) => Some(r.code().to_string()),
-                    Some(Ok(Ok(hb))) => match c.detector.on_heartbeat(&hb, rx) {
-                        Ok(v) => {
-                            verdicts.extend(v);
-                            None
+                for (at, decoded) in decoded {
+                    rx = at;
+                    let refused = match decoded {
+                        Err(e) => Some(format!("KEY_STORE: {e}")),
+                        Ok(Err(r)) => Some(r.code().to_string()),
+                        Ok(Ok(hb)) => match c.detector.on_heartbeat(&hb, at) {
+                            Ok(v) => {
+                                verdicts.extend(v);
+                                None
+                            }
+                            Err(r) => Some(r.code().to_string()),
+                        },
+                    };
+                    if let Some(reason) = refused {
+                        c.refused += 1;
+                        events.push(
+                            json!({"kind": "heartbeat_refused", "t_ms": at, "reason": reason}),
+                        );
+                        let due = c
+                            .refused_alert_ms
+                            .is_none_or(|t| at.saturating_sub(t) >= REFUSED_ALERT_EVERY_MS);
+                        if due {
+                            c.refused_alert_ms = Some(at);
+                            alert_refused = Some(reason);
                         }
-                        Err(r) => Some(r.code().to_string()),
-                    },
-                };
-                if let Some(reason) = refused {
-                    c.refused += 1;
-                    events.push(json!({"kind": "heartbeat_refused", "t_ms": rx, "reason": reason}));
-                    let due = c
-                        .refused_alert_ms
-                        .is_none_or(|t| rx.saturating_sub(t) >= REFUSED_ALERT_EVERY_MS);
-                    if due {
-                        c.refused_alert_ms = Some(rx);
-                        alert_refused = Some(reason);
                     }
                 }
                 verdicts.extend(c.detector.poll(ms(self.started)));

@@ -114,6 +114,11 @@ def test_a_removed_key_store_fails_the_primary_over(cfg, ev):
             assert det is not None and take is not None, "no failover"
             assert det.data["last_heartbeat_ms"] <= failed.t_ms, "a heartbeat signed after the failure"
             detect_ms = det.t_ms - det.data["last_heartbeat_ms"]
+            # Recorded before the checks, so a run over budget still leaves its numbers.
+            runs.append({"noticed_ms": failed.t_ms - t0, "detected_ms_after_last_heartbeat": detect_ms,
+                         "takeover_ms": take.t_ms - det.t_ms, "fault_to_takeover_ms": take.t_ms - t0,
+                         "reason": failed.data["reason"]})
+            ev.record(runs=runs)
             assert detect_ms == n2["heartbeat_interval_ms"] * n2["missed_heartbeats"]
             steps = [(e.t_ms - det.t_ms, e.kind) for e in t.log.select(after=det.t_ms - 1, source=NODE_B)
                      if e.t_ms <= take.t_ms]
@@ -121,9 +126,6 @@ def test_a_removed_key_store_fails_the_primary_over(cfg, ev):
             # Fenced before the takeover (N-8), and the same tracks carry on.
             assert t.role(NODE_A) == "off" and t.fenced(NODE_A) and t.vip_owner == NODE_B
             assert state(t, NODE_B) == before
-            runs.append({"noticed_ms": failed.t_ms - t0, "detected_ms_after_last_heartbeat": detect_ms,
-                         "takeover_ms": take.t_ms - det.t_ms, "fault_to_takeover_ms": take.t_ms - t0,
-                         "reason": failed.data["reason"]})
         finally:
             t.close()
     worst = max(r["takeover_ms"] for r in runs)

@@ -108,3 +108,45 @@ In every run nothing was bound at a neighbour that declined, and none of its own
 3. **A stale track is never joined by kinematics, and a frozen member never splits a live aircraft.** Before #394, a new track near a stale one could take its ID by CORR-1's motion gate (a guess), and a live aircraft drifting from a lost site's frozen member could be split off under a new ID.
 4. **A track that arrived before the core heard of the re-home** is a new track for that short time. If it is a certain match, it then takes the old ID and its short-lived ID is retired (`track_id_kept` with `replaces`).
 5. **A track the neighbour already had** keeps its own live ID. Its code still counts when the core checks that a code appears only once.
+
+## Amendment 3 — RH-4 (#420): neighbours tell the core
+
+**Date:** 2026-12-03 · **Blueprint:** 4.5 · **Tests:** `crates/core-state` `rehome_notes` (10 unit tests), `crates/rehome` (2), `crates/track-link/tests/link.rs` (1, key store), `services/core/tests/run.rs` (3, the shipped core over mTLS NATS), `services/edge/tests/run.rs` `rh4` (2, the neighbour edge itself, harness build)
+
+The signal RH-2 proposed, built. The neighbour that re-homed a site (`sensors_rehomed`), or the one that saw that no signed neighbour has room (`rehome_no_neighbour_room`), puts a note inside a sealed batch of its own to the core. The core acts on it only for a listed neighbour and only once it holds the sector LOST itself.
+
+```text
+ neighbour edge                                           core (shipped nexus-core)
+  sensors_rehomed / no room ─► note {nad.rehome-note.v1, kind, site}
+     sealed into a batch with ITS OWN link keys (N-4) ═══ mTLS bus ═══► intake: every N-4 check
+     retried every 100 ms until confirmed (≤ 5 s)                       │ sender = the batch's keys,
+                                                                        │ never a name in the note
+     the note desk: well formed? batch ≤ 10 s old? sector watched? ◄────┘
+                    signed list held for it? sender in that list?      any "no" ─► refused, audit DENY
+                    the core itself holds the sector LOST?
+                      not yet (it still hears the site) ─► HELD ≤ 1.2 s, nothing changes
+                         LOST within the hold ─► applied at that moment; else refused, audit DENY
+                    sensors_rehomed ─► REHOMED (CORE-6 rehomed()): the site's tracks live again
+                    no room         ─► NO COVERAGE at once (set_neighbour_available(false))
+ no note at all ─► CORE-6's deadline, unchanged: NO COVERAGE within 1 s of the loss
+```
+
+1. **The core learns the signed neighbour lists from the same signed site configurations RH-1 uses**, verified with the same configuration key (`NAD_MODE_KEY`): `NAD_REHOME_SITES=SECTOR=/path/site.json;…`. Each file must verify, be for that sector (`site_id` = the sector in `NAD_SITES`), and list exactly that sector's edges as its hosts. Anything else stops the core before it subscribes (fail closed). A watched sector without a list is reported at start as a Caution (`REHOME_NOTES_OFF`); notes for it are refused and its NO COVERAGE waits for the deadline. On staging the files come with the rest of the signed configuration; nothing new is signed.
+2. **Who sent it comes from the seal, not the note.** The note names only the site and what happened. The sender is the edge whose N-4 keys sealed the batch (and whose subject it came on). A forged note (keys the core does not trust) is refused at N-4 like any forged batch; a real edge that is not in the site's signed list (or is one of the site's own edges) is refused with `REHOME_NOTE_NOT_LISTED`.
+3. **Only once the core itself holds the sector LOST — so a note waits for it, briefly.** The neighbour sees a loss from 50 ms beacons (~170 ms) and re-homes within ~150–700 ms; the core needs 1 s of silence (CORE-6). So a true note nearly always arrives while the core still holds the sector LIVE. It is **held**, changing nothing, for at most `NOTE_HOLD_MS` = 1.2 s (the core's 1 s silence rule plus a tick and margin): applied the moment the core declares the sector LOST, refused (`REHOME_NOTE_NOT_LOST`, audited) if it does not. A note is therefore applied only with two witnesses: the neighbour's decision and the core's own silence. Measured on the real edge and intake: notes arrive ~150 ms after the site goes quiet and are held ~800 ms.
+4. **What each note does.** `sensors_rehomed`: REHOMED with that neighbour, the site's edges no longer listed as lost, so their tracks are no longer shown stale (also ends a NO COVERAGE already declared). `rehome_no_neighbour_room`: NO COVERAGE at the moment of the loss, with CORE-6's every-console WARNING and P1, instead of ~900 ms later at the deadline. "No room" is about one loss: it is forgotten when the site's own edge speaks again.
+5. **Refused, audited, nothing changed:** malformed, older than 10 s (`REHOME_NOTE_STALE`, e.g. replayed from a buffer long after), an unwatched sector, a sector without a signed list, an unlisted sender, a LIVE sector after the hold, a sector already re-homed to another neighbour. A repeat of the same neighbour's note is accepted with no change (no false alarm on a retry).
+6. **Where it runs.** The core side is in every build of `nexus-core` (`nexus_core_state::rehome_notes`). The neighbour side runs where RH-1 and RH-2 run today, the edge's harness build (`rehome_watch` with `core`: the bus files and the node's link key id); it uses the shipped `nexus_uplink::Sender::send_notes` and `nexus_track_link::seal_batch_with_notes`. When re-homing moves into the shipped edge, the note can ride in its next track or presence batch with the same call.
+7. **For RH-5 (#421).** The same desk answers "is this site LOST?" only to an edge in that site's signed list (`NoteDesk::lost_for`); how the neighbour asks is RH-5's.
+
+### Measured
+
+| Path | Shipped core (test seals the neighbour's batch with the edge's own library call) | Real neighbour edge → real intake + the core's desk |
+|---|---|---|
+| `sensors_rehomed` | REHOMED 0 ms after `site_lost`; 0 tracks shown stale; no NO COVERAGE | note sent 6–10 ms after the decision (1 try); held ~800 ms; REHOMED 0 ms after `site_lost` |
+| `rehome_no_neighbour_room` | NO COVERAGE 0 ms after `site_lost` (deadline alone: ~900 ms) | NO COVERAGE 0 ms after `site_lost` |
+
+### Open points for the Product Owner
+
+- **The hold (1.2 s) is a choice.** The alternative, refusing any note for a sector not yet LOST, would refuse every true note (they arrive first). The hold changes nothing until the core's own silence agrees.
+- **A cut between a healthy site and its neighbour** still moves the feeds at the edge (RH-1's open point; RH-5's second witness). The core does not follow such a neighbour: the site still speaks, so its note is refused after the hold, and the sector stays LIVE.

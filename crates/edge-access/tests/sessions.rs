@@ -54,6 +54,7 @@ fn claims(sub: &str, device: &str, iat: u64, ttl: u64) -> Value {
         ("iat", json!(iat)),
         ("jti", json!("00112233445566778899aabbccddeeff")),
         ("role", json!("operator")),
+        ("site", json!("EDGE-US-SW-04")),
         ("sub", json!(sub)),
     ]
     .into_iter()
@@ -80,7 +81,7 @@ fn assert_audit(ev: &Value, action: &str, decision: &str, indicators: Value) {
 
 /// Three sessions: console (op.alvarez), remote (op.remote) and an API token (svc.feed).
 fn three() -> EdgeSessions {
-    let mut e = EdgeSessions::new("edge-a", check());
+    let mut e = EdgeSessions::new("edge-a", check()).with_site("EDGE-US-SW-04");
     for (id, who, origin) in [
         ("s-console", "op.alvarez", Origin::Console),
         ("s-remote", "op.remote", Origin::Remote),
@@ -103,7 +104,7 @@ fn real_core_sign_in_token_opens_a_control_session_at_the_edge() {
     let grant = common::sign_in(&mut core, &pki.operator, &tpm, now())
         .result
         .expect("core sign-in");
-    let mut e = EdgeSessions::new("edge-a", check());
+    let mut e = EdgeSessions::new("edge-a", check()).with_site("EDGE-US-SW-04");
     let (d, ev) = e.open(
         "s1",
         &grant.token,
@@ -199,7 +200,7 @@ fn token_refusals_each_name_their_reason() {
 
 #[test]
 fn token_refused_at_the_edge_opens_nothing_and_is_audited() {
-    let mut e = EdgeSessions::new("edge-a", check());
+    let mut e = EdgeSessions::new("edge-a", check()).with_site("EDGE-US-SW-04");
     let forged = mint(
         &SigningKey::from_bytes(&[9u8; 32].into()).unwrap(),
         &claims("op.alvarez", "edge-01", secs(now()), 900),
@@ -280,7 +281,7 @@ fn islanding_audits_one_record_per_session_changed() {
 
 #[test]
 fn isolated_edge_opens_no_session_even_with_a_valid_core_token() {
-    let mut e = EdgeSessions::new("edge-a", check());
+    let mut e = EdgeSessions::new("edge-a", check()).with_site("EDGE-US-SW-04");
     e.islanded(now());
     for (origin, ind) in [
         (Origin::Console, "NO_CACHED_LOGIN"),
@@ -303,7 +304,7 @@ fn isolated_edge_opens_no_session_even_with_a_valid_core_token() {
 
 #[test]
 fn islanding_1000_sessions_takes_well_under_100_ms() {
-    let mut e = EdgeSessions::new("edge-a", check());
+    let mut e = EdgeSessions::new("edge-a", check()).with_site("EDGE-US-SW-04");
     let tok = token("op.alvarez");
     for i in 0..1000 {
         let origin = [Origin::Console, Origin::Remote, Origin::Api][i % 3];
@@ -334,7 +335,7 @@ fn islanding_1000_sessions_takes_well_under_100_ms() {
 
 #[test]
 fn control_is_refused_once_the_token_expires() {
-    let mut e = EdgeSessions::new("edge-a", check());
+    let mut e = EdgeSessions::new("edge-a", check()).with_site("EDGE-US-SW-04");
     let t = now();
     e.open(
         "s1",
@@ -352,7 +353,7 @@ fn control_is_refused_once_the_token_expires() {
 
 #[test]
 fn a_session_id_cannot_be_reused_to_swap_identities() {
-    let mut e = EdgeSessions::new("edge-a", check());
+    let mut e = EdgeSessions::new("edge-a", check()).with_site("EDGE-US-SW-04");
     e.open(
         "s1",
         &token("op.alvarez"),

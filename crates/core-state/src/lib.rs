@@ -30,6 +30,7 @@ pub mod degraded;
 pub mod failover;
 pub mod lease;
 pub mod node;
+pub mod rehome_notes;
 pub mod resync;
 pub mod sites;
 

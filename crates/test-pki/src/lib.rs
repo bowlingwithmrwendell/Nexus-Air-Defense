@@ -9,6 +9,7 @@
 //! | `ca`           | Test CA (self-signed, signs everything below)      | trust it as root   |
 //! | `operator`     | Operator card, valid now                           | accept             |
 //! | `supervisor`   | On-site supervisor card, valid now (A-5 co-sign)   | accept             |
+//! | `engineer`     | Engineer card, valid now (A-11)                    | accept             |
 //! | `expired`      | Operator card that expired yesterday               | refuse             |
 //! | `wrong_issuer` | Operator card signed by a different, rogue CA      | refuse             |
 //! | `revoked`      | Operator card listed in the revocation list        | refuse             |
@@ -24,6 +25,10 @@
 //!
 //! Example (harness, or by hand): `cargo run -p nexus-test-pki -- --out /tmp/nad-pki`
 //! writes the same set as PEM files plus `manifest.json`.
+//!
+//! A-11: every card also names its site in the subject's locality (`L`), [`TEST_SITE`] unless a
+//! test asks for another one or for none ([`TestPki::issue_card_at`]). Service certificates
+//! name a site only when asked ([`TestPki::issue_service_cert_at`]).
 //!
 //! Every certificate made here carries [`TEST_CA_ORGANIZATION`]; a normal (production) build
 //! refuses all of them (`nexus_security::issuer`). This crate must only ever be a
@@ -49,6 +54,11 @@ pub const CRL_VALIDITY_HOURS: i64 = 78;
 
 pub const TEST_CA_ORGANIZATION: &str = "Nexus Air Defense TEST CA - test builds only";
 
+/// A-11: the site every test card belongs to unless a test asks otherwise (certificate `L`).
+pub const TEST_SITE: &str = "EDGE-US-SW-04";
+/// A-11: a second site, for "another site's card gets nothing" tests.
+pub const OTHER_TEST_SITE: &str = "EDGE-US-SE-02";
+
 /// Error from the test PKI.
 pub type Error = rcgen::Error;
 
@@ -57,7 +67,7 @@ pub type Error = rcgen::Error;
 pub struct TestCert {
     /// Short name, also used for file names: `operator`, `revoked`, …
     pub name: &'static str,
-    /// Card role (`operator`, `supervisor`), or `ca`.
+    /// Card role (`operator`, `supervisor`, `engineer`, `service`), or `ca`.
     pub role: &'static str,
     pub cert_der: Vec<u8>,
     pub cert_pem: String,
@@ -83,6 +93,8 @@ pub struct TestPki {
     pub ca: TestCert,
     pub operator: TestCert,
     pub supervisor: TestCert,
+    /// A-11: an engineer at [`TEST_SITE`].
+    pub engineer: TestCert,
     pub expired: TestCert,
     pub wrong_issuer: TestCert,
     pub revoked: TestCert,
@@ -128,6 +140,7 @@ impl TestPki {
             "Test Supervisor 01",
             valid,
         )?;
+        let engineer = card(&issuer, "engineer", "engineer", "Test Engineer 01", valid)?;
         let expired = card(
             &issuer,
             "expired",
@@ -157,6 +170,7 @@ impl TestPki {
             ca,
             operator,
             supervisor,
+            engineer,
             expired,
             wrong_issuer,
             revoked,
@@ -190,6 +204,51 @@ impl TestPki {
         )
     }
 
+    /// A-11: one more card, valid now, at `site` (`None`: a card that names no site). `role`
+    /// becomes the certificate's one OU.
+    pub fn issue_card_at(
+        &self,
+        name: &'static str,
+        role: &'static str,
+        common_name: &str,
+        site: Option<&str>,
+    ) -> Result<TestCert, Error> {
+        let now = OffsetDateTime::now_utc();
+        let validity = (now - Duration::minutes(5), now + Duration::days(1));
+        let units: &[&str] = &[role];
+        card_with(
+            &self.issuer,
+            name,
+            role,
+            common_name,
+            units,
+            site.as_slice(),
+            validity,
+        )
+    }
+
+    /// A-11: a card naming these OUs and sites (up to two of each), for tests of ambiguous
+    /// cards, which a card check must refuse. `name` is only a label.
+    pub fn issue_card_with_attributes(
+        &self,
+        name: &'static str,
+        common_name: &str,
+        units: &[&str],
+        sites: &[&str],
+    ) -> Result<TestCert, Error> {
+        let now = OffsetDateTime::now_utc();
+        let validity = (now - Duration::minutes(5), now + Duration::days(1));
+        card_with(
+            &self.issuer,
+            name,
+            "mixed",
+            common_name,
+            units,
+            sites,
+            validity,
+        )
+    }
+
     /// Issues one more card valid from `not_before` to `not_after` (Unix seconds). HZ-2 (#380):
     /// a batch of cards that all expire the same day, and the renewed cards a test CA returns.
     pub fn issue_card_valid(
@@ -218,11 +277,26 @@ impl TestPki {
         name: &'static str,
         common_name: &str,
     ) -> Result<TestCert, Error> {
+        // No site: these certificates are links between services (E-3), and the bus maps each
+        // one to its account by its exact subject (`verify_and_map`), which must not change.
+        self.issue_service_cert_at(name, common_name, None)
+    }
+
+    /// A-11: a service certificate (as [`TestPki::issue_service_cert`]) at `site`. Its common
+    /// name is the service's identity: only the names in `nexus_security::authz::SERVICES`
+    /// hold an action, e.g. `svc-edge-ha`.
+    pub fn issue_service_cert_at(
+        &self,
+        name: &'static str,
+        common_name: &str,
+        site: Option<&str>,
+    ) -> Result<TestCert, Error> {
         let now = OffsetDateTime::now_utc();
         let key = KeyPair::generate()?;
         let mut params = base_params(
             common_name,
-            "service",
+            &["service"],
+            site.as_slice(),
             (now - Duration::minutes(5), now + Duration::days(1)),
         );
         params.subject_alt_names = vec![
@@ -271,11 +345,12 @@ impl TestPki {
     }
 
     /// All certificates with their keys, in a fixed order.
-    pub fn certs(&self) -> [&TestCert; 7] {
+    pub fn certs(&self) -> [&TestCert; 8] {
         [
             &self.ca,
             &self.operator,
             &self.supervisor,
+            &self.engineer,
             &self.expired,
             &self.wrong_issuer,
             &self.revoked,
@@ -360,13 +435,26 @@ impl TestPki {
 
 fn base_params(
     common_name: &str,
-    unit: &str,
+    units: &[&str],
+    sites: &[&str],
     (not_before, not_after): (OffsetDateTime, OffsetDateTime),
 ) -> CertificateParams {
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(DnType::OrganizationName, TEST_CA_ORGANIZATION);
-    dn.push(DnType::OrganizationalUnitName, unit);
+    // rcgen keeps one value per attribute type, so a second OU or L (ambiguous-card tests
+    // only) goes in under its bare OID, which certificate readers treat as the same attribute.
+    for (i, unit) in units.iter().take(2).enumerate() {
+        let ty = [
+            DnType::OrganizationalUnitName,
+            DnType::CustomDnType(vec![2, 5, 4, 11]),
+        ];
+        dn.push(ty[i].clone(), *unit);
+    }
+    for (i, site) in sites.iter().take(2).enumerate() {
+        let ty = [DnType::LocalityName, DnType::CustomDnType(vec![2, 5, 4, 7])];
+        dn.push(ty[i].clone(), *site);
+    }
     dn.push(DnType::CommonName, common_name);
     params.distinguished_name = dn;
     params.not_before = not_before;
@@ -383,7 +471,8 @@ fn new_ca(
     let key = KeyPair::generate()?;
     let mut params = base_params(
         common_name,
-        "ca",
+        &["ca"],
+        &[],
         (now - Duration::minutes(5), now + Duration::days(30)),
     );
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
@@ -414,8 +503,28 @@ fn card(
     common_name: &str,
     validity: (OffsetDateTime, OffsetDateTime),
 ) -> Result<TestCert, Error> {
+    card_with(
+        issuer,
+        name,
+        role,
+        common_name,
+        &[role],
+        &[TEST_SITE],
+        validity,
+    )
+}
+
+fn card_with(
+    issuer: &CertifiedIssuer<'static, KeyPair>,
+    name: &'static str,
+    role: &'static str,
+    common_name: &str,
+    units: &[&str],
+    sites: &[&str],
+    validity: (OffsetDateTime, OffsetDateTime),
+) -> Result<TestCert, Error> {
     let key = KeyPair::generate()?;
-    let mut params = base_params(common_name, role, validity);
+    let mut params = base_params(common_name, units, sites, validity);
     params.is_ca = IsCa::ExplicitNoCa;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];

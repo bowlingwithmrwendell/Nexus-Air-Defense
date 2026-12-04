@@ -20,7 +20,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use cryptoki::object::{Attribute, KeyType, ObjectClass};
 use nexus_keystore::{pin_from_env, KeyStore, KeyStoreConfig, SecretKind};
-use nexus_track_link::{seal, sign, subject, LinkKeys, Receiver, Refusal, SealError, ENVELOPE};
+use nexus_track_link::{
+    seal, sign, subject, LinkKeys, Receiver, Refusal, SealError, ENVELOPE, MAX_NOTES,
+};
 use serde_json::{json, Value};
 
 /// One test at a time on the token (PKCS#11 login is per process).
@@ -778,4 +780,108 @@ fn a_batch_can_only_carry_the_sending_edges_tracks() {
         Err(SealError::NotOurTrack(_))
     ));
     keys.destroy(&store).unwrap();
+}
+
+/// RH-4 (#420): a neighbour's note rides inside its sealed batch (same HMAC and AES-GCM as the
+/// tracks), comes out unchanged with the batch's time, and is never returned from a batch that
+/// fails any check. A batch without notes is exactly the batch SC-2 always made.
+#[test]
+fn notes_ride_inside_the_sealed_batch_and_nowhere_else() {
+    let Some((_l, store)) = store() else { return };
+    let (e, k) = (edge(40), key_id());
+    let (other, ok) = (edge(41), key_id());
+    let keys = LinkKeys::generate(&store, &e, &k).unwrap();
+    let other_keys = LinkKeys::generate(&store, &other, &ok).unwrap();
+    let t = now_ms();
+    let note = json!({"note_schema": "nad.rehome-note.v1", "kind": "sensors_rehomed",
+                      "site": "SW-04"});
+    let mut core = Receiver::default();
+    core.trust(LinkKeys::load(&store, &e, &k).unwrap());
+    core.trust(LinkKeys::load(&store, &other, &ok).unwrap());
+    let mut audits = Audits(vec![]);
+
+    let tracks: Vec<Value> = (1..=2).map(|i| track(&e, t, i)).collect();
+    let env = nexus_track_link::seal_batch_with_notes(
+        &store,
+        &keys,
+        &uuid_v7(t, 950_001),
+        tracks.clone(),
+        vec![note.clone()],
+    )
+    .unwrap()
+    .to_string()
+    .into_bytes();
+    // The note is sealed: nothing of it shows in the envelope.
+    assert!(!String::from_utf8_lossy(&env).contains("sensors_rehomed"));
+    let got = core
+        .open_batch_with_notes_from(&store, &subject(&e), &env, t, &mut audits.sink())
+        .unwrap();
+    assert_eq!(got.tracks, tracks);
+    assert_eq!(got.notes, vec![note.clone()]);
+    assert_eq!(got.batch_ms, t);
+
+    // No notes: the same bytes as seal_batch, and an empty list when opened.
+    let plain =
+        nexus_track_link::seal_batch(&store, &keys, &uuid_v7(t, 950_002), Vec::new()).unwrap();
+    let opened = core
+        .open_batch_with_notes_from(
+            &store,
+            &subject(&e),
+            plain.to_string().as_bytes(),
+            t,
+            &mut audits.sink(),
+        )
+        .unwrap();
+    assert!(opened.notes.is_empty() && opened.tracks.is_empty());
+    assert!(audits.0.is_empty());
+
+    // Changed in transit, or posted on another edge's subject: refused whole, no note out.
+    let mut sealed = sealed_bytes(&env);
+    let last = sealed.len() - 20;
+    sealed[last] ^= 1;
+    let tampered = serde_json::to_vec(&json!({"envelope": BATCH_ENVELOPE, "edge_id": e,
+        "key_id": k, "sealed": B64.encode(sealed)}))
+    .unwrap();
+    assert_eq!(
+        core.open_batch_with_notes_from(&store, &subject(&e), &tampered, t, &mut audits.sink()),
+        Err(Refusal::BadTag)
+    );
+    let fresh = nexus_track_link::seal_batch_with_notes(
+        &store,
+        &keys,
+        &uuid_v7(t, 950_003),
+        Vec::new(),
+        vec![note.clone()],
+    )
+    .unwrap()
+    .to_string()
+    .into_bytes();
+    assert_eq!(
+        core.open_batch_with_notes_from(&store, &subject(&other), &fresh, t, &mut audits.sink()),
+        Err(Refusal::EdgeMismatch)
+    );
+    // Replayed: refused (a note is never applied twice through the same batch).
+    assert_eq!(
+        core.open_batch_with_notes_from(&store, &subject(&e), &env, t, &mut audits.sink()),
+        Err(Refusal::Replayed)
+    );
+    assert_eq!(audits.0.len(), 3);
+    assert!(audits.0.iter().all(|a| a["decision"] == "DENY"));
+
+    // The edge never seals something that is not a short list of objects.
+    for bad in [
+        vec![json!("sensors_rehomed")],
+        vec![note.clone(); MAX_NOTES + 1],
+    ] {
+        assert!(nexus_track_link::seal_batch_with_notes(
+            &store,
+            &keys,
+            &uuid_v7(t, 950_004),
+            Vec::new(),
+            bad
+        )
+        .is_err());
+    }
+    keys.destroy(&store).unwrap();
+    other_keys.destroy(&store).unwrap();
 }

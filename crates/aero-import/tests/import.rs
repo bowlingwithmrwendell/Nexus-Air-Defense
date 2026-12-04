@@ -413,7 +413,8 @@ fn wrong_dates_are_refused() {
 
 #[test]
 fn a_data_officer_card_still_cannot_sign_in() {
-    // R-2 adds a role for the import desk only; sign-in roles are unchanged (A-1a).
+    // R-2 adds a role for the import desk only; it never signs in. A-11 adds `engineer` to the
+    // sign-in roles (configuration only, nexus_security::authz); `data-officer` is still not one.
     let d = desk();
     let trust = TrustStore::new(&d.pki.ca.cert_der, &d.pki.crl_der).unwrap();
     let now = SystemTime::now()
@@ -425,7 +426,10 @@ fn a_data_officer_card_still_cannot_sign_in() {
         nexus_signin::Refusal::CertNoRole
     );
     assert!(trust.check_card(&d.pki.operator.cert_der, now).is_ok());
-    assert_eq!(nexus_signin::SIGN_IN_ROLES, ["operator", "supervisor"]);
+    assert_eq!(
+        nexus_signin::SIGN_IN_ROLES,
+        ["operator", "supervisor", "engineer"]
+    );
 }
 
 /// Tests that use the key store take turns: one PKCS#11 token, one session at a time (as in

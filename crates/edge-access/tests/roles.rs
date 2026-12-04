@@ -111,6 +111,23 @@ fn operators_and_supervisors_control_their_own_sites_tracks_and_push_no_configur
     }
 }
 
+/// HZ-3 (#381): the engineer's role holds the push, but a push needs both cards
+/// (`EdgeSessions::config_push`): one without them is refused, flagged and raises a P1.
+fn assert_push_not_cosigned(ev: &Value, role: &str) {
+    assert_eq!(ev["action"], "CONFIG_PUSH", "{ev}");
+    assert_eq!(ev["decision"], "DENY", "{ev}");
+    assert_eq!(ev["actor"]["role"], role, "{ev}");
+    assert_eq!(
+        ev["threat_indicators"],
+        json!([
+            "CONFIG_PUSH_NOT_COSIGNED",
+            "TWO_PERSON_CHECK_FAILED",
+            "P1_SECURITY_OPERATIONS"
+        ]),
+        "{ev}"
+    );
+}
+
 #[test]
 fn engineers_push_configuration_but_never_override_tracks() {
     let mut e = edge();
@@ -120,9 +137,10 @@ fn engineers_push_configuration_but_never_override_tracks() {
         &token("eng.ito", "engineer", Some(TEST_SITE), secs(now())),
         Origin::Console,
     );
+    // The role allows it (not ROLE_NOT_PERMITTED); without the co-sign it is refused (HZ-3).
     let (d, ev) = e.control("eng.ito", "CONFIG_PUSH", now());
-    assert_eq!(d, Decision::Allow, "{ev}");
-    assert_eq!(ev["actor"]["role"], "engineer");
+    assert_eq!(d, Decision::Deny, "{ev}");
+    assert_push_not_cosigned(&ev, "engineer");
     for a in TRACK {
         let (d, ev) = e.control("eng.ito", a, now());
         assert_eq!(d, Decision::Deny);
@@ -345,6 +363,8 @@ fn real_cards_carry_their_site_from_the_card_to_the_edge() {
         open(&mut e, card.name, &tok, Origin::Console);
         let (d, ev) = e.control(card.name, action, now());
         match want {
+            // HZ-3: the engineer's role and site pass; the push still needs both cards.
+            None if action == "CONFIG_PUSH" => assert_push_not_cosigned(&ev, card.role),
             None => assert_eq!(d, Decision::Allow, "{} {action}: {ev}", card.name),
             Some(ind) => assert_refused(&ev, action, card.role, ind),
         }
@@ -407,7 +427,24 @@ fn isolated_an_engineer_with_a_supervisor_co_sign_may_push_configuration_but_not
     };
     let (d, ev) = e.grant_control(eng, &req, t0);
     assert_eq!(d, Decision::Allow, "{ev}");
+    // HZ-3: the control grant is not a co-sign of a configuration: a push names its
+    // configuration and both cards sign that.
     let (d, ev) = e.control(eng, "CONFIG_PUSH", t0);
+    assert_eq!(d, Decision::Deny, "{ev}");
+    assert_push_not_cosigned(&ev, "engineer");
+    let digest = "ab".repeat(32);
+    let ch = e.cosign_challenge(t0).unwrap();
+    let msg = config_request_bytes(EDGE, &ch, &op.cert_der, &sup.cert_der, &digest);
+    let (os, ss) = (card_sign(op, &msg), card_sign(sup, &msg));
+    let push = ConfigCoSign {
+        challenge: ch,
+        config_digest: &digest,
+        requester_cert: &op.cert_der,
+        requester_sig: Some(&os),
+        cosigner_cert: Some(&sup.cert_der),
+        cosigner_sig: Some(&ss),
+    };
+    let (d, ev) = e.config_push(eng, &push, t0);
     assert_eq!(d, Decision::Allow, "{ev}");
     let (d, ev) = e.control(eng, "TRACK_OVERRIDE", t0);
     assert_eq!(d, Decision::Deny);

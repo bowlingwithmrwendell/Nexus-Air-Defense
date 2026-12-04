@@ -235,6 +235,118 @@ impl CoSign {
     }
 }
 
+/// HZ-3 (#381): a configuration push's two-person co-sign, as the console's card readers
+/// deliver it. Both cards sign [`config_request_bytes`]: the pusher's own card (the session
+/// holder) and a supervisor's, a different person. It grants nothing beyond this one push.
+#[derive(Debug, Clone)]
+pub struct ConfigCoSign<'a> {
+    pub challenge: [u8; 32],
+    /// SHA-256 of the configuration being pushed, lowercase hex: the co-signer approves this
+    /// configuration, not "a push".
+    pub config_digest: &'a str,
+    pub requester_cert: &'a [u8],
+    pub requester_sig: Option<&'a [u8]>,
+    pub cosigner_cert: Option<&'a [u8]>,
+    pub cosigner_sig: Option<&'a [u8]>,
+}
+
+/// The bytes both cards sign for a configuration push. Its own `type`, so a co-sign for a
+/// push can never be presented as one for isolated control, or the other way round.
+pub fn config_request_bytes(
+    edge: &str,
+    challenge: &[u8; 32],
+    requester_cert: &[u8],
+    cosigner_cert: &[u8],
+    config_digest: &str,
+) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "challenge": crate::hex(challenge),
+        "config_digest": config_digest,
+        "cosigner_cert": digest_hex(cosigner_cert),
+        "edge": edge,
+        "requester_cert": digest_hex(requester_cert),
+        "type": "nad-config-push-cosign-v1",
+    }))
+    .expect("request serialises")
+}
+
+/// A configuration push both cards approved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigApproval {
+    pub requester: String,
+    pub cosigner: String,
+    pub requester_serial: String,
+    pub cosigner_serial: String,
+}
+
+impl CoSign {
+    /// HZ-3: every check of a configuration push's co-sign. `Ok` with both people, or the
+    /// reason to refuse. The same card checks as A-5a; the co-signer must be a supervisor.
+    pub(crate) fn check_config(
+        &mut self,
+        edge: &str,
+        session_principal: &str,
+        req: &ConfigCoSign<'_>,
+        now: SystemTime,
+    ) -> Result<ConfigApproval, &'static str> {
+        // Single use: the challenge is gone whatever happens next.
+        let issued = self
+            .challenges
+            .remove(&req.challenge)
+            .ok_or(Refusal::ChallengeUnknownOrReplayed.indicator())?;
+        if now.duration_since(issued).unwrap_or(Duration::MAX) > COSIGN_CHALLENGE_MAX_AGE {
+            return Err(Refusal::ChallengeStale.indicator());
+        }
+        if req.config_digest.len() != 64
+            || !req
+                .config_digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("CONFIG_DIGEST_INVALID");
+        }
+        let (Some(co_cert), Some(co_sig)) = (req.cosigner_cert, req.cosigner_sig) else {
+            return Err("NO_COSIGN");
+        };
+        let Some(req_sig) = req.requester_sig else {
+            return Err("NO_REQUESTER_CARD");
+        };
+        let t = unix(now) as i64;
+        let (who, _) = self
+            .trust
+            .check_card(req.requester_cert, t)
+            .map_err(|r| r.indicator())?;
+        if who != session_principal {
+            return Err("CARD_NOT_SESSION_HOLDER");
+        }
+        let (co, co_role) = self
+            .trust
+            .check_card(co_cert, t)
+            .map_err(|r| r.indicator())?;
+        if co_role != "supervisor" {
+            return Err("COSIGNER_NOT_SUPERVISOR");
+        }
+        if co == who || co_cert == req.requester_cert {
+            return Err("SAME_PERSON");
+        }
+        let msg = config_request_bytes(
+            edge,
+            &req.challenge,
+            req.requester_cert,
+            co_cert,
+            req.config_digest,
+        );
+        verify_card_proof(req.requester_cert, &msg, req_sig).map_err(|r| r.indicator())?;
+        verify_card_proof(co_cert, &msg, co_sig).map_err(|_| "COSIGNER_CARD_PROOF_INVALID")?;
+        Ok(ConfigApproval {
+            requester: who,
+            cosigner: co,
+            requester_serial: nexus_signin::card_serial(req.requester_cert).unwrap_or_default(),
+            cosigner_serial: nexus_signin::card_serial(co_cert).unwrap_or_default(),
+        })
+    }
+}
+
 pub(crate) fn grant_response(g: &Grant, now: SystemTime) -> String {
     format!(
         "CONTROL_GRANTED {} min; co-signed by {}",

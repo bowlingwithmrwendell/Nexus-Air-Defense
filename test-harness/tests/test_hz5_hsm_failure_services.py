@@ -115,7 +115,9 @@ def test_a_removed_key_store_fails_the_primary_over(cfg, ev):
             assert det.data["last_heartbeat_ms"] <= failed.t_ms, "a heartbeat signed after the failure"
             detect_ms = det.t_ms - det.data["last_heartbeat_ms"]
             assert detect_ms == n2["heartbeat_interval_ms"] * n2["missed_heartbeats"]
-            assert take.t_ms - det.t_ms <= n2["takeover_ms_max"]
+            steps = [(e.t_ms - det.t_ms, e.kind) for e in t.log.select(after=det.t_ms - 1, source=NODE_B)
+                     if e.t_ms <= take.t_ms]
+            assert take.t_ms - det.t_ms <= n2["takeover_ms_max"], steps
             # Fenced before the takeover (N-8), and the same tracks carry on.
             assert t.role(NODE_A) == "off" and t.fenced(NODE_A) and t.vip_owner == NODE_B
             assert state(t, NODE_B) == before
@@ -130,7 +132,7 @@ def test_a_removed_key_store_fails_the_primary_over(cfg, ev):
 
 
 @pytest.mark.case("TC-G-13")
-def test_a_standby_without_its_key_store_never_takes_the_site(pair, ev):
+def test_a_standby_without_its_key_store_stands_down_for_good(pair):
     feed(pair, range(3))
     in_step(pair)
     t0 = pair.now
@@ -145,13 +147,33 @@ def test_a_standby_without_its_key_store_never_takes_the_site(pair, ev):
     pair.restore_key_store(NODE_B)
     watch(pair, 200)
     assert pair.trust_status(NODE_B)["trusted"] is False
+
+
+@pytest.mark.case("TC-G-13")
+def test_a_standby_without_its_key_store_never_takes_the_site(pair, ev):
+    # Only the outcome is checked here (no takeover, no fence, the primary keeps the site),
+    # so a bug anywhere in the standby's guards fails this test on the takeover itself.
+    feed(pair, range(3))
+    in_step(pair)
+    t0 = pair.now
+
+    def never_taken_over():
+        # Counted from the moment its key store was pulled: refused heartbeats must not look
+        # like a dead primary either.
+        assert pair.log.first("takeover", after=t0) is None, "an untrusted standby took the site"
+        assert pair.bmc_requests() == [], "an untrusted standby asked the BMC to fence the primary"
+        assert pair.vip_owner == NODE_A and not pair.fenced(NODE_A)
+
+    pair.remove_key_store(NODE_B)
+    watch(pair, 300)
+    never_taken_over()
+    pair.restore_key_store(NODE_B)            # even with its key store back
+    watch(pair, 200)
+    never_taken_over()
     # The primary then fails: the untrusted standby does not fence it or take the site.
-    t1 = pair.now
     pair.suppress_heartbeats(NODE_A)
     watch(pair, 500)
-    assert pair.log.first("takeover", after=t1) is None
-    assert pair.bmc_requests() == [], "an untrusted standby asked the BMC to fence the primary"
-    assert pair.vip_owner == NODE_A and not pair.fenced(NODE_A)
+    never_taken_over()
     ev.record(standby_untrusted=True, takeovers=0, fence_requests=0)
 
 

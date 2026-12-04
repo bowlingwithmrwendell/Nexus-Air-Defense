@@ -54,12 +54,21 @@ def feed(t, scans):
 
 
 def in_step(t, timeout_ms=2000):
+    """Waits until the standby holds exactly what the primary holds, and returns that state.
+
+    Comparing the frame counts alone is too early: inputs still in the primary's replication
+    queue are not counted as written yet (#459, the same race as #458 and HZ-4's test). So the
+    two hosts' tracks are read again until they match, as HZ-4 does; if they never do within the
+    timeout, the standby really is behind and the test fails.
+    """
     for _ in range(timeout_ms // 10):
         p, s = t.cluster_status(t.primary), t.cluster_status(t.standby)
         if s["rep_applied"] >= p["rep_written"] > 0:
-            return
+            held = state(t, t.primary)
+            if held == state(t, t.standby):
+                return held
         t.wait(10)
-    raise AssertionError("standby not in step")
+    raise AssertionError("standby not in step with the primary")
 
 
 def watch(t, ms):
@@ -98,8 +107,7 @@ def test_a_removed_key_store_fails_the_primary_over(cfg, ev):
         t = start()
         try:
             feed(t, range(4))
-            in_step(t)
-            before = state(t, NODE_A)
+            before = in_step(t)
             t0 = t.now
             t.remove_key_store(NODE_A)
             watch(t, 600)

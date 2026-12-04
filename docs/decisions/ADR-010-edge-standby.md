@@ -44,6 +44,7 @@ The Sprint 6 Definition of Ready says the virtual IP, heartbeats, power loss and
    - A primary whose queue fills (65,536 frames) says so and stops replicating.
 
 5. **Catch-up before takeover.** Each heartbeat carries the number of frames sent. On takeover the standby waits up to 20 ms to hold them all; if any are missing, it raises `replication_gap` with a Warning.
+   - **What replication cannot save (HZ-5, #459).** Replication is asynchronous. Inputs the primary has accepted but not yet replicated are lost when it dies: it cannot sign them once its key store has failed, and it cannot send them after a power loss. The standby takes over the sensors, and the next report corrects the track. Measured under load (2 busy cores, 50 runs): with the key store pulled, the new primary was one report behind once; with the primary fenced after missed heartbeats, it never was.
 
 6. **Virtual IP (simulated).** The virtual IP is a file both hosts reach, replaced atomically. The last claim wins, as with a gratuitous ARP.
    - Only the host that is primary *and* holds the address takes sensor input; others refuse with `NOT_VIP_OWNER`.

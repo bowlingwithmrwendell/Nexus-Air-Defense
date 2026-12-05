@@ -37,6 +37,11 @@ The Sprint 6 Definition of Ready says the virtual IP, heartbeats, power loss and
    - The detection event is stamped with the due time of the 3rd missed heartbeat. That stamp is how TC-4.2-01 confirms it was the 3rd and not the 2nd or 4th.
    - `observed_ms` records when the standby actually noticed.
    - The 150 ms limit is measured from the due time, so it includes the grace. That is stricter, not looser.
+   - **"Arrived" means when the kernel received it (#457).** Each heartbeat carries the kernel's arrival time (`SO_TIMESTAMPNS`). Before the detector decides anything, the standby reads every heartbeat already waiting in its socket.
+     - Before this, a standby whose own thread was held up for about 170 ms (VM steal, a loaded host) took the queued heartbeats for silence and fenced a healthy primary: 10 times in 10, paused 200 or 400 ms. Now: 0 in 15.
+     - A primary that is really silent is declared failed at the same time as before: nothing arrives to read. A primary that dies while the standby is held up is taken over as soon as the standby runs again.
+     - Where the kernel gives no timestamp, the receive time is used, as before, and the host says so (`heartbeat_rx_stamp`). This is the edge's only `unsafe` code: two libc calls, in `services/edge/src/hb_rx.rs`.
+     - Still open: if **both** hosts are paused together, which wakes first decides (2 of 5 at 200 ms took over on one shared test VM). In the field the two hosts are separate machines.
 
 4. **State replication by input, not by snapshot.** The primary forwards every ASTERIX block it takes in and every 5 ms tick, in order, as signed frames numbered from 1. The standby runs the same code on the same inputs and discards the events they raise, because those were the primary's to raise.
    - The result is bit-identical tracks (tested, including going stale on the primary's ticks).

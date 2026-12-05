@@ -52,7 +52,10 @@ impl FailoverControl for CoreControls {
             "primary": n.is_primary(),
             // Only a shift supervisor is shown the controls; the core refuses anyone else.
             "may_act": role == FAILBACK_APPROVER_ROLE,
-            "fail_over_now": active && !n.failback_in_progress(),
+            // #449: on the secondary, failing over is failing back: only once the primary is
+            // failback ready (the core refuses it otherwise, PRIMARY_NOT_RESYNCED).
+            "fail_over_now": active && !n.failback_in_progress()
+                && (n.is_primary() || n.peer_resynced()),
             "failback_ready": active && !n.is_primary() && n.peer_resynced(),
             "failback": blocked.is_none(),
             "failback_blocked": blocked,

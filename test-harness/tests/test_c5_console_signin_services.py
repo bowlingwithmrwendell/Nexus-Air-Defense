@@ -31,7 +31,8 @@ from nexus_harness.target import Unsupported
 
 OPERATOR = "Test Operator 01"      # the test PKI's operator card (common name)
 SUPERVISOR = "Test Supervisor 01"
-SESSION_KEYS = {"card", "state", "reason", "can_sign_in", "expires_in_s"}
+# C-6 (#377) added "cosign": null while connected, the co-sign panel while cut off.
+SESSION_KEYS = {"card", "state", "reason", "can_sign_in", "expires_in_s", "cosign"}
 
 
 @pytest.fixture
@@ -124,7 +125,7 @@ def test_view_only_until_the_card_signs_in_then_control(edge):
     t0 = t.now
     s = session(t, pki)
     assert s == {"card": OPERATOR, "state": "VIEW_ONLY", "reason": "NOT_SIGNED_IN",
-                 "can_sign_in": True, "expires_in_s": None}
+                 "can_sign_in": True, "expires_in_s": None, "cosign": None}
     assert t.edge_control(OPERATOR) == "DENY"
     status, r = sign_in(t, pki)
     assert status == 200 and r["decision"] == "ALLOW", r

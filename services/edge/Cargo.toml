@@ -24,7 +24,9 @@ serde_json.workspace = true
 nexus-harness-control = { workspace = true, optional = true }
 # Harness builds only: a throwaway stand-in for the core's token key, so the harness can sign
 # in. The real core signs tokens in its key store (A-1a); the edge only ever checks them.
-p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"], optional = true }
+# C-6 harness builds: "pem" also reads the throwaway test cards' keys for the console's card
+# reader stand-in (the same p256 the edge already builds; nexus-signin enables "pem" on it).
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std", "pem"], optional = true }
 # Random event ids (UUID v7) for track messages; part of every build since WIRE-1.
 getrandom = "0.3"
 # A-5c harness builds only: the card trust store (co-sign) and a stand-in for the core's
@@ -75,4 +77,7 @@ nexus-test-pki.workspace = true
 nexus-bus = { path = "../../crates/bus" }
 # CORE-6: the core's coverage rule, run against the shipped edges' presence.
 nexus-core-state = { path = "../../crates/core-state" }
+# RH-4 harness tests: the test plays the site's hosts (signed N-7 beacons) for the neighbour.
+nexus-standby = { path = "../../crates/standby" }
+nexus-rehome = { path = "../../crates/rehome" }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }

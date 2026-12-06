@@ -46,7 +46,8 @@ fn log_down_refuses_control_on_a_connected_edge_too() {
     let mut e = EdgeSessions::new(
         EDGE,
         CoreTokenCheck::new(&core_token_key().verifying_key().to_sec1_bytes()).unwrap(),
-    );
+    )
+    .with_site("EDGE-US-SW-04");
     let now = std::time::SystemTime::now();
     let (d, ev) = e.open(
         "s1",

@@ -88,3 +88,94 @@ In every run nothing was bound at a neighbour that declined, and none of its own
 - **Telling the core "no neighbour has room".** The core's coverage rule (CORE-6) already has a "no neighbour available" input that declares NO COVERAGE at once. Nothing feeds it yet, and nothing tells the core about RH-1's `sensors_rehomed` either: neighbours and the core are not connected for re-homing. RH-2 relies on CORE-6's deadline (fail safe: NO COVERAGE within 1 s of the core declaring the site lost). The proposed signal for a follow-up story: the neighbour that raises `rehome_no_neighbour_room` puts a "no neighbour has room" note inside its next sealed batch to the core (AES-GCM and HMAC in the key store, N-4/SC-2). The core accepts it only from an edge listed as that sector's neighbour, and only for a sector it already holds LOST. A missing or unproven note changes nothing: the deadline still applies.
 - **A cut between a healthy site and its neighbour** (RH-1's open point) is unchanged by RH-2. A neighbour with no room never takes the feeds, so a cut cannot move them to a full neighbour.
 - **Stale declines.** The decline markers belong to one loss of the site. Clearing them (with the route) when the site returns is RH-3's controlled return.
+
+## Amendment 2 — #394: keeping track IDs in the core's picture
+
+**Date:** 2026-12-03 · **Blueprint:** 4.5 · **Tests:** `crates/system-picture/tests/rehome_ids.rs` (8), `services/core/src/intake.rs` (1, with CORE-6's real coverage rule)
+
+```text
+ site LOST (CORE-6) ─► its tracks stale; a stale track is never joined by kinematics (CORR-1)
+ REHOMED (neighbour N) ─► Picture::rehomed(site edges, N, last heard)
+    the site's stale tracks wait; N's new tracks (also those that came before the core heard
+    of the re-home) go through carry_ids (gate 5 km, positions flown to one time):
+      same discrete Mode 3/A code, once on each side ─► the old SYS-ID, live through N
+      anything else ─► a new SYS-ID; the old one stays stale and times out (20 s)
+ LIVE (the site's own edge back) ─► Picture::site_back
+```
+
+1. **Where:** in the core's system picture (`crates/system-picture`), driven by CORE-6's coverage changes. The core runs the matching whenever its coverage rule reports REHOMED; telling the core about a re-home is RH-4 (#420).
+2. **Only the Mode 3/A part of the rule applies today.** `telemetry.track.v2` carries no 24-bit aircraft address (`additionalProperties: false`), so the core cannot match by address. Aircraft without a discrete code always get a new ID (safe side).
+3. **A stale track is never joined by kinematics, and a frozen member never splits a live aircraft.** Before #394, a new track near a stale one could take its ID by CORR-1's motion gate (a guess), and a live aircraft drifting from a lost site's frozen member could be split off under a new ID.
+4. **A track that arrived before the core heard of the re-home** is a new track for that short time. If it is a certain match, it then takes the old ID and its short-lived ID is retired (`track_id_kept` with `replaces`).
+5. **A track the neighbour already had** keeps its own live ID. Its code still counts when the core checks that a code appears only once.
+
+## Amendment 3 — RH-4 (#420): neighbours tell the core
+
+**Date:** 2026-12-03 · **Blueprint:** 4.5 · **Tests:** `crates/core-state` `rehome_notes` (10 unit tests), `crates/rehome` (2), `crates/track-link/tests/link.rs` (1, key store), `services/core/tests/run.rs` (3, the shipped core over mTLS NATS), `services/edge/tests/run.rs` `rh4` (2, the neighbour edge itself, harness build)
+
+The signal RH-2 proposed, built. The neighbour that re-homed a site (`sensors_rehomed`), or the one that saw that no signed neighbour has room (`rehome_no_neighbour_room`), puts a note inside a sealed batch of its own to the core. The core acts on it only for a listed neighbour and only once it holds the sector LOST itself.
+
+```text
+ neighbour edge                                           core (shipped nexus-core)
+  sensors_rehomed / no room ─► note {nad.rehome-note.v1, kind, site}
+     sealed into a batch with ITS OWN link keys (N-4) ═══ mTLS bus ═══► intake: every N-4 check
+     retried every 100 ms until confirmed (≤ 5 s)                       │ sender = the batch's keys,
+                                                                        │ never a name in the note
+     the note desk: well formed? batch ≤ 10 s old? sector watched? ◄────┘
+                    signed list held for it? sender in that list?      any "no" ─► refused, audit DENY
+                    the core itself holds the sector LOST?
+                      not yet (it still hears the site) ─► HELD ≤ 1.2 s, nothing changes
+                         LOST within the hold ─► applied at that moment; else refused, audit DENY
+                    sensors_rehomed ─► REHOMED (CORE-6 rehomed()): the site's tracks live again
+                    no room         ─► NO COVERAGE at once (set_neighbour_available(false))
+ no note at all ─► CORE-6's deadline, unchanged: NO COVERAGE within 1 s of the loss
+```
+
+1. **The core learns the signed neighbour lists from the same signed site configurations RH-1 uses**, verified with the same configuration key (`NAD_MODE_KEY`): `NAD_REHOME_SITES=SECTOR=/path/site.json;…`. Each file must verify, be for that sector (`site_id` = the sector in `NAD_SITES`), and list exactly that sector's edges as its hosts. Anything else stops the core before it subscribes (fail closed). A watched sector without a list is reported at start as a Caution (`REHOME_NOTES_OFF`); notes for it are refused and its NO COVERAGE waits for the deadline. On staging the files come with the rest of the signed configuration; nothing new is signed.
+2. **Who sent it comes from the seal, not the note.** The note names only the site and what happened. The sender is the edge whose N-4 keys sealed the batch (and whose subject it came on). A forged note (keys the core does not trust) is refused at N-4 like any forged batch; a real edge that is not in the site's signed list (or is one of the site's own edges) is refused with `REHOME_NOTE_NOT_LISTED`.
+3. **Only once the core itself holds the sector LOST — so a note waits for it, briefly.** The neighbour sees a loss from 50 ms beacons (~170 ms) and re-homes within ~150–700 ms; the core needs 1 s of silence (CORE-6). So a true note nearly always arrives while the core still holds the sector LIVE. It is **held**, changing nothing, for at most `NOTE_HOLD_MS` = 1.2 s (the core's 1 s silence rule plus a tick and margin): applied the moment the core declares the sector LOST, refused (`REHOME_NOTE_NOT_LOST`, audited) if it does not. A note is therefore applied only with two witnesses: the neighbour's decision and the core's own silence. Measured on the real edge and intake: notes arrive ~150 ms after the site goes quiet and are held ~800 ms.
+4. **What each note does.** `sensors_rehomed`: REHOMED with that neighbour, the site's edges no longer listed as lost, so their tracks are no longer shown stale (also ends a NO COVERAGE already declared). `rehome_no_neighbour_room`: NO COVERAGE at the moment of the loss, with CORE-6's every-console WARNING and P1, instead of ~900 ms later at the deadline. "No room" is about one loss: it is forgotten when the site's own edge speaks again.
+5. **Refused, audited, nothing changed:** malformed, older than 10 s (`REHOME_NOTE_STALE`, e.g. replayed from a buffer long after), an unwatched sector, a sector without a signed list, an unlisted sender, a LIVE sector after the hold, a sector already re-homed to another neighbour. A repeat of the same neighbour's note is accepted with no change (no false alarm on a retry).
+6. **Where it runs.** The core side is in every build of `nexus-core` (`nexus_core_state::rehome_notes`). The neighbour side runs where RH-1 and RH-2 run today, the edge's harness build (`rehome_watch` with `core`: the bus files and the node's link key id); it uses the shipped `nexus_uplink::Sender::send_notes` and `nexus_track_link::seal_batch_with_notes`. When re-homing moves into the shipped edge, the note can ride in its next track or presence batch with the same call.
+7. **For RH-5 (#421).** The same desk answers "is this site LOST?" only to an edge in that site's signed list (`NoteDesk::lost_for`); how the neighbour asks is RH-5's.
+
+### Measured
+
+| Path | Shipped core (test seals the neighbour's batch with the edge's own library call) | Real neighbour edge → real intake + the core's desk |
+|---|---|---|
+| `sensors_rehomed` | REHOMED 0 ms after `site_lost`; 0 tracks shown stale; no NO COVERAGE | note sent 6–10 ms after the decision (1 try); held ~800 ms; REHOMED 0 ms after `site_lost` |
+| `rehome_no_neighbour_room` | NO COVERAGE 0 ms after `site_lost` (deadline alone: ~900 ms) | NO COVERAGE 0 ms after `site_lost` |
+
+### Open points for the Product Owner
+
+- **The hold (1.2 s) is a choice.** The alternative, refusing any note for a sector not yet LOST, would refuse every true note (they arrive first). The hold changes nothing until the core's own silence agrees.
+- **A cut between a healthy site and its neighbour** still moves the feeds at the edge (RH-1's open point; RH-5's second witness). The core does not follow such a neighbour: the site still speaks, so its note is refused after the hold, and the sector stays LIVE.
+
+## Amendment 5 — RH-5 (#421): a second witness before re-homing
+
+**Date:** 2026-12-04 · **Blueprint:** 4.5 · **Decision:** Product Owner, 2026-12-03 (from RH-1's open risk) · **Tests:** `crates/rehome` (6 more unit tests), `crates/core-state` (1), `crates/track-link` (1), `services/edge/tests/run.rs` (`rh4::rh5_*`: 4, real edge, bus and key store) · Numbered 5: RH-3 (#450) takes Amendment 4.
+
+```text
+ core (CORE-6 rule) ─► WitnessPost: each sector with a signed list, to each signed neighbour,
+    every 250 ms and at once on a change: {site, LIVE|LOST|NO_COVERAGE|REHOMED, silent_ms}
+    sealed with THAT neighbour's own N-4 link keys (envelope nad.core-witness.v1, bound into
+    the AES-GCM associated data) ─► nad.witness.<neighbour>
+ neighbour: opens it with its own keys (subject, edge, key, tag, HMAC, addressed to it,
+    age ≤ 2 s, skew ≤ 1 s, once only); anything else says nothing (counted, logged)
+ beacons say the site is lost (~170 ms) ─► wait for the core (judge_witness):
+    core says LOST / NO_COVERAGE / REHOMED, received after the loss, ≤ 750 ms old
+        ─► AGREE: claim; RH-2's room check and RH-1's hold-off count from the agreement
+    1.5 s after the loss, the core still hears the site (LIVE, silent < 1 s)
+        ─► no claim · audit DENY REHOME_WITNESS_SITE_LIVE · ADVISORY naming the cut link
+    1.5 s after the loss, nothing current from the core
+        ─► no claim · audit DENY REHOME_WITNESS_MISSING · CAUTION; CORE-6 gives NO COVERAGE
+ rehome_witnesses {verdict, beacons{…}, core{says, silent_ms, age_ms}, waited_ms} is logged;
+ sensors_rehomed and its audit carry the same evidence
+```
+
+1. **The witness is the core's own coverage rule** (CORE-6's silence of 1 s), not a new detector. A cut between a healthy site and its neighbour no longer moves the feeds: the site's sealed presence still reaches the core.
+2. **Authenticated with keys the core already holds.** Each neighbour's N-4 link keys are symmetric, and only the core and that neighbour hold them, so a statement that opens with them comes from the core. The neighbour never seals a witness. Its own batches cannot be replayed to it as one, because the envelope name is bound into the seal.
+3. **Signed opt-out.** The site's signed configuration may say `"witness": "none"` (beacons only, as RH-1). The default when the field is absent is `"core"`, and any other value is refused. Only the configuration key can drop the witness.
+4. **Core unreachable (refinement):** stay safe. No claim, and CORE-6 declares NO COVERAGE within 1 s of its own loss. Product Owner to confirm (the other option was "beacons only after a stated time").
+5. **Timing:** the core declares LOST about 1.0–1.05 s after the site's last sealed message. Rank 1 claims then; rank 2 claims after its 500 ms hold-off, counted from the agreement. Both are inside the 2 s budget (measured in `rh5_the_neighbour_claims_when_the_core_agrees_and_within_2_s`). RH-4's note now always arrives after the core's own LOST, so it is applied at once and never held.
+6. **Shipped core:** posts on its own thread. A bus failure raises a Caution at most once a minute, and the coverage loop never waits. A signed neighbour without link keys in `NAD_TRUSTED_EDGES` raises a Caution (`REHOME_WITNESS_NO_KEYS`); such a neighbour never claims.

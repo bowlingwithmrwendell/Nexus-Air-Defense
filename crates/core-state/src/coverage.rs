@@ -129,6 +129,10 @@ impl Change {
             e["consoles"] = json!("ALL");
             e["stale_tracks"] = json!(stale_tracks);
         }
+        if self.to == Coverage::Rehomed {
+            // RH-4: the neighbour carries the site's tracks; none of them is shown stale now.
+            e["stale_tracks"] = json!(stale_tracks);
+        }
         if let Some(n) = &self.neighbour {
             e["neighbour"] = json!(n);
         }
@@ -249,6 +253,8 @@ impl CoverageRule {
         }
         s.lost_at_ms = None;
         s.neighbour = None;
+        // RH-4: "no neighbour has room" was said about that loss; a later loss asks again.
+        s.neighbour_available = true;
         Some(Self::change(s, at_ms, Coverage::Live))
     }
 
@@ -293,12 +299,28 @@ impl CoverageRule {
         out
     }
 
+    /// RH-5 (#421): when the core last accepted a sealed message from the sector's site.
+    pub fn last_seen(&self, sector: &str) -> Option<u64> {
+        self.sites
+            .iter()
+            .find(|s| s.cfg.sector == sector)
+            .map(|s| s.last_seen_ms)
+    }
+
     /// A sector's coverage now.
     pub fn status(&self, sector: &str) -> Option<Coverage> {
         self.sites
             .iter()
             .find(|s| s.cfg.sector == sector)
             .map(|s| s.state)
+    }
+
+    /// RH-4: the neighbour a REHOMED sector's sensors went to.
+    pub fn neighbour(&self, sector: &str) -> Option<String> {
+        self.sites
+            .iter()
+            .find(|s| s.cfg.sector == sector)
+            .and_then(|s| s.neighbour.clone())
     }
 
     /// Edges whose tracks must be shown stale: those of every LOST or NO_COVERAGE site.

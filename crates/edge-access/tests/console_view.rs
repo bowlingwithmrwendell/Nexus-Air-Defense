@@ -29,6 +29,7 @@ fn token(sub: &str, iat: u64, jti: &str) -> String {
         ("iat", json!(iat)),
         ("jti", json!(jti)),
         ("role", json!("operator")),
+        ("site", json!("EDGE-US-SW-04")),
         ("sub", json!(sub)),
     ]
     .into_iter()
@@ -40,7 +41,7 @@ fn token(sub: &str, iat: u64, jti: &str) -> String {
 
 fn edge() -> EdgeSessions {
     let check = CoreTokenCheck::new(&core_key().verifying_key().to_sec1_bytes()).unwrap();
-    EdgeSessions::new("edge-a", check)
+    EdgeSessions::new("edge-a", check).with_site("EDGE-US-SW-04")
 }
 
 fn sign_in(e: &mut EdgeSessions, who: &str, iat: u64, jti: &str, at: SystemTime) -> Decision {

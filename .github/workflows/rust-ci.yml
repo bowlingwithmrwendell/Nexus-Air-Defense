@@ -13,9 +13,14 @@
 name: rust-ci
 
 on:
+  # A change that touches only documents (docs/, Markdown) cannot change what this job tests, so
+  # it skips the ~37-minute run. GitHub Actions minutes are limited (free tier; they ran out on
+  # 2026-12-03). The secret scan and governance checks still run on every PR.
   pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
   workflow_dispatch:
 
 permissions:
@@ -23,8 +28,10 @@ permissions:
 
 concurrency:
   group: rust-ci-${{ github.ref }}
-  # A newer push to a PR cancels the older run; runs on main always finish, so the cache saves.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # A newer push cancels the older run, on a PR and on main alike: when several PRs merge in a
+  # row, only the newest main commit (which contains all of them) is tested. This saves Actions
+  # minutes; a cancelled main run just skips saving the cache that time.
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -238,12 +245,12 @@ jobs:
         # Capacity is measured on optimised code, as it ships; a debug build is ~20x slower.
         run: cargo build --release --locked -p nexus-edge -p nexus-core --features nexus-edge/harness,nexus-core/harness
 
-      - name: Capacity at the edge, release build (N-9 TC-S-01, TC-S-04, TC-S-05)
+      - name: Capacity at the edge, release build (N-9 TC-S-01, TC-S-04, TC-S-05; HZ-4 TC-S-03)
         working-directory: test-harness
         env:
           NEXUS_REQUIRE_RELEASE: "1"
           SOFTHSM_USER_PIN: ${{ secrets.SOFTHSM_USER_PIN }}
-        run: python -m pytest --target=services -q -rps tests/test_n9_capacity_services.py
+        run: python -m pytest --target=services -q -rps tests/test_n9_capacity_services.py tests/test_hz4_standby_load_services.py
 
       - name: Core intake at 7,500 tracks, release build (SC-2)
         # Ten edges x 750 tracks x 10 Hz over mTLS NATS, one sealed batch per edge update.

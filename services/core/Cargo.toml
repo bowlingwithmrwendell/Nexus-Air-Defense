@@ -28,6 +28,8 @@ nexus-health-forecast = { path = "../../crates/health-forecast", optional = true
 # CORE-3 harness builds: the failover node of two cores over the state store (ADR-017).
 # CORE-6: the coverage rule runs in every build (NO COVERAGE on dual edge loss).
 nexus-core-state = { path = "../../crates/core-state" }
+# RH-4: verifies each site's signed configuration (the neighbour lists), as RH-1's neighbours do.
+nexus-rehome = { path = "../../crates/rehome" }
 nexus-bus = { path = "../../crates/bus", optional = true }
 # C-7 harness builds: the failover panel and controls on the console (already in the workspace).
 nexus-console-server = { path = "../../crates/console-server", optional = true }

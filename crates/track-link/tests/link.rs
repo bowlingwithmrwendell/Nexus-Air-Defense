@@ -20,7 +20,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use cryptoki::object::{Attribute, KeyType, ObjectClass};
 use nexus_keystore::{pin_from_env, KeyStore, KeyStoreConfig, SecretKind};
-use nexus_track_link::{seal, sign, subject, LinkKeys, Receiver, Refusal, SealError, ENVELOPE};
+use nexus_track_link::{
+    seal, sign, subject, LinkKeys, Receiver, Refusal, SealError, ENVELOPE, MAX_NOTES,
+};
 use serde_json::{json, Value};
 
 /// One test at a time on the token (PKCS#11 login is per process).
@@ -778,4 +780,226 @@ fn a_batch_can_only_carry_the_sending_edges_tracks() {
         Err(SealError::NotOurTrack(_))
     ));
     keys.destroy(&store).unwrap();
+}
+
+/// RH-4 (#420): a neighbour's note rides inside its sealed batch (same HMAC and AES-GCM as the
+/// tracks), comes out unchanged with the batch's time, and is never returned from a batch that
+/// fails any check. A batch without notes is exactly the batch SC-2 always made.
+#[test]
+fn notes_ride_inside_the_sealed_batch_and_nowhere_else() {
+    let Some((_l, store)) = store() else { return };
+    let (e, k) = (edge(40), key_id());
+    let (other, ok) = (edge(41), key_id());
+    let keys = LinkKeys::generate(&store, &e, &k).unwrap();
+    let other_keys = LinkKeys::generate(&store, &other, &ok).unwrap();
+    let t = now_ms();
+    let note = json!({"note_schema": "nad.rehome-note.v1", "kind": "sensors_rehomed",
+                      "site": "SW-04"});
+    let mut core = Receiver::default();
+    core.trust(LinkKeys::load(&store, &e, &k).unwrap());
+    core.trust(LinkKeys::load(&store, &other, &ok).unwrap());
+    let mut audits = Audits(vec![]);
+
+    let tracks: Vec<Value> = (1..=2).map(|i| track(&e, t, i)).collect();
+    let env = nexus_track_link::seal_batch_with_notes(
+        &store,
+        &keys,
+        &uuid_v7(t, 950_001),
+        tracks.clone(),
+        vec![note.clone()],
+    )
+    .unwrap()
+    .to_string()
+    .into_bytes();
+    // The note is sealed: nothing of it shows in the envelope.
+    assert!(!String::from_utf8_lossy(&env).contains("sensors_rehomed"));
+    let got = core
+        .open_batch_with_notes_from(&store, &subject(&e), &env, t, &mut audits.sink())
+        .unwrap();
+    assert_eq!(got.tracks, tracks);
+    assert_eq!(got.notes, vec![note.clone()]);
+    assert_eq!(got.batch_ms, t);
+
+    // No notes: the same bytes as seal_batch, and an empty list when opened.
+    let plain =
+        nexus_track_link::seal_batch(&store, &keys, &uuid_v7(t, 950_002), Vec::new()).unwrap();
+    let opened = core
+        .open_batch_with_notes_from(
+            &store,
+            &subject(&e),
+            plain.to_string().as_bytes(),
+            t,
+            &mut audits.sink(),
+        )
+        .unwrap();
+    assert!(opened.notes.is_empty() && opened.tracks.is_empty());
+    assert!(audits.0.is_empty());
+
+    // Changed in transit, or posted on another edge's subject: refused whole, no note out.
+    let mut sealed = sealed_bytes(&env);
+    let last = sealed.len() - 20;
+    sealed[last] ^= 1;
+    let tampered = serde_json::to_vec(&json!({"envelope": BATCH_ENVELOPE, "edge_id": e,
+        "key_id": k, "sealed": B64.encode(sealed)}))
+    .unwrap();
+    assert_eq!(
+        core.open_batch_with_notes_from(&store, &subject(&e), &tampered, t, &mut audits.sink()),
+        Err(Refusal::BadTag)
+    );
+    let fresh = nexus_track_link::seal_batch_with_notes(
+        &store,
+        &keys,
+        &uuid_v7(t, 950_003),
+        Vec::new(),
+        vec![note.clone()],
+    )
+    .unwrap()
+    .to_string()
+    .into_bytes();
+    assert_eq!(
+        core.open_batch_with_notes_from(&store, &subject(&other), &fresh, t, &mut audits.sink()),
+        Err(Refusal::EdgeMismatch)
+    );
+    // Replayed: refused (a note is never applied twice through the same batch).
+    assert_eq!(
+        core.open_batch_with_notes_from(&store, &subject(&e), &env, t, &mut audits.sink()),
+        Err(Refusal::Replayed)
+    );
+    assert_eq!(audits.0.len(), 3);
+    assert!(audits.0.iter().all(|a| a["decision"] == "DENY"));
+
+    // The edge never seals something that is not a short list of objects.
+    for bad in [
+        vec![json!("sensors_rehomed")],
+        vec![note.clone(); MAX_NOTES + 1],
+    ] {
+        assert!(nexus_track_link::seal_batch_with_notes(
+            &store,
+            &keys,
+            &uuid_v7(t, 950_004),
+            Vec::new(),
+            bad
+        )
+        .is_err());
+    }
+    keys.destroy(&store).unwrap();
+    other_keys.destroy(&store).unwrap();
+}
+
+/// RH-5 (#421): the core's witness statement to one neighbour opens only for that neighbour,
+/// with its own keys, on its own subject, once, while current. A batch the edge sealed itself
+/// is never read as a witness.
+#[test]
+fn a_witness_opens_only_for_its_neighbour_once_and_while_current() {
+    use nexus_track_link::{open_witness, seal_witness, witness_subject, WitnessSeen};
+    let Some((_g, st)) = store() else {
+        return;
+    };
+    let (n1, n2) = (edge(71), edge(72));
+    let kid = key_id();
+    let k1 = LinkKeys::generate(&st, &n1, &kid).unwrap();
+    let k2 = LinkKeys::generate(&st, &n2, &kid).unwrap();
+    let stmt = json!({"schema": "nad.rehome-witness.v1", "site": "SW-04", "state": "LOST",
+                      "silent_ms": 1050});
+    let now = now_ms();
+    let env = seal_witness(&st, &k1, &uuid_v7(now, 1), stmt.clone()).unwrap();
+    let bytes = env.to_string().into_bytes();
+    let mut seen = WitnessSeen::default();
+    let open = |b: &[u8], keys: &LinkKeys, subj: &str, t: u64, seen: &mut WitnessSeen| {
+        open_witness(&st, keys, subj, b, t, seen)
+    };
+    assert_eq!(
+        open(&bytes, &k1, &witness_subject(&n1), now, &mut seen),
+        Ok(stmt.clone())
+    );
+    // Once only.
+    assert_eq!(
+        open(&bytes, &k1, &witness_subject(&n1), now, &mut seen),
+        Err(Refusal::Replayed)
+    );
+    let mut fresh = WitnessSeen::default();
+    // On another subject, or for another neighbour: refused.
+    assert_eq!(
+        open(&bytes, &k1, &witness_subject(&n2), now, &mut fresh),
+        Err(Refusal::EdgeMismatch)
+    );
+    assert_eq!(
+        open(&bytes, &k2, &witness_subject(&n2), now, &mut fresh),
+        Err(Refusal::EdgeMismatch)
+    );
+    // Too old, or from the future.
+    assert_eq!(
+        open(&bytes, &k1, &witness_subject(&n1), now + 2_001, &mut fresh),
+        Err(Refusal::TooOld)
+    );
+    assert_eq!(
+        open(&bytes, &k1, &witness_subject(&n1), now - 1_001, &mut fresh),
+        Err(Refusal::FromFuture)
+    );
+    // Altered in transit.
+    let mut bad = env.clone();
+    let mut sealed = B64.decode(bad["sealed"].as_str().unwrap()).unwrap();
+    let last = sealed.len() - 1;
+    sealed[last] ^= 1;
+    bad["sealed"] = json!(B64.encode(sealed));
+    assert_eq!(
+        open(
+            bad.to_string().as_bytes(),
+            &k1,
+            &witness_subject(&n1),
+            now,
+            &mut fresh
+        ),
+        Err(Refusal::BadTag)
+    );
+    // Sealed with someone else's keys under the neighbour's name and key id: refused.
+    let forged = {
+        let mut f = seal_witness(&st, &k2, &uuid_v7(now, 2), stmt.clone()).unwrap();
+        f["edge_id"] = json!(n1);
+        f
+    };
+    assert_eq!(
+        open(
+            forged.to_string().as_bytes(),
+            &k1,
+            &witness_subject(&n1),
+            now,
+            &mut fresh
+        ),
+        Err(Refusal::BadTag)
+    );
+    // The neighbour's own batch (same keys) reflected back on its witness subject: refused.
+    let own = nexus_track_link::seal_batch_with_notes(
+        &st,
+        &k1,
+        &uuid_v7(now, 3),
+        Vec::new(),
+        vec![stmt.clone()],
+    )
+    .unwrap();
+    assert_eq!(
+        open(
+            own.to_string().as_bytes(),
+            &k1,
+            &witness_subject(&n1),
+            now,
+            &mut fresh
+        ),
+        Err(Refusal::MalformedEnvelope)
+    );
+    let mut relabelled = own.clone();
+    relabelled["envelope"] = json!(nexus_track_link::WITNESS_ENVELOPE);
+    assert_eq!(
+        open(
+            relabelled.to_string().as_bytes(),
+            &k1,
+            &witness_subject(&n1),
+            now,
+            &mut fresh
+        ),
+        Err(Refusal::BadTag),
+        "the envelope name is bound into the seal"
+    );
+    k1.destroy(&st).unwrap();
+    k2.destroy(&st).unwrap();
 }

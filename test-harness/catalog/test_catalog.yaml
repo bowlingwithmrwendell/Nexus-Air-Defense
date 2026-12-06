@@ -206,6 +206,8 @@ tests:
 
   # ---------------- Gap analysis ----------------
   - id: TC-G-01
+    # C-6 (#377), console side: the card plus supervisor co-sign from the console, its 15-minute
+    # countdown, renewal and expiry (tests/test_c6_console_cosign_services.py).
     title: Breach during islanding
     mode: hybrid
     flow: ["Revoke a credential while connected", Isolate an edge node, "Revoke a logged-in operator at the core", "Try login, one-person control, then hardware card plus supervisor co-sign", Reconnect]
@@ -294,9 +296,9 @@ tests:
     pass: P1 visible under the declutter rules; operator sign-off
   - id: TC-G-16
     title: Insider with valid credentials
-    mode: manual
-    flow: [Red-team tester with a valid role runs bulk track overrides and config pushes, Security reviews detection and audit records]
-    pass: Behavior flagged; audited; two-person rule enforced
+    mode: hybrid
+    flow: ["Harness, as a red-team tester with a valid role, runs bulk track overrides (5 in 10 minutes) and config pushes with and without a co-sign (Q5)", Security reviews detection and audit records]
+    pass: Behavior flagged; P1 raised; audited; two-person rule enforced; Security sign-off
 
   # ---------------- System scalability (Section 3.4) ----------------
   - id: TC-S-01

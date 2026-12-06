@@ -90,6 +90,41 @@ fn picture_follows(p: &mut nexus_system_picture::Picture, changes: &[Change]) ->
     p.drain_events()
 }
 
+/// RH-5 (#421): posts the core's sealed witness statements on their own thread, so a slow or
+/// lost bus never holds up the coverage loop. A failure is a Caution at most once a minute; a
+/// neighbour that hears nothing does not re-home (it waits for the core), and CORE-6 still
+/// declares NO COVERAGE.
+fn witness_poster(bus: &BusConfig) -> std::sync::mpsc::SyncSender<Vec<(String, Vec<u8>)>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(String, Vec<u8>)>>(4);
+    let bus = bus.clone();
+    std::thread::spawn(move || {
+        let mut poster: Option<nexus_uplink::Poster> = None;
+        let mut warned: Option<Instant> = None;
+        while let Ok(items) = rx.recv() {
+            if poster.is_none() {
+                poster = nexus_uplink::Poster::connect(&bus).ok();
+            }
+            let ok = match poster.as_mut() {
+                Some(p) => p.post(items).is_ok(),
+                None => false,
+            };
+            if !ok {
+                poster = None;
+                if warned.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+                    warned = Some(Instant::now());
+                    line(
+                        json!({"event": "alert", "level": "CAUTION", "priority": "P3",
+                        "code": "REHOME_WITNESS_UNSENT", "origin": "core",
+                        "message": "The core could not post its witness statements to the \
+                            neighbours; they will not re-home a lost site until it can"}),
+                    );
+                }
+            }
+        }
+    });
+    tx
+}
+
 fn line(v: Value) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{v}");
@@ -107,6 +142,8 @@ struct Ready {
     sites: Option<Vec<SiteConfig>>,
     /// RH-4: each sector's signed neighbour list, from `NAD_REHOME_SITES`.
     neighbours: SignedNeighbours,
+    /// RH-5: each trusted edge's link keys, to seal the core's witness statements to it.
+    link_keys: std::collections::BTreeMap<String, LinkKeys>,
 }
 
 /// RH-4 (#420): `SECTOR=/path/site.json[;SECTOR=…]` (`NAD_REHOME_SITES`): each sector's signed
@@ -199,6 +236,7 @@ fn prepare() -> Result<Ready, String> {
     })
     .map_err(|e| e.to_string())?;
     let mut receiver = Receiver::default();
+    let mut link_keys = std::collections::BTreeMap::new();
     for (edge, key_id) in &edges {
         let keys = LinkKeys::load_in(&store, mode.mode, edge, key_id).map_err(|e| {
             format!(
@@ -206,6 +244,7 @@ fn prepare() -> Result<Ready, String> {
                 mode.mode.as_str()
             )
         })?;
+        link_keys.insert(edge.clone(), keys.clone());
         receiver.trust(keys);
     }
     // RH-4: the signed neighbour lists (checked against NAD_SITES).
@@ -241,6 +280,7 @@ fn prepare() -> Result<Ready, String> {
         edges: edges.len(),
         sites,
         neighbours,
+        link_keys,
     })
 }
 
@@ -254,7 +294,10 @@ pub fn run() -> Result<(), String> {
         edges: n,
         sites,
         neighbours,
+        link_keys,
     } = prepare()?;
+    // RH-5: the core seals its witness statements with the store the intake uses.
+    let witness_store = store.clone();
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get());
     // CORR-1: one system track per aircraft across edges. Its local frame is centred on
     // NAD_CORE_REF_LAT/NAD_CORE_REF_LON, or on the first accepted track.
@@ -344,6 +387,41 @@ pub fn run() -> Result<(), String> {
             );
         }
     }
+    // RH-5: a signed neighbour the core holds no link keys for can never be told; it will
+    // then never claim (it waits for the core). Said once, as a Caution.
+    let untold: Vec<String> = {
+        let mut v: Vec<String> = coverage
+            .iter()
+            .flat_map(|c| {
+                c.to_json()
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|s| s["sector"].as_str().map(str::to_string))
+            })
+            .flat_map(|s| {
+                neighbours
+                    .of(&s)
+                    .map(<[String]>::to_vec)
+                    .unwrap_or_default()
+            })
+            .filter(|n| !link_keys.contains_key(n))
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    if !untold.is_empty() {
+        line(
+            json!({"event": "alert", "level": "CAUTION", "priority": "P3",
+            "code": "REHOME_WITNESS_NO_KEYS", "origin": "core", "neighbours": untold,
+            "message": format!("No link keys for signed neighbour(s) {}: the core cannot be \
+                their second witness, so they will not re-home a lost site", untold.join(", "))}),
+        );
+    }
+    let witnesses = witness_poster(&bus);
+    let mut post = rehome_notes::WitnessPost::default();
     let mut desk = NoteDesk::new(neighbours);
     match &coverage {
         Some(c) => line(json!({"event": "coverage_watch", "sectors": c.to_json()})),
@@ -373,6 +451,27 @@ pub fn run() -> Result<(), String> {
             let j = desk.tick(cov, now);
             changes.extend(j.changes);
             judged.extend(j.lines);
+            // RH-5: what the core holds, to each signed neighbour (sealed with its own keys).
+            let due = post.due(&desk, cov, now);
+            if !due.is_empty() {
+                let g = witness_store.lock().unwrap_or_else(|e| e.into_inner());
+                let sealed: Vec<(String, Vec<u8>)> = due
+                    .into_iter()
+                    .filter_map(|o| {
+                        let keys = link_keys.get(&o.neighbour)?;
+                        let env =
+                            nexus_track_link::seal_witness(&g, keys, &o.id, o.statement).ok()?;
+                        Some((
+                            nexus_track_link::witness_subject(&o.neighbour),
+                            env.to_string().into_bytes(),
+                        ))
+                    })
+                    .collect();
+                drop(g);
+                // Never blocks the loop: a full queue drops this round (the next comes in
+                // WITNESS_EVERY_MS).
+                let _ = witnesses.try_send(sealed);
+            }
             if !changes.is_empty() {
                 let (stale, carried) = {
                     let mut g = picture.lock().unwrap_or_else(|e| e.into_inner());

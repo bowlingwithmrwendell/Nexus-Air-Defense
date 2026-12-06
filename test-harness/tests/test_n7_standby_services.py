@@ -53,6 +53,27 @@ def state(t, node):
     return {tr["id"]: tr for tr in t.track_state_of(node)}
 
 
+def same_state(t, timeout_s=2.0):
+    """The primary's tracks, once the standby holds exactly the same (#458).
+
+    `in_step` compares counts of frames *written*; the primary's replication queue can still
+    hold the last inputs at that moment, so the standby can be a frame behind when the states
+    are read. Read both again until they match. A standby that never matches within the bound
+    (a frame lost, or applied differently) still fails, with how many tracks differ.
+    """
+    in_step(t, timeout_s)
+    end = time.monotonic() + timeout_s
+    while True:
+        a, b = state(t, t.primary), state(t, t.standby)
+        if a == b:
+            return a
+        if time.monotonic() > end:
+            diff = sorted(i for i in set(a) | set(b) if a.get(i) != b.get(i))
+            raise AssertionError(f"standby differs from the primary after {timeout_s} s: "
+                                 f"{len(diff)} of {len(a)} tracks (ids {diff[:10]})")
+        time.sleep(0.01)
+
+
 def fail_over(t):
     old = t.primary
     t0 = t.now
@@ -65,17 +86,14 @@ def fail_over(t):
 
 def test_standby_holds_exactly_what_the_primary_holds(pair):
     feed(pair, range(6))
-    in_step(pair)
-    a, b = state(pair, NODE_A), state(pair, NODE_B)
-    assert len(a) == COUNT
     # Same IDs, and the same estimates to the last bit (the same inputs through the same code).
-    assert a == b
+    a = same_state(pair)
+    assert len(a) == COUNT
 
 
 def test_same_tracks_continue_after_takeover(pair):
     feed(pair, range(6))
-    in_step(pair)
-    before = state(pair, NODE_A)
+    before = same_state(pair)
     old, take = fail_over(pair)
     new = pair.vip_owner
     assert take.data["replicated"] > 0
@@ -95,10 +113,8 @@ def test_standby_follows_the_primarys_clock_too(pair):
     # go stale with them, from the replicated ticks, not on a clock of its own.
     feed(pair, range(3))
     pair.wait(6500)
-    in_step(pair)
-    a, b = state(pair, NODE_A), state(pair, NODE_B)
+    a = same_state(pair)
     assert a and all(tr["stale"] for tr in a.values())
-    assert a == b
 
 
 def test_standby_raises_none_of_the_primarys_events(pair):
@@ -112,8 +128,7 @@ def test_standby_raises_none_of_the_primarys_events(pair):
     assert [f.source for f in flags] == [NODE_A], "one flag, raised once, by the primary"
     assert not [e for e in pair.log.select(after=t0, source=NODE_B)
                 if e.kind in ("track_flagged", "alert", "ingest_refused", "track_stale")]
-    in_step(pair)
-    assert state(pair, NODE_A) == state(pair, NODE_B)
+    same_state(pair)
 
 
 def test_only_the_virtual_ip_owner_takes_sensor_input(pair):
@@ -200,8 +215,7 @@ def test_two_misses_with_traffic_change_nothing(pair):
     assert pair.log.first("takeover", after=t0) is None and pair.vip_owner == NODE_A
     assert [e.data["misses"] for e in pair.log.select("heartbeat_missed", after=t0)] == [1, 2]
     feed(pair, [3])
-    in_step(pair)
-    assert state(pair, NODE_A) == state(pair, NODE_B)
+    same_state(pair)
 
 
 def test_a_late_heartbeat_within_the_grace_is_not_a_miss(pair):
@@ -254,8 +268,7 @@ def test_failed_attestation_is_heard_at_once(run):
 
 def test_attestation_failure_stands_the_primary_down_at_once(pair):
     feed(pair, range(3))
-    in_step(pair)
-    before = state(pair, NODE_A)
+    before = same_state(pair)
     t0 = pair.now
     pair.fail_attestation(NODE_A)
     pair.wait(300)

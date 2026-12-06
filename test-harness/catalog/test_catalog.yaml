@@ -284,9 +284,9 @@ tests:
     pass: P1 visible under the declutter rules; operator sign-off
   - id: TC-G-16
     title: Insider with valid credentials
-    mode: manual
-    flow: [Red-team tester with a valid role runs bulk track overrides and config pushes, Security reviews detection and audit records]
-    pass: Behavior flagged; audited; two-person rule enforced
+    mode: hybrid
+    flow: ["Harness, as a red-team tester with a valid role, runs bulk track overrides (5 in 10 minutes) and config pushes with and without a co-sign (Q5)", Security reviews detection and audit records]
+    pass: Behavior flagged; P1 raised; audited; two-person rule enforced; Security sign-off
 
   # ---------------- System scalability (Section 3.4) ----------------
   - id: TC-S-01

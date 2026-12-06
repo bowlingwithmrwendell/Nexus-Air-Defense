@@ -104,6 +104,18 @@ fn run_harness() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    // HZ-3: the insider thresholds. Q5 unless the node's signed configuration tunes them
+    // (change control); a configuration that is named but does not verify stops the node.
+    match link::insider_thresholds(
+        std::env::var("NAD_INSIDER_CONFIG").ok().as_deref(),
+        std::env::var("NAD_MODE_KEY").ok().as_deref(),
+    ) {
+        Ok(t) => link::set_insider(&mut shared.lock().unwrap(), t),
+        Err(e) => {
+            eprintln!("nexus-edge: refused to start: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     // A-4: the display feed has its own thread and its own lock, separate from access control.
     let feed = std::sync::Arc::new(std::sync::Mutex::new(display::Feed::default()));
     // C-3: the alert service, its own thread; the display thread watches its beat.
@@ -701,6 +713,7 @@ impl nexus_harness_control::Service for Svc {
             "node_mode",
             "clock_watch",
             "rehome",
+            "insider_watch",
         ]
     }
     fn handle(
@@ -1063,8 +1076,10 @@ impl nexus_harness_control::Service for Svc {
                 let now = std::time::SystemTime::now();
                 let (d, audit) = s.sessions.control(principal, action, now);
                 let t = link::now_ms(&s);
+                let indicators = audit["threat_indicators"].clone();
                 link::audit(&mut s, t, audit);
-                Ok(json!({"decision": d.as_str()}))
+                link::raise_insider_alerts(&mut s, t);
+                Ok(json!({"decision": d.as_str(), "indicators": indicators}))
             }
             // A-9: walk the whole security log and check every link, hash and checkpoint.
             // With a stream (A-9b) the walk reads the stream itself, from its first entry.
@@ -1081,6 +1096,16 @@ impl nexus_harness_control::Service for Svc {
             }
             "cosign_message" => link::cosign_message(req),
             "grant_control" => link::grant_control(&mut s, req),
+            // HZ-3: a configuration push with both cards, and the thresholds in force.
+            "config_cosign_message" => link::config_cosign_message(req),
+            "config_push" => link::config_push(&mut s, req),
+            "insider_thresholds" => {
+                let th = s.sessions.insider_thresholds();
+                Ok(
+                    json!({"track_overrides": th.track_overrides, "window_s": th.window_s,
+                          "source": th.source}),
+                )
+            }
             "core_revoke" => link::core_revoke(&mut s, req),
             "core_hold_revocations" => {
                 s.core_lists.hold = req
@@ -1868,6 +1893,72 @@ mod link {
     }
 
     /// OP-1: records this node's mode, and who set it, in the security log.
+    /// HZ-3: the insider thresholds: Q5 when no configuration is named, otherwise the named
+    /// file's, once it verifies with the node's configuration key (the mode key, OP-1) and is
+    /// for this node and within bounds. Anything else is an error (the node does not start).
+    pub fn insider_thresholds(
+        path: Option<&str>,
+        key_hex: Option<&str>,
+    ) -> Result<nexus_edge_access::Thresholds, String> {
+        let Some(path) = path else {
+            return Ok(nexus_edge_access::Thresholds::default());
+        };
+        let key = nexus_node_mode::mode_key(key_hex.unwrap_or(""))
+            .map_err(|e| format!("INSIDER_CONFIG_KEY: {e}"))?;
+        let file =
+            std::fs::read(path).map_err(|e| format!("INSIDER_CONFIG_MISSING: {path}: {e}"))?;
+        let text = nexus_node_mode::signed_text(&file, &key)
+            .map_err(|e| format!("INSIDER_CONFIG_BAD_SIGNATURE: {e}"))?;
+        nexus_edge_access::Thresholds::from_signed_text(&text, EDGE_NODE_ID)
+    }
+
+    /// HZ-3: puts the thresholds in force and records them, with who set them, in the log.
+    pub fn set_insider(s: &mut Shared, t: nexus_edge_access::Thresholds) {
+        let now = SystemTime::now();
+        let tm = now_ms(s);
+        let event = json!({
+            "schema_version": "1.0.0",
+            "audit_id": uuid_v7(),
+            "timestamp_utc": nexus_security::access::rfc3339_utc(now),
+            "actor": {"principal_id": t.source, "role": "configuration",
+                      "device_fingerprint": DEVICE, "source_ip": "configuration"},
+            "action": "INSIDER_THRESHOLDS",
+            "resource": format!("{EDGE_NODE_ID}/insider"),
+            "decision": "ALLOW",
+            "threat_indicators": [],
+            "automated_response_taken": format!(
+                "P1 at {} track overrides by one person within {} s; every configuration push \
+                 needs a co-sign ({})", t.track_overrides, t.window_s, t.source),
+        });
+        audit(s, tm, event);
+        s.events
+            .push(json!({"kind": "insider_thresholds", "t_ms": tm,
+            "track_overrides": t.track_overrides, "window_s": t.window_s, "set_from": t.source}));
+        let check = CoreTokenCheck::new(&s.test_core.public_key()).expect("test core key");
+        let sessions = std::mem::replace(&mut s.sessions, EdgeSessions::new(NODE_ID, check));
+        s.sessions = sessions.with_insider(t);
+    }
+
+    /// HZ-3: every P1 the sessions raised goes on the alert panel (C-3, Warning tier), for
+    /// Security Operations and ATC Shift Supervisors. Each is in its action's audit record too.
+    pub fn raise_insider_alerts(s: &mut Shared, t_ms: u64) {
+        for a in s.sessions.take_alerts() {
+            let who = a["principal"].as_str().unwrap_or("?").to_string();
+            let message = match a["reason"].as_str() {
+                Some("BULK_TRACK_OVERRIDE") => format!(
+                    "P1: {who} made {} track overrides within {} s at {NODE_ID}",
+                    a["count"], a["window_s"]
+                ),
+                _ => format!("P1: configuration push by {who} at {NODE_ID} without a co-sign"),
+            };
+            s.events
+                .push(json!({"kind": "alert", "t_ms": t_ms, "level": "WARNING",
+                "priority": "P1", "code": a["reason"].clone(),
+                "audience": ["Security Operations", "ATC Shift Supervisors"],
+                "message": message, "payload": a}));
+        }
+    }
+
     pub fn set_mode(s: &mut Shared, c: &nexus_node_mode::ModeConfig) {
         s.mode = c.mode;
         let t = now_ms(s);
@@ -3046,6 +3137,50 @@ mod link {
         let minutes = req.get("minutes").and_then(Value::as_u64).unwrap_or(15);
         let m = nexus_edge_access::request_bytes(NODE_ID, &challenge, &op, &sup, minutes);
         Ok(json!({"message": nexus_edge_access::hex(&m)}))
+    }
+
+    /// HZ-3: the exact bytes both cards sign for one configuration push.
+    pub fn config_cosign_message(req: &Value) -> Result<Value, String> {
+        let c = unhex(req.get("challenge"), "challenge")?;
+        let challenge: [u8; 32] = c.try_into().map_err(|_| "challenge must be 32 bytes")?;
+        let rq = unhex(req.get("requester_cert"), "requester_cert")?;
+        let co = unhex(req.get("cosigner_cert"), "cosigner_cert")?;
+        let digest = req
+            .get("config_digest")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let m = nexus_edge_access::config_request_bytes(NODE_ID, &challenge, &rq, &co, digest);
+        Ok(json!({"message": nexus_edge_access::hex(&m)}))
+    }
+
+    /// HZ-3: one configuration push, as the console's card readers deliver it.
+    pub fn config_push(s: &mut Shared, req: &Value) -> Result<Value, String> {
+        let principal = req.get("principal").and_then(Value::as_str).unwrap_or("");
+        let c = unhex(req.get("challenge"), "challenge")?;
+        let challenge: [u8; 32] = c.try_into().map_err(|_| "challenge must be 32 bytes")?;
+        let digest = req
+            .get("config_digest")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let rq_cert = unhex(req.get("requester_cert"), "requester_cert")?;
+        let rq_sig = opt_unhex(req, "requester_sig")?;
+        let co_cert = opt_unhex(req, "cosigner_cert")?;
+        let co_sig = opt_unhex(req, "cosigner_sig")?;
+        let r = nexus_edge_access::ConfigCoSign {
+            challenge,
+            config_digest: &digest,
+            requester_cert: &rq_cert,
+            requester_sig: rq_sig.as_deref(),
+            cosigner_cert: co_cert.as_deref(),
+            cosigner_sig: co_sig.as_deref(),
+        };
+        let (d, ev) = s.sessions.config_push(principal, &r, SystemTime::now());
+        let indicators = ev["threat_indicators"].clone();
+        let t = now_ms(s);
+        audit(s, t, ev);
+        raise_insider_alerts(s, t);
+        Ok(json!({"decision": d.as_str(), "indicators": indicators}))
     }
 
     /// One co-sign attempt, as the console's card readers deliver it (A-5a).

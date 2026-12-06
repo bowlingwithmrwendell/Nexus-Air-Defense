@@ -42,12 +42,21 @@
 //!   `security.audit.v1` event.
 //! * C-6 (#377): the console asks for the co-sign in three card steps ([`console_cosign`]);
 //!   only [`EdgeSessions::grant_control`] can grant.
+//! * HZ-3 (#381, [`insider`]): an insider with valid credentials. Bulk track overrides (Q5: 5 in
+//!   10 minutes by one person) are flagged and raise a P1; a configuration push needs both
+//!   cards ([`EdgeSessions::config_push`]): without a co-sign it is refused, flagged and raises
+//!   a P1. P1s wait in [`EdgeSessions::take_alerts`] for the node to raise them.
 
 pub mod console_cosign;
 pub mod cosign;
+pub mod insider;
 
 pub use console_cosign::{CardReader, CoSignView, ConsoleCoSign, ConsoleStep, StepResult};
-pub use cosign::{request_bytes, CoSign, CoSignRequest, Grant, GrantSigner, MAX_GRANT_MINUTES};
+pub use cosign::{
+    config_request_bytes, request_bytes, CoSign, CoSignRequest, ConfigApproval, ConfigCoSign,
+    Grant, GrantSigner, MAX_GRANT_MINUTES,
+};
+pub use insider::{InsiderWatch, Thresholds};
 
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -289,6 +298,10 @@ pub struct EdgeSessions {
     rejoined_at: Option<u64>,
     /// A-11: the site this edge serves. Unset: no control action is allowed (fail closed).
     site: Option<String>,
+    /// HZ-3: per-person counts of track overrides, against the (signed) thresholds.
+    insider: InsiderWatch,
+    /// HZ-3: P1 alerts raised and not yet taken by the node ([`EdgeSessions::take_alerts`]).
+    alerts: Vec<Value>,
 }
 
 /// One control action taken under an isolated grant, with both cards that allowed it.
@@ -336,7 +349,44 @@ impl EdgeSessions {
             isolated_actions: Vec::new(),
             rejoined_at: None,
             site: None,
+            insider: InsiderWatch::default(),
+            alerts: Vec::new(),
         }
+    }
+
+    /// HZ-3: the insider thresholds (Q5 by default; from the node's signed configuration).
+    pub fn with_insider(mut self, thresholds: Thresholds) -> Self {
+        self.insider = InsiderWatch::new(thresholds);
+        self
+    }
+
+    /// HZ-3: the thresholds in force.
+    pub fn insider_thresholds(&self) -> &Thresholds {
+        self.insider.thresholds()
+    }
+
+    /// HZ-3: P1 alerts raised since the last call, oldest first. Each is also in the audit
+    /// event of the action that raised it, so dropping one here cannot hide it.
+    pub fn take_alerts(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.alerts)
+    }
+
+    /// HZ-3: one P1, for Security Operations and ATC Shift Supervisors.
+    fn raise_insider_p1(&mut self, who: &LoginRequest, reason: &str, detail: Value) -> String {
+        let mut alert = json!({
+            "priority": "P1",
+            "to": ["SECURITY_OPERATIONS", "ATC_SHIFT_SUPERVISOR"],
+            "edge": self.edge_node,
+            "principal": who.principal,
+            "role": who.role,
+            "reason": reason,
+        });
+        if let (Some(a), Some(d)) = (alert.as_object_mut(), detail.as_object()) {
+            a.extend(d.clone());
+        }
+        let text = format!("P1_RAISED {alert}");
+        self.alerts.push(alert);
+        text
     }
 
     /// A-11: the site this edge serves (from its signed site configuration). Control actions
@@ -960,19 +1010,62 @@ impl EdgeSessions {
                 .err()
                 .map(authz::Refusal::indicator)
         });
-        let (decision, inds, response): (Decision, Vec<&str>, &str) = match refusal {
-            Some(r) => (Decision::Deny, vec![r], "ACTION_REFUSED"),
-            None => (Decision::Allow, vec![], "NONE"),
+        let actor = s.actor();
+        let principal = s.claims.principal.clone();
+        let (decision, inds, response): (Decision, Vec<&str>, String) = match refusal {
+            Some(r) => (Decision::Deny, vec![r], "ACTION_REFUSED".into()),
+            // HZ-3: allowed for this role at this site, but a push needs both cards: this path
+            // has only one. Refused, flagged and a P1 (Q5: any push without a co-sign).
+            None if action == authz::Action::ConfigPush.as_str() => {
+                let p1 = self.raise_insider_p1(
+                    &actor,
+                    "CONFIG_PUSH_NOT_COSIGNED",
+                    json!({"why": "NO_COSIGN"}),
+                );
+                (
+                    Decision::Deny,
+                    vec![
+                        "CONFIG_PUSH_NOT_COSIGNED",
+                        "TWO_PERSON_CHECK_FAILED",
+                        "P1_SECURITY_OPERATIONS",
+                    ],
+                    format!("ACTION_REFUSED; {p1}"),
+                )
+            }
+            None => {
+                match authz::Action::parse(action).filter(|a| insider::counts_as_override(*a)) {
+                    Some(_) => {
+                        let c = self.insider.track_override(&principal, unix_ms(now));
+                        let window_s = self.insider.thresholds().window_s;
+                        if c.raise_p1 {
+                            let p1 = self.raise_insider_p1(
+                                &actor,
+                                "BULK_TRACK_OVERRIDE",
+                                json!({"count": c.in_window, "window_s": window_s}),
+                            );
+                            (
+                                Decision::Allow,
+                                vec!["BULK_TRACK_OVERRIDE", "P1_SECURITY_OPERATIONS"],
+                                p1,
+                            )
+                        } else if c.flagged {
+                            (
+                                Decision::Allow,
+                                vec!["BULK_TRACK_OVERRIDE"],
+                                format!("FLAGGED {} track overrides in {window_s} s", c.in_window),
+                            )
+                        } else {
+                            (Decision::Allow, vec![], "NONE".into())
+                        }
+                    }
+                    None => (Decision::Allow, vec![], "NONE".into()),
+                }
+            }
         };
-        let ev = audit_event(
-            &s.actor(),
-            action,
-            &resource,
-            decision,
-            &inds,
-            response,
-            now,
-        );
+        let ev = audit_event(&actor, action, &resource, decision, &inds, &response, now);
+        let Some(s) = self.sessions.get(session_id) else {
+            return (decision, ev);
+        };
         if isolated_grant && decision == Decision::Allow {
             let who = s.claims.principal.clone();
             let g = self.grants.get(&who).expect("isolated_grant checked it");
@@ -986,6 +1079,97 @@ impl EdgeSessions {
             });
         }
         (decision, ev)
+    }
+
+    /// HZ-3: a configuration push with its two-person co-sign. The same rule as any control
+    /// action first (session, connection, role and site); then both cards. Anything short of a
+    /// valid co-sign is refused, flagged and raises a P1. Always audited, naming both people.
+    pub fn config_push(
+        &mut self,
+        session_id: &str,
+        req: &ConfigCoSign<'_>,
+        now: SystemTime,
+    ) -> (Decision, Value) {
+        let action = authz::Action::ConfigPush.as_str();
+        let resource = format!("edge/{}/config/{}", self.edge_node, req.config_digest);
+        let Some(s) = self.sessions.get(session_id) else {
+            return self.control(session_id, action, now);
+        };
+        let actor = s.actor();
+        let (_, refusal) = self.control_refusal(s, now);
+        let refusal = refusal.or_else(|| {
+            let id = authz::Identity {
+                principal: s.claims.principal.clone(),
+                role: s.claims.role.clone(),
+                site: s.claims.site.clone(),
+            };
+            authz::authorize(&id, action, self.site.as_deref())
+                .err()
+                .map(authz::Refusal::indicator)
+        });
+        if let Some(r) = refusal {
+            // Not someone who may push here at all: refused as any control action (A-11).
+            let ev = audit_event(
+                &actor,
+                action,
+                &resource,
+                Decision::Deny,
+                &[r],
+                "ACTION_REFUSED",
+                now,
+            );
+            return (Decision::Deny, ev);
+        }
+        let principal = s.claims.principal.clone();
+        let edge = self.edge_node.clone();
+        let checked = match self.cosign.as_mut() {
+            Some(desk) => desk.check_config(&edge, &principal, req, now),
+            None => Err("COSIGN_UNAVAILABLE"),
+        };
+        match checked {
+            Ok(ok) => {
+                let ev = audit_event(
+                    &actor,
+                    action,
+                    &resource,
+                    Decision::Allow,
+                    &[],
+                    &format!(
+                        "CONFIG_PUSHED {}; co-signed by {} (card {}); pushed with card {}",
+                        req.config_digest, ok.cosigner, ok.cosigner_serial, ok.requester_serial
+                    ),
+                    now,
+                );
+                (Decision::Allow, ev)
+            }
+            Err(why) => {
+                let claimed = req
+                    .cosigner_cert
+                    .and_then(nexus_signin::claimed_common_name)
+                    .unwrap_or_else(|| "none".into());
+                let p1 = self.raise_insider_p1(
+                    &actor,
+                    "CONFIG_PUSH_NOT_COSIGNED",
+                    json!({"why": why, "config_digest": req.config_digest,
+                           "cosigner_claimed": claimed}),
+                );
+                let ev = audit_event(
+                    &actor,
+                    action,
+                    &resource,
+                    Decision::Deny,
+                    &[
+                        "CONFIG_PUSH_NOT_COSIGNED",
+                        "TWO_PERSON_CHECK_FAILED",
+                        why,
+                        "P1_SECURITY_OPERATIONS",
+                    ],
+                    &format!("ACTION_REFUSED; co-signer claimed: {claimed}; {p1}"),
+                    now,
+                );
+                (Decision::Deny, ev)
+            }
+        }
     }
 }
 
@@ -1001,6 +1185,10 @@ pub(crate) fn point_key(public_key: &[u8]) -> Result<VerifyingKey, String> {
 
 fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn unix_ms(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {

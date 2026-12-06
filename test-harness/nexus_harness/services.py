@@ -64,6 +64,19 @@ def sign_mode(key: Any, node_id: str, mode: str, set_by: str = "harness.operator
     return json.dumps({"config": text, "signature": sig.hex()}).encode()
 
 
+def sign_insider(key: Any, node_id: str, track_overrides: int, window_s: int,
+                 set_by: str = "sec.lead") -> bytes:
+    """HZ-3: insider thresholds, signed with `key` (the node's configuration key, as the mode)."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    text = json.dumps({"node_id": node_id, "insider_track_overrides": track_overrides,
+                       "insider_window_s": window_s, "set_by": set_by,
+                       "issued_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    sig = key.sign(text.encode(), ec.ECDSA(hashes.SHA256()))
+    return json.dumps({"config": text, "signature": sig.hex()}).encode()
+
+
 def mode_key() -> Any:
     from cryptography.hazmat.primitives.asymmetric import ec
 
@@ -1180,6 +1193,36 @@ class ServicesTarget(Target):
             operator_cert=operator_cert.hex(), operator_sig=hx(operator_sig),
             supervisor_cert=hx(supervisor_cert), supervisor_sig=hx(supervisor_sig),
             operator_on_site=operator_on_site, supervisor_on_site=supervisor_on_site)
+        self._pull_events()
+        return r["decision"], list(r["indicators"])
+
+    # ---- HZ-3 (#381, TC-G-16): an insider with valid credentials ----------------------------
+    def edge_control_detail(self, principal: str, action: str = "TRACK_OVERRIDE") -> tuple[str, list[str]]:
+        """A control action; returns (decision, threat indicators) from its audit record."""
+        r = self._need("nexus-edge", "insider_watch").call("edge_control", principal=principal, action=action)
+        self._pull_events()
+        return r["decision"], list(r["indicators"])
+
+    def insider_thresholds(self) -> dict[str, Any]:
+        """The thresholds in force: Q5's, or the signed configuration's (change control)."""
+        return self._need("nexus-edge", "insider_watch").call("insider_thresholds")
+
+    def config_cosign_message(self, challenge: bytes, requester_cert: bytes, cosigner_cert: bytes,
+                              config_digest: str) -> bytes:
+        r = self._need("nexus-edge", "insider_watch").call(
+            "config_cosign_message", challenge=challenge.hex(), requester_cert=requester_cert.hex(),
+            cosigner_cert=cosigner_cert.hex(), config_digest=config_digest)
+        return bytes.fromhex(r["message"])
+
+    def config_push(self, principal: str, challenge: bytes, config_digest: str, requester_cert: bytes,
+                    requester_sig: bytes | None, cosigner_cert: bytes | None,
+                    cosigner_sig: bytes | None) -> tuple[str, list[str]]:
+        """One configuration push with the cards' signatures. Returns (decision, indicators)."""
+        hx = lambda b: None if b is None else b.hex()  # noqa: E731
+        r = self._need("nexus-edge", "insider_watch").call(
+            "config_push", principal=principal, challenge=challenge.hex(), config_digest=config_digest,
+            requester_cert=requester_cert.hex(), requester_sig=hx(requester_sig),
+            cosigner_cert=hx(cosigner_cert), cosigner_sig=hx(cosigner_sig))
         self._pull_events()
         return r["decision"], list(r["indicators"])
 

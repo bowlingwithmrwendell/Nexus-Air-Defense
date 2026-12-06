@@ -8,7 +8,7 @@ core does from a card (`crates/signin`); the edge decides every action with
 | Rule (Q4) | Test |
 |---|---|
 | operators and supervisors control only their own site's tracks | `test_own_site_only` |
-| engineers push configuration but never override tracks | `test_engineers_push_configuration_only` |
+| engineers push configuration (with a co-sign, HZ-3) but never override tracks | `test_engineers_push_configuration_only` |
 | no site, or an unknown role, gets nothing | `test_no_site_or_unknown_role_gets_nothing` |
 | every refusal audited, in the tamper-proof log | all three |
 
@@ -76,8 +76,12 @@ def test_own_site_only(svc):
 
 def test_engineers_push_configuration_only(svc):
     assert svc.edge_login("eng.ito", role="engineer") == "ALLOW"
-    assert svc.edge_control("eng.ito", "CONFIG_PUSH") == "ALLOW"
-    assert last_audit(svc)["actor"]["role"] == "engineer"
+    # The role holds the push (not ROLE_NOT_PERMITTED), but HZ-3 (#381) needs both cards for it:
+    # without a co-sign it is refused (tests/test_hz3_insider_services.py has the co-signed push).
+    assert svc.edge_control("eng.ito", "CONFIG_PUSH") == "DENY"
+    ev = last_audit(svc)
+    assert ev["actor"]["role"] == "engineer"
+    assert ev["threat_indicators"][0] == "CONFIG_PUSH_NOT_COSIGNED", ev
     for a in TRACK:
         refused(svc, "eng.ito", a, "engineer", "ROLE_NOT_PERMITTED")
     assert svc.edge_login("eng.away", role="engineer", site=OTHER) == "ALLOW"

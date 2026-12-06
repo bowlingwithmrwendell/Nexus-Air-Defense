@@ -88,3 +88,21 @@ test("one click is one POST with the console's header; nothing is kept in the br
   const html = readFileSync("dist/index.html", "utf8");
   assert.match(html, /<aside id="failover" class="failover" aria-label="Core failover" aria-live="polite" hidden><\/aside>/);
 });
+
+test("#438: a hidden panel is not drawn, even though the panel is a flex box", () => {
+  // bootFailover() sets `hidden` when /failover answers 404 (an edge's console). An author
+  // rule `.failover { display: flex }` beats the browser's `[hidden] { display: none }`,
+  // so the theme itself must hide `.failover[hidden]`.
+  const css = readFileSync("dist/theme.css", "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [...css.matchAll(/([^{}]+)\{([^}]*)\}/g)]
+    .map((m) => ({ sel: m[1].trim(), display: /(?:^|;)\s*display\s*:\s*([^;]+)/.exec(m[2])?.[1].trim() }));
+  const shown = rules.find((r) => r.sel === ".failover");
+  assert.equal(shown?.display, "flex", "the panel is laid out as a flex box");
+  const hidden = rules.filter((r) => r.sel.split(",").map((x) => x.trim()).includes(".failover[hidden]"));
+  assert.equal(hidden.length, 1, ".failover[hidden] rule missing");
+  assert.equal(hidden[0].display, "none");
+  const html = readFileSync("dist/index.html", "utf8");
+  assert.match(html, /<aside id="failover" class="failover"[^>]* hidden>/, "starts hidden");
+  const code = readFileSync("dist/app.js", "utf8");
+  assert.match(code, /r\.status === 404\) \{\s*el\.hidden = true;/, "a 404 hides the panel");
+});

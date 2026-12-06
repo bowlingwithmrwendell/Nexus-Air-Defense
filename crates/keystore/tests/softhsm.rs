@@ -258,11 +258,84 @@ fn unknown_token_label_is_refused() {
         return;
     };
     cfg.token_label = "no-such-token".into();
-    let got = KeyStore::open(&cfg, &pin, "edge-01", &mut |_| {});
+    let mut events = Vec::new();
+    let got = KeyStore::open(&cfg, &pin, "edge-01", &mut |e| events.push(e));
     assert_eq!(
         got.err(),
         Some(KeyStoreError::TokenNotFound("no-such-token".into()))
     );
+    // HZ-5 (#384): a removed key store is audited, like an unavailable one.
+    assert_eq!(events.len(), 1, "exactly one audit event");
+    assert_matches_audit_schema(&events[0]);
+    assert_eq!(events[0]["decision"], "DENY");
+    assert_eq!(events[0]["threat_indicators"][0], "TOKEN_NOT_FOUND");
+    assert_eq!(
+        events[0]["automated_response_taken"],
+        "SIGNING_REFUSED_FAIL_CLOSED"
+    );
+}
+
+// ---- HZ-5 (#384): a key store that fails while in use ----
+
+#[test]
+fn a_store_that_fails_in_use_refuses_everything_and_says_nothing_secret() {
+    let Some((_lock, cfg, pin)) = token() else {
+        return;
+    };
+    let store = open(&cfg, &pin);
+    let hmac = store
+        .generate_secret_key(&unique("hz5-hmac"), SecretKind::Hmac)
+        .unwrap();
+    let aes = store
+        .generate_secret_key(&unique("hz5-aes"), SecretKind::Aes)
+        .unwrap();
+    let sign = store.generate_signing_key(&unique("hz5-sign")).unwrap();
+    let tag = store.hmac_sha384(&hmac, b"before").unwrap();
+    // The token is locked under the process (logged out): every key handle stops working.
+    store.session_for_tests().logout().unwrap();
+    let errors = [
+        store.hmac_sha384(&hmac, b"after").err(),
+        store.hmac_sha384_verify(&hmac, b"before", &tag).err(),
+        store.aes_gcm_seal(&aes, b"aad", b"plain").err(),
+        store.sign(&sign, b"after").err(),
+    ];
+    let pin_text = std::env::var("SOFTHSM_USER_PIN").unwrap();
+    for e in errors {
+        // An error, never a result made some other way (no fallback key exists to make one).
+        let e = e.expect("a failed key store must refuse, not answer");
+        assert_eq!(e.code(), "KEYSTORE_ERROR");
+        assert!(!e.to_string().contains(&pin_text), "an error names the PIN");
+    }
+    // Clean up through a fresh login (the shared test token keeps no test keys).
+    let again = open(&cfg, &pin);
+    again
+        .destroy_secret(again.secret_key(&hmac.label, SecretKind::Hmac).unwrap())
+        .unwrap();
+    again
+        .destroy_secret(again.secret_key(&aes.label, SecretKind::Aes).unwrap())
+        .unwrap();
+    again
+        .destroy(again.signing_key(&sign.label).unwrap())
+        .unwrap();
+}
+
+#[test]
+fn error_codes_are_fixed_words() {
+    let all = [
+        KeyStoreError::Unavailable("x".into()),
+        KeyStoreError::TokenNotFound("x".into()),
+        KeyStoreError::WrongPin,
+        KeyStoreError::PinLocked,
+        KeyStoreError::KeyNotFound("x".into()),
+        KeyStoreError::AmbiguousKey("x".into()),
+        KeyStoreError::NotConfigured("X"),
+        KeyStoreError::Pkcs11("x".into()),
+    ];
+    let codes: std::collections::BTreeSet<_> = all.iter().map(KeyStoreError::code).collect();
+    assert_eq!(codes.len(), all.len(), "one code per kind of failure");
+    assert!(codes
+        .iter()
+        .all(|c| c.chars().all(|ch| ch.is_ascii_uppercase() || ch == '_')));
 }
 
 // ---- N-4 (#206): shared secret keys for track messages ----

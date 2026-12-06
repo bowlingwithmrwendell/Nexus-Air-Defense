@@ -17,6 +17,8 @@
 //!   memory, so there is nothing to fall back to.
 //! * **PIN from the environment only** (CI secret `SOFTHSM_USER_PIN`), never in code or config.
 //! * **Wrong PIN** → refused, and a `security.audit.v1` event is handed to the caller's sink.
+//! * **No token** (removed, or never fitted) → refused and audited the same way (HZ-5, #384).
+//!   [`KeyStoreError::code`] gives callers a fixed reason code that carries nothing secret.
 //! * Keys are generated *inside* the store as sensitive and non-extractable. No function here
 //!   returns private or secret key material.
 //!
@@ -99,6 +101,24 @@ impl fmt::Display for KeyStoreError {
             }
             Self::NotConfigured(what) => write!(f, "key store not configured: {what} is not set"),
             Self::Pkcs11(why) => write!(f, "key store error: {why}"),
+        }
+    }
+}
+
+impl KeyStoreError {
+    /// A short, fixed reason code for logs and alerts (HZ-5, #384). It names what failed and
+    /// never carries the PIN or key material; [`fmt::Display`] adds only labels and PKCS#11
+    /// return codes.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Unavailable(_) => "KEYSTORE_UNAVAILABLE",
+            Self::TokenNotFound(_) => "TOKEN_NOT_FOUND",
+            Self::WrongPin => "WRONG_PIN",
+            Self::PinLocked => "PIN_LOCKED",
+            Self::KeyNotFound(_) => "KEY_NOT_FOUND",
+            Self::AmbiguousKey(_) => "KEY_AMBIGUOUS",
+            Self::NotConfigured(_) => "KEYSTORE_NOT_CONFIGURED",
+            Self::Pkcs11(_) => "KEYSTORE_ERROR",
         }
     }
 }
@@ -212,7 +232,20 @@ impl KeyStore {
                 return Err(e);
             }
         };
-        let slot = find_slot(&ctx, &cfg.token_label)?;
+        // HZ-5 (#384): no token with this label is a key store that was removed or never
+        // fitted. Refused and audited like an unavailable library: no fallback.
+        let slot = match find_slot(&ctx, &cfg.token_label) {
+            Ok(slot) => slot,
+            Err(e) => {
+                audit(keystore_event(
+                    node,
+                    &cfg.token_label,
+                    e.code(),
+                    "SIGNING_REFUSED_FAIL_CLOSED",
+                ));
+                return Err(e);
+            }
+        };
         let session = ctx.open_rw_session(slot)?;
         // PKCS#11 login is per token for the whole process, not per session. If another
         // KeyStore in this process is already logged in, "already logged in" would let ANY PIN

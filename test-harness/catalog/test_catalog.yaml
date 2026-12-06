@@ -269,9 +269,21 @@ tests:
     pass: Alarm before full; tracking continues; drop policy applied
   - id: TC-G-13
     title: HSM hardware failure
-    mode: manual
-    flow: [Technician removes or disables the HSM on a staging edge host, "Checks node status, failover and key handling"]
-    pass: Node treated as untrusted and fails over; keys never exposed
+    mode: hybrid
+    # HZ-5 (#384): automated on the services target with a SoftHSM2 token per host
+    # (tests/test_hz5_hsm_failure_services.py). The staging half below is the technician's run
+    # sheet: python -m nexus_harness.runsheets --mode hybrid
+    flow:
+      - "Harness (services): pull the primary's SoftHSM2 token while it runs; then the standby's; then boot a host whose token is still missing"
+      - "People: one site technician at the staging edge pair, one test conductor at the harness, one security observer reading the security log and the console alerts. Both hosts HEALTHY; the primary holds the virtual IP; 5,000-track replay running"
+      - "Conductor marks T0 and tells the technician to remove (or power down) the primary's HSM without warning anyone else"
+      - "Security observer: within 1 s the console shows a P1 Warning 'key store failed … host untrusted, signing and sealing stopped' addressed to Security Operations and the ATC Shift Supervisors, and the security log holds a KEYSTORE_HEALTH record (QUARANTINE, KEYSTORE_FAILED)"
+      - "Conductor reads the standby's log: failover detected at the 3rd missed heartbeat; the primary fenced (powered off through its BMC) before the takeover; takeover <= 150 ms after detection; track IDs carry on"
+      - "Technician powers the failed host on with the HSM still out: it refuses to join the pair (TOKEN_NOT_FOUND audited) and stays fenced"
+      - "Repeat with the standby's HSM removed: it stands down with a P1, and when the conductor then fails the primary, the standby does not take the site"
+      - "Security observer searches every log, console export and the hosts' disks for the HSM PIN and for any key file: none found. Refit the HSM; a person re-admits the host (N-8); it returns as standby"
+      - "Technician, conductor and security observer sign the record"
+    pass: "Node treated as untrusted and fails over (detection at 3 missed heartbeats, takeover <= 150 ms, fenced first); an untrusted standby never takes over; keys never exposed and the PIN never logged; operator and security sign-off"
   - id: TC-G-14
     title: Alerting system failure
     mode: hybrid

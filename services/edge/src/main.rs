@@ -60,6 +60,14 @@ mod clock;
 #[cfg(feature = "harness")]
 mod rehome;
 
+/// HZ-5: a failed key store makes this host untrusted (latched; no fallback key).
+#[cfg(feature = "harness")]
+mod trust;
+
+/// #457: heartbeat datagrams with the kernel's arrival time (SO_TIMESTAMPNS).
+#[cfg(feature = "harness")]
+mod hb_rx;
+
 /// N-7: the edge clock. Both hosts of a pair count from one origin (NAD_CLOCK_ORIGIN_UNIX_MS,
 /// set by whoever starts the second host) so their events and heartbeat times compare.
 #[cfg(feature = "harness")]
@@ -244,20 +252,22 @@ mod buffer {
 
     impl Sealer for StoreSealer {
         fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+            crate::trust::node().check()?; // HZ-5: nothing sealed once untrusted
             let g = self
                 .store
                 .lock()
                 .map_err(|_| "key store lock poisoned".to_string())?;
             g.0.aes_gcm_seal(&self.key, aad, plaintext)
-                .map_err(|e| e.to_string())
+                .map_err(|e| crate::trust::node().failed("buffer sealing", &e))
         }
         fn open(&self, aad: &[u8], sealed: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            crate::trust::node().check()?;
             let g = self
                 .store
                 .lock()
                 .map_err(|_| "key store lock poisoned".to_string())?;
             g.0.aes_gcm_open(&self.key, aad, sealed)
-                .map_err(|e| e.to_string())
+                .map_err(|e| crate::trust::node().failed("buffer opening", &e))
         }
     }
 
@@ -488,10 +498,15 @@ mod buffer {
                 let mut events = Vec::new();
                 let (mut stored, mut failed, mut error) = (0u64, 0u64, None);
                 for tel in tracks {
-                    let sealed = {
+                    let sealed = crate::trust::node().check().and_then(|()| {
                         let g = store.lock().unwrap();
-                        nexus_track_link::seal(&g.0, &g.1, tel)
-                    };
+                        nexus_track_link::seal(&g.0, &g.1, tel).map_err(|e| match e {
+                            nexus_track_link::SealError::KeyStore(k) => {
+                                crate::trust::node().failed("track sealing", &k)
+                            }
+                            e => e.to_string(),
+                        })
+                    });
                     let result = match sealed {
                         Ok(env) => ring
                             .lock()
@@ -538,6 +553,12 @@ mod buffer {
                     }
                 }
                 push(&shared, events);
+                // HZ-5: a key store failure while sealing makes this host untrusted; say so once.
+                crate::trust::node().announce(
+                    &shared,
+                    link::NODE_ID,
+                    "no track message is sealed or buffered",
+                );
             }
             status.lock().unwrap().running = false;
         });
@@ -713,6 +734,7 @@ impl nexus_harness_control::Service for Svc {
             "node_mode",
             "clock_watch",
             "rehome",
+            "keystore_trust",
             "insider_watch",
         ]
     }
@@ -762,6 +784,10 @@ impl nexus_harness_control::Service for Svc {
                 return Some(Err("through is required".into()));
             };
             return Some(buffer::replay_ack(&self.shared, &self.buffer, through));
+        }
+        // HZ-5: whether this host still trusts its key store, and why not.
+        if op == "trust_status" {
+            return Some(Ok(trust::node().status_json()));
         }
         if op == "buffer_status" {
             return Some(Ok(buffer::status_json(&self.buffer.lock().unwrap())));
@@ -946,14 +972,27 @@ impl nexus_harness_control::Service for Svc {
             let Some(telemetry) = telemetry else {
                 return Some(Err(format!("no track {id}")));
             };
-            return Some(
+            // HZ-5: refused once untrusted; a key store failure here makes the host untrusted.
+            let sealed = crate::trust::node().check().and_then(|()| {
                 nexus_track_link::seal(store, keys, telemetry)
                     .map(|envelope| {
                         json!({"subject": nexus_track_link::subject(&keys.edge_id),
                                "envelope": envelope})
                     })
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| match e {
+                        nexus_track_link::SealError::KeyStore(k) => {
+                            crate::trust::node().failed("track sealing", &k)
+                        }
+                        e => e.to_string(),
+                    })
+            });
+            drop(guard);
+            crate::trust::node().announce(
+                &self.shared,
+                link::NODE_ID,
+                "no track message is sealed or buffered",
             );
+            return Some(sealed);
         }
         // A-4: answered from the display feed alone, without the access-control lock.
         if op == "display_frames" {

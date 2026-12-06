@@ -150,3 +150,32 @@ The signal RH-2 proposed, built. The neighbour that re-homed a site (`sensors_re
 
 - **The hold (1.2 s) is a choice.** The alternative, refusing any note for a sector not yet LOST, would refuse every true note (they arrive first). The hold changes nothing until the core's own silence agrees.
 - **A cut between a healthy site and its neighbour** still moves the feeds at the edge (RH-1's open point; RH-5's second witness). The core does not follow such a neighbour: the site still speaks, so its note is refused after the hold, and the sector stays LIVE.
+
+## Amendment 5 — RH-5 (#421): a second witness before re-homing
+
+**Date:** 2026-12-04 · **Blueprint:** 4.5 · **Decision:** Product Owner, 2026-12-03 (from RH-1's open risk) · **Tests:** `crates/rehome` (6 more unit tests), `crates/core-state` (1), `crates/track-link` (1), `services/edge/tests/run.rs` (`rh4::rh5_*`: 4, real edge, bus and key store) · Numbered 5: RH-3 (#450) takes Amendment 4.
+
+```text
+ core (CORE-6 rule) ─► WitnessPost: each sector with a signed list, to each signed neighbour,
+    every 250 ms and at once on a change: {site, LIVE|LOST|NO_COVERAGE|REHOMED, silent_ms}
+    sealed with THAT neighbour's own N-4 link keys (envelope nad.core-witness.v1, bound into
+    the AES-GCM associated data) ─► nad.witness.<neighbour>
+ neighbour: opens it with its own keys (subject, edge, key, tag, HMAC, addressed to it,
+    age ≤ 2 s, skew ≤ 1 s, once only); anything else says nothing (counted, logged)
+ beacons say the site is lost (~170 ms) ─► wait for the core (judge_witness):
+    core says LOST / NO_COVERAGE / REHOMED, received after the loss, ≤ 750 ms old
+        ─► AGREE: claim; RH-2's room check and RH-1's hold-off count from the agreement
+    1.5 s after the loss, the core still hears the site (LIVE, silent < 1 s)
+        ─► no claim · audit DENY REHOME_WITNESS_SITE_LIVE · ADVISORY naming the cut link
+    1.5 s after the loss, nothing current from the core
+        ─► no claim · audit DENY REHOME_WITNESS_MISSING · CAUTION; CORE-6 gives NO COVERAGE
+ rehome_witnesses {verdict, beacons{…}, core{says, silent_ms, age_ms}, waited_ms} is logged;
+ sensors_rehomed and its audit carry the same evidence
+```
+
+1. **The witness is the core's own coverage rule** (CORE-6's silence of 1 s), not a new detector. A cut between a healthy site and its neighbour no longer moves the feeds: the site's sealed presence still reaches the core.
+2. **Authenticated with keys the core already holds.** Each neighbour's N-4 link keys are symmetric, and only the core and that neighbour hold them, so a statement that opens with them comes from the core. The neighbour never seals a witness. Its own batches cannot be replayed to it as one, because the envelope name is bound into the seal.
+3. **Signed opt-out.** The site's signed configuration may say `"witness": "none"` (beacons only, as RH-1). The default when the field is absent is `"core"`, and any other value is refused. Only the configuration key can drop the witness.
+4. **Core unreachable (refinement):** stay safe. No claim, and CORE-6 declares NO COVERAGE within 1 s of its own loss. Product Owner to confirm (the other option was "beacons only after a stated time").
+5. **Timing:** the core declares LOST about 1.0–1.05 s after the site's last sealed message. Rank 1 claims then; rank 2 claims after its 500 ms hold-off, counted from the agreement. Both are inside the 2 s budget (measured in `rh5_the_neighbour_claims_when_the_core_agrees_and_within_2_s`). RH-4's note now always arrives after the core's own LOST, so it is applied at once and never held.
+6. **Shipped core:** posts on its own thread. A bus failure raises a Caution at most once a minute, and the coverage loop never waits. A signed neighbour without link keys in `NAD_TRUSTED_EDGES` raises a Caution (`REHOME_WITNESS_NO_KEYS`); such a neighbour never claims.

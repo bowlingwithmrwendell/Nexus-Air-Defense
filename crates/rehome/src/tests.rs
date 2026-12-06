@@ -650,3 +650,169 @@ fn a_note_that_is_not_exactly_a_re_home_note_is_refused() {
         assert_eq!(Note::parse(&v), Err("REHOME_NOTE_MALFORMED"), "{v}");
     }
 }
+
+// ---- RH-5 (#421): the core as a second witness -------------------------------------------------
+
+#[test]
+fn the_core_must_agree_unless_the_signed_configuration_says_none() {
+    let k = key(7);
+    let with = |w: Option<Value>| {
+        let mut v: Value = serde_json::from_str(&text_with(json!([N1]))).unwrap();
+        if let Some(w) = w {
+            v["witness"] = w;
+        }
+        verify(&file(&k, &v.to_string()), k.verifying_key(), SITE)
+    };
+    assert_eq!(
+        with(None).unwrap().witness,
+        WitnessRule::Core,
+        "absent: the core"
+    );
+    assert_eq!(
+        with(Some(json!("core"))).unwrap().witness,
+        WitnessRule::Core
+    );
+    assert_eq!(
+        with(Some(json!("none"))).unwrap().witness,
+        WitnessRule::None
+    );
+    for bad in [
+        json!("None"),
+        json!(""),
+        json!(false),
+        json!(null),
+        json!("beacons"),
+    ] {
+        assert!(
+            matches!(with(Some(bad.clone())), Err(ConfigError::Malformed(_))),
+            "{bad}"
+        );
+    }
+    // Dropping the witness after signing breaks the signature (only the key can drop it).
+    let t = {
+        let mut v: Value = serde_json::from_str(&text_with(json!([N1]))).unwrap();
+        v["witness"] = json!("core");
+        v.to_string()
+    };
+    let mut f: Value = serde_json::from_slice(&file(&k, &t)).unwrap();
+    f["config"] = json!(t.replace("\"core\"", "\"none\""));
+    assert_eq!(
+        verify(f.to_string().as_bytes(), k.verifying_key(), SITE).unwrap_err(),
+        ConfigError::BadSignature
+    );
+}
+
+fn w(says: CoreSays, silent_ms: u64) -> Witness {
+    Witness {
+        site: SITE.into(),
+        says,
+        silent_ms,
+    }
+}
+
+#[test]
+fn a_witness_statement_reads_back_and_anything_else_says_nothing() {
+    for says in [
+        CoreSays::Live,
+        CoreSays::Lost,
+        CoreSays::NoCoverage,
+        CoreSays::Rehomed,
+    ] {
+        let x = w(says, 1_234);
+        assert_eq!(Witness::from_json(&x.to_json()), Some(x));
+    }
+    let good = w(CoreSays::Lost, 1_100).to_json();
+    for (k, v) in [
+        ("schema", json!("nad.rehome-note.v1")),
+        ("state", json!("lost")),
+        ("state", json!("GONE")),
+        ("site", json!("")),
+        ("silent_ms", json!(-1)),
+        ("silent_ms", json!("1100")),
+    ] {
+        let mut bad = good.clone();
+        bad[k] = v;
+        assert_eq!(Witness::from_json(&bad), None, "{k}");
+    }
+}
+
+#[test]
+fn both_witnesses_must_agree_before_a_claim() {
+    let seen = 1_170; // the beacons said lost
+                      // The core agrees at 2,050 (it declared LOST after 1 s of silence): claim from then.
+    let lost = w(CoreSays::Lost, 1_050);
+    assert_eq!(judge_witness(seen, 1_500, None), Judged::Wait);
+    assert_eq!(
+        judge_witness(seen, 2_060, Some((&lost, 2_050))),
+        Judged::Agree {
+            at_ms: 2_050,
+            says: CoreSays::Lost
+        }
+    );
+    // NO COVERAGE or REHOMED: the site is gone at the core too.
+    for says in [CoreSays::NoCoverage, CoreSays::Rehomed] {
+        assert!(matches!(
+            judge_witness(seen, 2_060, Some((&w(says, 1_900), 2_050))),
+            Judged::Agree { .. }
+        ));
+    }
+    // A LOST statement from before the beacons said so is not agreement with this loss.
+    assert_eq!(
+        judge_witness(seen, 1_200, Some((&lost, 1_100))),
+        Judged::Wait
+    );
+    // A stale statement says nothing.
+    assert_eq!(
+        judge_witness(seen, 2_060 + WITNESS_FRESH_MS + 1, Some((&lost, 2_050))),
+        Judged::Missing
+    );
+}
+
+#[test]
+fn the_core_still_hearing_the_site_means_a_cut_link_and_no_claim() {
+    let seen = 1_170;
+    let live = w(CoreSays::Live, 120);
+    // Before the deadline: wait (the core takes 1 s to declare a real loss).
+    assert_eq!(
+        judge_witness(seen, 2_000, Some((&live, 1_990))),
+        Judged::Wait
+    );
+    let at = seen + WITNESS_WAIT_MS;
+    assert_eq!(
+        judge_witness(seen, at, Some((&live, at - 10))),
+        Judged::SiteLiveAtCore { silent_ms: 120 }
+    );
+    assert_eq!(
+        judge_witness(seen, at, Some((&live, at - 10))).code(),
+        "REHOME_WITNESS_SITE_LIVE"
+    );
+    // LIVE but already silent for a second: not a cut link, not agreement either.
+    assert_eq!(
+        judge_witness(seen, at, Some((&w(CoreSays::Live, 1_000), at - 10))),
+        Judged::Missing
+    );
+}
+
+#[test]
+fn no_word_from_the_core_means_no_claim() {
+    let seen = 1_170;
+    assert_eq!(
+        judge_witness(seen, seen + WITNESS_WAIT_MS - 1, None),
+        Judged::Wait
+    );
+    let j = judge_witness(seen, seen + WITNESS_WAIT_MS, None);
+    assert_eq!(j, Judged::Missing);
+    assert_eq!(j.code(), "REHOME_WITNESS_MISSING");
+}
+
+#[test]
+fn agreement_comes_in_time_for_the_two_second_budget() {
+    // Worst case: the site's last sealed message just as it died; the core declares LOST 1 s
+    // after that message plus one 50 ms tick and posts at once; rank 2 waits its hold-off from
+    // the agreement.
+    let died = 0u64;
+    let core_lost = died + CORE_SILENT_MS + 50;
+    let rank2 = core_lost + HOLD_OFF_MS;
+    assert!(rank2 + 200 < REHOME_MS_MAX, "{rank2}");
+    const { assert!(170 + WITNESS_WAIT_MS < REHOME_MS_MAX) };
+}

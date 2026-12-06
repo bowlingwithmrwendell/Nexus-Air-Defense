@@ -252,6 +252,109 @@ impl Sender {
     }
 }
 
+/// RH-5 (#421): publishes sealed envelopes on given subjects (the core's witness statements to
+/// each signed neighbour, `nad.witness.<edge>`), over mTLS, confirmed by the server.
+pub struct Poster {
+    rt: tokio::runtime::Runtime,
+    client: async_nats::Client,
+}
+
+impl Poster {
+    pub fn connect(cfg: &BusConfig) -> Result<Self, UplinkError> {
+        checked(cfg)?;
+        let rt = runtime()?;
+        let client = rt
+            .block_on(nexus_bus::connect(&cfg.url, &cfg.tls))
+            .map_err(|e| UplinkError::Connect(e.to_string()))?;
+        Ok(Self { rt, client })
+    }
+
+    /// Publishes each (subject, envelope) and waits for the server (at most [`SEND_TIMEOUT`]).
+    pub fn post(&mut self, items: Vec<(String, Vec<u8>)>) -> Result<u64, UplinkError> {
+        let client = &self.client;
+        let work = async {
+            let mut n = 0u64;
+            for (subject, env) in items {
+                client
+                    .publish(subject, env.into())
+                    .await
+                    .map_err(|e| UplinkError::Publish(e.to_string()))?;
+                n += 1;
+            }
+            client
+                .flush()
+                .await
+                .map_err(|e| UplinkError::Publish(e.to_string()))?;
+            Ok(n)
+        };
+        self.rt
+            .block_on(async { tokio::time::timeout(SEND_TIMEOUT, work).await })
+            .map_err(|_| UplinkError::Publish("BUS_TIMEOUT: not confirmed in time".into()))?
+    }
+}
+
+/// RH-5 (#421): one subscription (a neighbour's `nad.witness.<edge>`); every message is handed
+/// to `on_msg` (subject, payload) on its own thread until this is dropped.
+pub struct Listener {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Listener {
+    /// Connects and subscribes (confirmed with the server before this returns).
+    pub fn start<F>(cfg: &BusConfig, subject: &str, mut on_msg: F) -> Result<Self, UplinkError>
+    where
+        F: FnMut(String, Vec<u8>) + Send + 'static,
+    {
+        checked(cfg)?;
+        let rt = runtime()?;
+        let (client, mut sub) = rt.block_on(async {
+            let client = nexus_bus::connect(&cfg.url, &cfg.tls)
+                .await
+                .map_err(|e| UplinkError::Connect(e.to_string()))?;
+            let sub = client
+                .subscribe(subject.to_string())
+                .await
+                .map_err(|e| UplinkError::Subscribe(e.to_string()))?;
+            client
+                .flush()
+                .await
+                .map_err(|e| UplinkError::Subscribe(e.to_string()))?;
+            Ok::<_, UplinkError>((client, sub))
+        })?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("witness-listener".into())
+            .spawn(move || {
+                rt.block_on(async {
+                    let _keep = client;
+                    while !stop2.load(Ordering::Relaxed) {
+                        match tokio::time::timeout(Duration::from_millis(50), sub.next()).await {
+                            Ok(Some(m)) => on_msg(m.subject.to_string(), m.payload.to_vec()),
+                            Ok(None) => break,
+                            Err(_) => continue,
+                        }
+                    }
+                });
+            })
+            .map_err(|e| UplinkError::Subscribe(e.to_string()))?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// Counts the core keeps for the intake (no payloads).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct IntakeCounts {

@@ -8,3 +8,6 @@ publish.workspace = true
 
 [dependencies]
 serde_json.workspace = true
+# RH-1 (#394): RH-1's rule for keeping a lost site's track IDs (`carry_ids`). In the repo; no new
+# outside dependency.
+nexus-rehome = { path = "../rehome" }

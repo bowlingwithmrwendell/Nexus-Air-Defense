@@ -8,6 +8,7 @@
 //! Standing rule: strict access by default. Nothing here may cache a credential.
 
 pub mod access;
+pub mod authz;
 pub mod issuer;
 
 /// Maximum lifetime of any access token or control grant (FR-3.2, Principle 4).

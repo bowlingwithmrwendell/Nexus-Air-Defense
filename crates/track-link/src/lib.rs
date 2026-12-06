@@ -234,6 +234,28 @@ pub fn seal_batch(
     batch_id: &str,
     tracks: Vec<Value>,
 ) -> Result<Value, SealError> {
+    seal_batch_with_notes(store, keys, batch_id, tracks, Vec::new())
+}
+
+/// RH-4 (#420): at most this many notes ride in one batch.
+pub const MAX_NOTES: usize = 8;
+
+/// RH-4 (#420): [`seal_batch`] with notes for the core (e.g. a neighbour's re-home note,
+/// `nexus_rehome::Note`). The notes are inside the same HMAC and AES-GCM as the tracks, so only
+/// this edge's keys can put a note in, and the core reads the sender from those keys, never from
+/// the note. With no notes the batch is byte-for-byte the one [`seal_batch`] always made.
+pub fn seal_batch_with_notes(
+    store: &KeyStore,
+    keys: &LinkKeys,
+    batch_id: &str,
+    tracks: Vec<Value>,
+    notes: Vec<Value>,
+) -> Result<Value, SealError> {
+    if notes.len() > MAX_NOTES || notes.iter().any(|n| !n.is_object()) {
+        return Err(SealError::NotOurTrack(format!(
+            "notes: at most {MAX_NOTES}, each an object"
+        )));
+    }
     let mut list = Vec::with_capacity(tracks.len());
     for mut t in tracks {
         match t.get("edge_node_id").and_then(Value::as_str) {
@@ -246,13 +268,17 @@ pub fn seal_batch(
     }
     // The HMAC covers these exact bytes, so they need no canonical form: the core verifies the
     // bytes it received and parses them once.
-    let body = serde_json::to_vec(&json!({
+    let mut batch = json!({
         "batch_schema": BATCH_ENVELOPE,
         "batch_id": batch_id,
         "edge_node_id": keys.edge_id,
         "tracks": list,
-    }))
-    .map_err(|e| SealError::NotOurTrack(format!("batch not serialisable: {e}")))?;
+    });
+    if !notes.is_empty() {
+        batch["notes"] = Value::Array(notes);
+    }
+    let body = serde_json::to_vec(&batch)
+        .map_err(|e| SealError::NotOurTrack(format!("batch not serialisable: {e}")))?;
     let tag = store.hmac_sha384(&keys.hmac, &body)?;
     let mut plain = Vec::with_capacity(tag.len() + body.len());
     plain.extend_from_slice(&tag);
@@ -268,6 +294,138 @@ pub fn seal_batch(
         "key_id": keys.key_id,
         "sealed": B64.encode(sealed),
     }))
+}
+
+/// RH-5 (#421): the core's witness statement to one neighbour, sealed with that neighbour's own
+/// link keys. Its own envelope name goes into the AES-GCM associated data, so a batch the edge
+/// sealed itself can never be read as a witness (and the edge never seals one).
+pub const WITNESS_ENVELOPE: &str = "nad.core-witness.v1";
+/// RH-5: a witness statement older than this is refused (the neighbour needs a current one).
+pub const WITNESS_MAX_AGE_MS: u64 = 2_000;
+/// RH-5: allowed clock skew between the core and an edge for a witness statement.
+pub const WITNESS_MAX_SKEW_MS: u64 = 1_000;
+
+/// RH-5: the subject the core posts `edge_id`'s witness statements on.
+pub fn witness_subject(edge_id: &str) -> String {
+    format!("nad.witness.{edge_id}")
+}
+
+/// RH-5: seals one statement for the neighbour whose `keys` these are. `id` is a UUIDv7 made
+/// by the core (age and replay are checked on it).
+pub fn seal_witness(
+    store: &KeyStore,
+    keys: &LinkKeys,
+    id: &str,
+    statement: Value,
+) -> Result<Value, SealError> {
+    let body = serde_json::to_vec(&json!({"witness_schema": WITNESS_ENVELOPE, "id": id,
+        "to": keys.edge_id, "statement": statement}))
+    .map_err(|e| SealError::NotOurTrack(format!("witness not serialisable: {e}")))?;
+    let tag = store.hmac_sha384(&keys.hmac, &body)?;
+    let mut plain = Vec::with_capacity(tag.len() + body.len());
+    plain.extend_from_slice(&tag);
+    plain.extend_from_slice(&body);
+    let sealed = store.aes_gcm_seal(
+        &keys.aes,
+        &aad_for(WITNESS_ENVELOPE, &keys.edge_id, &keys.key_id),
+        &plain,
+    )?;
+    Ok(
+        json!({"envelope": WITNESS_ENVELOPE, "edge_id": keys.edge_id, "key_id": keys.key_id,
+              "sealed": B64.encode(sealed)}),
+    )
+}
+
+/// RH-5: the statement ids a neighbour has already accepted (replays refused), by time.
+#[derive(Debug, Default)]
+pub struct WitnessSeen {
+    ids: HashSet<String>,
+    by_time: BTreeSet<(u64, String)>,
+}
+
+/// RH-5: opens a witness statement taken off `bus_subject` with this edge's own `keys`. The
+/// checks: the subject is this edge's witness subject, the envelope names this edge and key,
+/// AES-GCM (associated data bound to the witness envelope), HMAC over the exact body, addressed
+/// to this edge, age, skew and replay. Returns the statement (still to be read by the caller).
+pub fn open_witness(
+    store: &KeyStore,
+    keys: &LinkKeys,
+    bus_subject: &str,
+    envelope: &[u8],
+    now_ms: u64,
+    seen: &mut WitnessSeen,
+) -> Result<Value, Refusal> {
+    use Refusal::*;
+    let env: Value = serde_json::from_slice(envelope).map_err(|_| MalformedEnvelope)?;
+    let field = |k: &str| env.get(k).and_then(Value::as_str);
+    if field("envelope") != Some(WITNESS_ENVELOPE) {
+        return Err(MalformedEnvelope);
+    }
+    if bus_subject != witness_subject(&keys.edge_id) || field("edge_id") != Some(&keys.edge_id) {
+        return Err(EdgeMismatch);
+    }
+    if field("key_id") != Some(&keys.key_id) {
+        return Err(UnknownKey);
+    }
+    let sealed = B64
+        .decode(field("sealed").ok_or(MalformedEnvelope)?)
+        .map_err(|_| MalformedEnvelope)?;
+    let plain = store
+        .aes_gcm_open(
+            &keys.aes,
+            &aad_for(WITNESS_ENVELOPE, &keys.edge_id, &keys.key_id),
+            &sealed,
+        )
+        .map_err(|_| BadTag)?
+        .ok_or(BadTag)?;
+    if plain.len() <= BATCH_TAG {
+        return Err(MalformedMessage);
+    }
+    let (tag, body) = plain.split_at(BATCH_TAG);
+    if !store
+        .hmac_sha384_verify(&keys.hmac, body, tag)
+        .map_err(|_| BadSignature)?
+    {
+        return Err(BadSignature);
+    }
+    let mut v: Value = serde_json::from_slice(body).map_err(|_| MalformedMessage)?;
+    if v["witness_schema"].as_str() != Some(WITNESS_ENVELOPE) {
+        return Err(MalformedMessage);
+    }
+    if v["to"].as_str() != Some(&keys.edge_id) {
+        return Err(EdgeMismatch);
+    }
+    let id = v["id"].as_str().ok_or(MalformedMessage)?.to_string();
+    let at = uuid_v7_ms(&id).ok_or(MalformedMessage)?;
+    if at > now_ms.saturating_add(WITNESS_MAX_SKEW_MS) {
+        return Err(FromFuture);
+    }
+    let oldest = now_ms.saturating_sub(WITNESS_MAX_AGE_MS);
+    if at < oldest {
+        return Err(TooOld);
+    }
+    while let Some(first) = seen.by_time.first().cloned() {
+        if first.0 >= oldest {
+            break;
+        }
+        seen.by_time.remove(&first);
+        seen.ids.remove(&first.1);
+    }
+    if !seen.ids.insert(id.clone()) {
+        return Err(Replayed);
+    }
+    seen.by_time.insert((at, id));
+    Ok(v["statement"].take())
+}
+
+/// RH-4 (#420): one batch as the core opened it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Opened {
+    pub tracks: Vec<Value>,
+    /// Notes for the core (none in most batches).
+    pub notes: Vec<Value>,
+    /// The batch's time (from its UUIDv7 `batch_id`), Unix ms.
+    pub batch_ms: u64,
 }
 
 /// Length of the HMAC-SHA-384 tag at the start of a sealed batch.
@@ -454,12 +612,27 @@ impl Receiver {
         now_ms: u64,
         audit: &mut dyn FnMut(Value),
     ) -> Result<Vec<Value>, Refusal> {
+        self.open_batch_with_notes_from(store, bus_subject, envelope, now_ms, audit)
+            .map(|b| b.tracks)
+    }
+
+    /// RH-4 (#420): [`Receiver::open_batch_from`], also returning the batch's notes and its
+    /// time. The notes passed every check the tracks did; what they may change is the caller's
+    /// rule (the core's `nexus_core_state::rehome_notes`).
+    pub fn open_batch_with_notes_from(
+        &mut self,
+        store: &KeyStore,
+        bus_subject: &str,
+        envelope: &[u8],
+        now_ms: u64,
+        audit: &mut dyn FnMut(Value),
+    ) -> Result<Opened, Refusal> {
         let mut claimed = String::from("unknown");
         let result = self.check_batch(store, bus_subject, envelope, now_ms, &mut claimed);
         match &result {
-            Ok(tracks) => {
+            Ok(b) => {
                 self.accepted += 1;
-                self.tracks_accepted += tracks.len() as u64;
+                self.tracks_accepted += b.tracks.len() as u64;
             }
             Err(why) => {
                 *self.refused.entry(*why).or_default() += 1;
@@ -481,7 +654,7 @@ impl Receiver {
         envelope: &[u8],
         now_ms: u64,
         claimed: &mut String,
-    ) -> Result<Vec<Value>, Refusal> {
+    ) -> Result<Opened, Refusal> {
         use Refusal::*;
         let env: Value = serde_json::from_slice(envelope).map_err(|_| MalformedEnvelope)?;
         let field = |k: &str| env.get(k).and_then(Value::as_str);
@@ -530,6 +703,13 @@ impl Receiver {
             .and_then(uuid_v7_ms)
             .ok_or(MalformedMessage)?;
         let tracks = batch["tracks"].as_array().ok_or(MalformedMessage)?;
+        // RH-4: notes are optional; when present, a short list of objects, or the batch is
+        // malformed (refused whole, like a malformed track).
+        match batch.get("notes") {
+            None => {}
+            Some(Value::Array(n)) if n.len() <= MAX_NOTES && n.iter().all(Value::is_object) => {}
+            Some(_) => return Err(MalformedMessage),
+        }
         let mut events = Vec::with_capacity(tracks.len());
         for t in tracks {
             events.push(well_formed_in_batch(t).ok_or(MalformedMessage)?);
@@ -569,8 +749,16 @@ impl Receiver {
             seen.ids.insert(id.clone());
             seen.by_time.insert((ms, id));
         }
+        let notes = match batch.get_mut("notes").map(Value::take) {
+            Some(Value::Array(n)) => n,
+            _ => Vec::new(),
+        };
         match batch["tracks"].take() {
-            Value::Array(list) => Ok(list),
+            Value::Array(tracks) => Ok(Opened {
+                tracks,
+                notes,
+                batch_ms,
+            }),
             _ => Err(MalformedMessage),
         }
     }

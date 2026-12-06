@@ -732,3 +732,589 @@ fn both_edges_of_a_site_lost_the_core_declares_no_coverage_within_1_s() {
         k.destroy(&st.lock().unwrap()).unwrap();
     }
 }
+
+/// RH-4 (#420, TC-G-10 both paths): the neighbour edge itself tells the core. The real
+/// `nexus-edge` (harness build: RH-1 and RH-2 run there today) watches a site whose two hosts
+/// this test plays (signed beacons from the key store, and sealed presence to the core). When the
+/// site goes quiet, the edge decides (RH-1 / RH-2), seals its note into a batch with its own link
+/// keys and publishes it over the real mTLS bus. The core side is the real intake with the
+/// core's own rule and note desk, as the shipped core runs them.
+#[cfg(feature = "harness")]
+mod rh4 {
+    use super::*;
+    use nexus_core_state::coverage::{
+        parse_sites, Change, Coverage, CoverageRule, DECLARE_WITHIN_MS,
+    };
+    use nexus_core_state::rehome_notes::{NoteDesk, SignedNeighbours};
+    use nexus_keystore::SecretKey;
+    use nexus_standby::{Heartbeat, Mac};
+    use nexus_uplink::Sender;
+    use std::io::Write;
+
+    /// The harness edge's own node id in its mode file (`link::EDGE_NODE_ID`).
+    const HARNESS_EDGE: &str = "EDGE-US-SW-04";
+
+    struct StoreMac {
+        st: Arc<Mutex<KeyStore>>,
+        key: SecretKey,
+    }
+
+    impl Mac for StoreMac {
+        fn tag(&self, m: &[u8]) -> Result<Vec<u8>, String> {
+            self.st
+                .lock()
+                .unwrap()
+                .hmac_sha384(&self.key, m)
+                .map_err(|e| e.to_string())
+        }
+        fn check(&self, m: &[u8], t: &[u8]) -> Result<bool, String> {
+            self.st
+                .lock()
+                .unwrap()
+                .hmac_sha384_verify(&self.key, m, t)
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    /// The harness edge, driven over its control channel (F-5).
+    struct Harness {
+        child: Child,
+        stdin: std::process::ChildStdin,
+        out: BufReader<ChildStdout>,
+        id: u64,
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Harness {
+        fn start(dir: &Path) -> Harness {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_nexus-edge"))
+                .arg("--harness")
+                .env(
+                    "NAD_MODE_CONFIG",
+                    mode_file(dir, HARNESS_EDGE, "OPERATIONAL"),
+                )
+                .env(
+                    "NAD_MODE_KEY",
+                    hex(&mode_key().verifying_key().to_sec1_bytes()),
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take().unwrap();
+            let out = BufReader::new(child.stdout.take().unwrap());
+            let mut h = Harness {
+                child,
+                stdin,
+                out,
+                id: 0,
+            };
+            h.call("hello", json!({})).unwrap();
+            h
+        }
+
+        fn call(&mut self, op: &str, args: Value) -> Result<Value, String> {
+            self.id += 1;
+            let mut req = args;
+            req["id"] = json!(self.id);
+            req["op"] = json!(op);
+            writeln!(self.stdin, "{req}").unwrap();
+            self.stdin.flush().unwrap();
+            let mut l = String::new();
+            self.out.read_line(&mut l).unwrap();
+            let r: Value = serde_json::from_str(&l).unwrap_or_else(|_| panic!("{op}: {l:?}"));
+            if r["ok"] == true {
+                Ok(r["result"].clone())
+            } else {
+                Err(r.to_string())
+            }
+        }
+    }
+
+    /// One run: the site holds `site_tracks` (its beacons say so); the neighbour holds none and
+    /// is rated 750. Returns the core's coverage changes for SW-04, its note lines, the edge's
+    /// events, and when the site went quiet (Unix ms).
+    /// SW-04's coverage changes, the core's note lines, the edge's events, when the site went
+    /// quiet (Unix ms).
+    /// …and (RH-5) the edge's own clock when the site went quiet.
+    type Outcome = (Vec<Change>, Vec<Value>, Vec<Value>, u64, u64);
+
+    /// RH-5 (#421): what happens to the site and to the core's witness statements.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Case {
+        /// The site dies; the core posts its statements, as the shipped core does.
+        Lost,
+        /// Only the site's link to the neighbour is cut: no beacons reach it, but the site's
+        /// sealed presence still reaches the core.
+        CutLink,
+        /// The site dies, but nothing from the core reaches the neighbour.
+        CoreSilent,
+        /// The site dies; the core is silent, and a forger who does not hold the neighbour's
+        /// link keys posts "LOST" on its witness subject.
+        Forged,
+    }
+
+    fn run_case(site_tracks: usize, case: Case) -> Option<Outcome> {
+        let (_l, bin) = ready()?;
+        let bus = Bus::new(&bin);
+        let st = store();
+        let (n1, kn) = (edge(41), format!("k{}", now_ms() % 1_000_000));
+        let (a, ka) = (edge(42), format!("k{}", now_ms() % 1_000_000 + 1));
+        let b = edge(43);
+        let label = format!("nad-site-rh4-{}-{}-nbr-hmac", std::process::id(), now_ms());
+        let (keys_n, keys_a, beacon_key) = {
+            let g = st.lock().unwrap();
+            (
+                LinkKeys::generate_in(&g, Mode::Operational, &n1, &kn).unwrap(),
+                LinkKeys::generate_in(&g, Mode::Operational, &a, &ka).unwrap(),
+                g.generate_secret_key(&label, SecretKind::Hmac).unwrap(),
+            )
+        };
+        let mac = StoreMac {
+            st: st.clone(),
+            key: beacon_key,
+        };
+        // The site's signed configuration: SW-04 = a + b, neighbour n1 (RH-1's form).
+        let radar = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let adsb = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sensor = |sic: u8, kind: &str, s: &UdpSocket| {
+            json!({"sac": 0, "sic": sic, "kind": kind, "name": format!("{kind}-a"),
+                   "lat": SITE.0, "lon": SITE.1, "source": s.local_addr().unwrap().to_string()})
+        };
+        let text = json!({"site_id": "SW-04", "hosts": [a, b], "neighbours": [n1],
+            "sensors": [sensor(1, "radar", &radar), sensor(2, "adsb", &adsb)],
+            "set_by": "ops.test", "issued_utc": "2026-12-03T10:00:00Z"})
+        .to_string();
+        let sig: Signature = mode_key().sign(text.as_bytes());
+        let config = write(
+            &bus.dir,
+            "site-SW-04.json",
+            &json!({"config": text, "signature": hex(sig.to_der().as_bytes())}).to_string(),
+        );
+        let route = bus.dir.join("route-SW-04");
+
+        // The core side: the intake trusting the site's edge and the neighbour, the core's rule
+        // and its desk with the list verified exactly as the shipped core does.
+        let mut receiver = Receiver::default();
+        receiver.trust(keys_n.clone());
+        receiver.trust(keys_a.clone());
+        let intake = Intake::start(
+            &bus.cfg("core"),
+            st.clone(),
+            receiver,
+            2,
+            |_| {},
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        let signed = nexus_rehome::load(
+            Some(config.to_str().unwrap()),
+            Some(&hex(&mode_key().verifying_key().to_sec1_bytes())),
+            "SW-04",
+        )
+        .unwrap();
+        let mut nb = SignedNeighbours::default();
+        nb.insert("SW-04", signed.neighbours.clone());
+        let mut desk = NoteDesk::new(nb);
+        let mut rule = CoverageRule::new(
+            parse_sites(&format!("SW-04={a}+{b}; SW-07={n1}")).unwrap(),
+            now_ms(),
+        )
+        .unwrap();
+
+        // The neighbour edge: watching SW-04, and told where the core is.
+        let mut h = Harness::start(&bus.dir);
+        let core = bus.cfg("edge");
+        let w = h
+            .call(
+                "rehome_watch",
+                json!({"node": n1, "site": "SW-04", "config": config, "route_file": route,
+                       "key_label": label,
+                       "core": {"bus_url": core.url, "bus_ca": core.tls.ca,
+                                "bus_cert": core.tls.cert, "bus_key": core.tls.key,
+                                "key_id": kn}}),
+            )
+            .unwrap();
+        let beacon_to = format!("127.0.0.1:{}", w["beacon_port"]);
+        let beacon_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut sa = Sender::connect(&bus.cfg("edge"), &a).unwrap();
+        let mut sn = Sender::connect(&bus.cfg("edge"), &n1).unwrap();
+        // RH-5: the core's witness statements, sealed with the neighbour's own link keys and
+        // posted as the shipped core posts them; or a forger's, under keys it made itself.
+        let mut poster = nexus_uplink::Poster::connect(&bus.cfg("core")).unwrap();
+        let mut post = nexus_core_state::rehome_notes::WitnessPost::default();
+        let forger = (case == Case::Forged).then(|| {
+            let g = st.lock().unwrap();
+            LinkKeys::generate_in(&g, Mode::Operational, &n1, &format!("{kn}-forged")).unwrap()
+        });
+        let mut edge_quiet: Option<u64> = None;
+
+        let (mut changes, mut lines) = (Vec::new(), Vec::new());
+        let started = Instant::now();
+        let mut seq = 0u64;
+        let mut quiet_at: Option<u64> = None;
+        let mut core_tick = |rule: &mut CoverageRule, desk: &mut NoteDesk| {
+            let now = now_ms();
+            for (e, at) in intake.last_seen() {
+                changes.extend(rule.seen(&e, at));
+            }
+            for n in intake.take_notes() {
+                let j = desk.receive(rule, &n.edge, &n.note, n.batch_ms, now);
+                changes.extend(j.changes);
+                lines.extend(j.lines);
+            }
+            changes.extend(rule.tick(now));
+            let j = desk.tick(rule, now);
+            changes.extend(j.changes);
+            lines.extend(j.lines);
+            let keys = match case {
+                Case::Lost | Case::CutLink => Some(&keys_n),
+                Case::CoreSilent => None,
+                Case::Forged => forger.as_ref(),
+            };
+            let due = post.due(desk, rule, now);
+            if let Some(keys) = keys {
+                let g = st.lock().unwrap();
+                let items: Vec<(String, Vec<u8>)> = due
+                    .into_iter()
+                    .filter(|o| o.neighbour == n1)
+                    .map(|o| {
+                        let mut stmt = o.statement;
+                        if case == Case::Forged {
+                            stmt["state"] = json!("LOST");
+                        }
+                        let env = nexus_track_link::seal_witness(&g, keys, &o.id, stmt).unwrap();
+                        (
+                            nexus_track_link::witness_subject(&n1),
+                            env.to_string().into_bytes(),
+                        )
+                    })
+                    .collect();
+                drop(g);
+                if !items.is_empty() {
+                    poster.post(items).unwrap();
+                }
+            }
+        };
+        // 2 s alive: both hosts beacon every 50 ms (serving, with the site's track count), the
+        // primary's sealed presence every 250 ms; the neighbour's own presence too. Then quiet.
+        while started.elapsed() < Duration::from_millis(5_500) {
+            let alive = started.elapsed() < Duration::from_millis(2_000);
+            if alive {
+                seq += 1;
+                for host in [&a, &b] {
+                    let hb = Heartbeat {
+                        node: host.clone(),
+                        seq,
+                        sent_ms: started.elapsed().as_millis() as u64,
+                        attestation_ok: true,
+                        rep_seq: nexus_rehome::beacon_tracks(site_tracks),
+                    };
+                    beacon_sock
+                        .send_to(&hb.encode(&mac).unwrap(), &beacon_to)
+                        .unwrap();
+                }
+            } else if quiet_at.is_none() {
+                quiet_at = Some(now_ms());
+                edge_quiet = h.call("now", json!({})).unwrap()["now_ms"].as_u64();
+            }
+            // The site's sealed presence to the core: while alive, and (RH-5) still, when only
+            // its link to the neighbour is cut.
+            if (alive || case == Case::CutLink) && seq.is_multiple_of(5) {
+                let g = st.lock().unwrap();
+                let p = nexus_track_link::seal_batch(&g, &keys_a, &uuid(seq), Vec::new()).unwrap();
+                drop(g);
+                sa.replay([p.to_string().into_bytes()]).unwrap();
+            }
+            if seq.is_multiple_of(5) {
+                let g = st.lock().unwrap();
+                let p =
+                    nexus_track_link::seal_batch(&g, &keys_n, &uuid(seq + 1_000_000), Vec::new())
+                        .unwrap();
+                drop(g);
+                let _ = sn.replay([p.to_string().into_bytes()]);
+            }
+            core_tick(&mut rule, &mut desk);
+            std::thread::sleep(Duration::from_millis(50));
+            if !alive {
+                seq += 1;
+            }
+        }
+        let events = h.call("events", json!({})).unwrap()["events"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        drop(h);
+        drop(intake);
+        {
+            let g = st.lock().unwrap();
+            g.destroy_secret(mac.key.clone()).unwrap();
+        }
+        keys_n.destroy(&st.lock().unwrap()).unwrap();
+        keys_a.destroy(&st.lock().unwrap()).unwrap();
+        if let Some(f) = forger {
+            f.destroy(&st.lock().unwrap()).unwrap();
+        }
+        let sw04: Vec<Change> = changes
+            .into_iter()
+            .filter(|c| c.sector == "SW-04")
+            .collect();
+        Some((sw04, lines, events, quiet_at.unwrap(), edge_quiet.unwrap()))
+    }
+
+    fn uuid(n: u64) -> String {
+        let h = format!("{:012x}", now_ms());
+        format!(
+            "{}-{}-7{:03x}-8{:03x}-{:012x}",
+            &h[0..8],
+            &h[8..12],
+            n & 0xfff,
+            (n >> 12) & 0xfff,
+            n
+        )
+    }
+
+    fn kinds(events: &[Value]) -> Vec<&str> {
+        events.iter().filter_map(|e| e["kind"].as_str()).collect()
+    }
+
+    #[test]
+    fn the_neighbour_that_takes_the_sensors_tells_the_core_and_the_sector_shows_rehomed() {
+        let Some((ch, lines, events, quiet, _)) = run_case(8, Case::Lost) else {
+            return;
+        };
+        let k = kinds(&events);
+        assert!(k.contains(&"sensors_rehomed"), "{k:?}");
+        let sent = events
+            .iter()
+            .find(|e| e["kind"] == "rehome_note_sent")
+            .unwrap_or_else(|| panic!("no note sent: {events:?}"));
+        assert_eq!(sent["note"], "sensors_rehomed");
+        let to: Vec<Coverage> = ch.iter().map(|c| c.to).collect();
+        assert_eq!(
+            to,
+            vec![Coverage::Lost, Coverage::Rehomed],
+            "{ch:?} {lines:?}"
+        );
+        // RH-5: the neighbour claims only once the core holds the site LOST, so REHOMED comes
+        // just after the loss, and before CORE-6's NO COVERAGE deadline.
+        assert!(
+            ch[1].at_ms - ch[0].at_ms < DECLARE_WITHIN_MS - 100,
+            "REHOMED before the deadline: {ch:?}"
+        );
+        assert!(ch[1].neighbour.is_some(), "{ch:?}");
+        let acc: Vec<&Value> = lines
+            .iter()
+            .filter(|l| l["kind"] == "rehome_note_accepted")
+            .collect();
+        assert_eq!(acc.len(), 1, "{lines:?}");
+        eprintln!(
+            "RH-4 edge->core rehome: note sent {} ms after the edge saw the loss ({} tries); \
+             core: site_lost {} ms after the site went quiet, REHOMED {} ms after that, note \
+             held {} ms",
+            sent["ms"],
+            sent["attempts"],
+            ch[0].at_ms - quiet,
+            ch[1].at_ms - ch[0].at_ms,
+            acc[0]["held_ms"]
+        );
+    }
+
+    #[test]
+    fn the_neighbour_with_no_room_tells_the_core_and_no_coverage_comes_at_the_loss() {
+        // 751 incoming tracks on a neighbour rated 750: it declines; it is the only signed
+        // neighbour, so it is the one to say nobody has room.
+        let Some((ch, lines, events, quiet, _)) = run_case(751, Case::Lost) else {
+            return;
+        };
+        let k = kinds(&events);
+        assert!(k.contains(&"rehome_no_neighbour_room"), "{k:?}");
+        assert!(!k.contains(&"sensors_rehomed"), "{k:?}");
+        let sent = events
+            .iter()
+            .find(|e| e["kind"] == "rehome_note_sent")
+            .unwrap_or_else(|| panic!("no note sent: {events:?}"));
+        assert_eq!(sent["note"], "rehome_no_neighbour_room");
+        let to: Vec<Coverage> = ch.iter().map(|c| c.to).collect();
+        assert_eq!(
+            to,
+            vec![Coverage::Lost, Coverage::NoCoverage],
+            "{ch:?} {lines:?}"
+        );
+        // RH-5: the note comes once the core holds the site LOST; NO COVERAGE then comes at
+        // once, well before CORE-6's own deadline.
+        assert!(
+            ch[1].at_ms - ch[0].at_ms < DECLARE_WITHIN_MS / 2,
+            "NO COVERAGE soon after the loss: {ch:?}"
+        );
+        eprintln!(
+            "RH-4 edge->core no room: note sent {} ms after the edge decided ({} tries); core: \
+             site_lost {} ms after the site went quiet, NO COVERAGE {} ms after that",
+            sent["ms"],
+            sent["attempts"],
+            ch[0].at_ms - quiet,
+            ch[1].at_ms - ch[0].at_ms
+        );
+    }
+
+    fn first<'a>(events: &'a [Value], kind: &str) -> Option<&'a Value> {
+        events.iter().find(|e| e["kind"] == kind)
+    }
+
+    fn rehome_audits(events: &[Value]) -> Vec<&Value> {
+        events
+            .iter()
+            .filter(|e| e["kind"] == "audit" && e["payload"]["action"] == "EDGE_SENSORS_REHOME")
+            .map(|e| &e["payload"])
+            .collect()
+    }
+
+    /// RH-5 (#421): both witnesses agree (the beacons stop and the core declares the site LOST):
+    /// the neighbour claims, within RH-1's 2 s, and logs both witnesses with the decision.
+    #[test]
+    fn rh5_the_neighbour_claims_when_the_core_agrees_and_within_2_s() {
+        let Some((ch, lines, events, _, edge_quiet)) = run_case(8, Case::Lost) else {
+            return;
+        };
+        let w = first(&events, "rehome_witnesses").expect("witnesses logged");
+        assert_eq!(w["verdict"], "WITNESSES_AGREE", "{w}");
+        assert_eq!(w["core"]["says"], "LOST", "{w}");
+        assert!(w["core"]["silent_ms"].as_u64().unwrap() >= 1_000, "{w}");
+        assert_eq!(w["beacons"]["says"], "LOST");
+        let moved = first(&events, "sensors_rehomed").expect("re-homed");
+        assert_eq!(moved["witnesses"]["verdict"], "WITNESSES_AGREE");
+        let took = moved["t_ms"].as_u64().unwrap() - edge_quiet;
+        assert!(
+            took <= 2_000,
+            "re-homed {took} ms after the site went quiet"
+        );
+        let waited = w["waited_ms"].as_u64().unwrap();
+        let allow = rehome_audits(&events)
+            .into_iter()
+            .find(|a| a["decision"] == "ALLOW")
+            .expect("ALLOW audit");
+        assert!(
+            allow["automated_response_taken"]
+                .as_str()
+                .unwrap()
+                .contains("WITNESSES_AGREE"),
+            "{allow}"
+        );
+        let to: Vec<Coverage> = ch.iter().map(|c| c.to).collect();
+        assert_eq!(
+            to,
+            vec![Coverage::Lost, Coverage::Rehomed],
+            "{ch:?} {lines:?}"
+        );
+        eprintln!(
+            "RH-5 both witnesses: the neighbour waited {waited} ms for the core after it saw the \
+             loss; sensors re-homed {took} ms after the site went quiet"
+        );
+    }
+
+    /// RH-5: only the site's link to the neighbour is cut; the core still hears the site. No
+    /// re-home, audited, with an advisory naming the cut link. The core never sees a loss.
+    #[test]
+    fn rh5_a_cut_link_to_a_healthy_site_is_no_re_home() {
+        let Some((ch, _lines, events, _, _)) = run_case(8, Case::CutLink) else {
+            return;
+        };
+        assert!(
+            first(&events, "sensors_rehomed").is_none(),
+            "{:?}",
+            kinds(&events)
+        );
+        assert!(
+            first(&events, "site_edges_lost").is_some(),
+            "the beacons did stop"
+        );
+        let not = first(&events, "rehome_not_taken").expect("not taken");
+        assert_eq!(not["reason"], "REHOME_WITNESS_SITE_LIVE");
+        let w = first(&events, "rehome_witnesses").unwrap();
+        assert_eq!(w["core"]["says"], "LIVE", "{w}");
+        assert!(w["core"]["silent_ms"].as_u64().unwrap() < 1_000, "{w}");
+        let adv = events
+            .iter()
+            .find(|e| e["kind"] == "alert" && e["code"] == "REHOME_WITNESS_SITE_LIVE")
+            .expect("advisory");
+        assert_eq!(adv["level"], "ADVISORY");
+        let msg = adv["message"].as_str().unwrap();
+        assert!(
+            msg.contains("SW-04") && msg.contains("appears cut"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(w["node"].as_str().unwrap()),
+            "names the neighbour: {msg}"
+        );
+        let deny: Vec<&Value> = rehome_audits(&events)
+            .into_iter()
+            .filter(|a| a["decision"] == "DENY")
+            .collect();
+        assert!(
+            deny.iter().any(|a| a["threat_indicators"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("REHOME_WITNESS_SITE_LIVE"))),
+            "{deny:?}"
+        );
+        assert!(ch.is_empty(), "the core never lost the site: {ch:?}");
+        assert!(first(&events, "rehome_note_sent").is_none());
+    }
+
+    /// RH-5 (refinement, recommended): the core unreachable from the neighbour. Stay safe: no
+    /// claim; the core's own deadline gives NO COVERAGE.
+    #[test]
+    fn rh5_no_word_from_the_core_is_no_claim_and_the_core_gives_no_coverage() {
+        let Some((ch, _lines, events, _, _)) = run_case(8, Case::CoreSilent) else {
+            return;
+        };
+        assert!(
+            first(&events, "sensors_rehomed").is_none(),
+            "{:?}",
+            kinds(&events)
+        );
+        let not = first(&events, "rehome_not_taken").expect("not taken");
+        assert_eq!(not["reason"], "REHOME_WITNESS_MISSING");
+        assert_eq!(
+            first(&events, "rehome_witnesses").unwrap()["core"],
+            json!(null)
+        );
+        assert!(events.iter().any(|e| e["kind"] == "alert"
+            && e["level"] == "CAUTION"
+            && e["code"] == "REHOME_WITNESS_MISSING"));
+        let to: Vec<Coverage> = ch.iter().map(|c| c.to).collect();
+        assert_eq!(to, vec![Coverage::Lost, Coverage::NoCoverage], "{ch:?}");
+        assert!(ch[1].at_ms - ch[0].at_ms <= DECLARE_WITHIN_MS);
+    }
+
+    /// RH-5: a "LOST" witness sealed by anyone without the neighbour's own link keys is refused
+    /// and changes nothing: no claim.
+    #[test]
+    fn rh5_a_forged_witness_is_refused_and_no_claim_is_made() {
+        let Some((ch, _lines, events, _, _)) = run_case(8, Case::Forged) else {
+            return;
+        };
+        let refused = first(&events, "rehome_witness_refused").expect("forgery refused");
+        assert_eq!(refused["reason"], "UNKNOWN_KEY", "{refused}");
+        assert!(
+            first(&events, "sensors_rehomed").is_none(),
+            "{:?}",
+            kinds(&events)
+        );
+        assert_eq!(
+            first(&events, "rehome_not_taken").unwrap()["reason"],
+            "REHOME_WITNESS_MISSING"
+        );
+        let to: Vec<Coverage> = ch.iter().map(|c| c.to).collect();
+        assert_eq!(to, vec![Coverage::Lost, Coverage::NoCoverage], "{ch:?}");
+    }
+}

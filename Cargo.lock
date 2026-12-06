@@ -936,6 +936,7 @@ dependencies = [
  "nexus-keystore",
  "nexus-node-health",
  "nexus-node-mode",
+ "nexus-rehome",
  "nexus-schemas",
  "nexus-security",
  "nexus-system-picture",
@@ -954,6 +955,7 @@ dependencies = [
  "futures-util",
  "nexus-bus",
  "nexus-model-governance",
+ "nexus-rehome",
  "nexus-security",
  "nexus-test-net",
  "nexus-test-pki",
@@ -1220,6 +1222,7 @@ dependencies = [
 name = "nexus-system-picture"
 version = "0.1.0"
 dependencies = [
+ "nexus-rehome",
  "serde_json",
 ]
 

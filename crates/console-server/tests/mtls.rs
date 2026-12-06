@@ -7,6 +7,7 @@
 //! | No login or token kept between sessions | `the_page_says_store_nothing_and_clears_the_site` (+ console/test for the code) |
 //! | C-5: sign-in is the card's; the session stays on the node, never in the browser | `signing_in_over_mtls_is_the_cards_and_leaves_nothing_in_the_browser` |
 //! | C-7: the failover controls get the name and role from the card, never the request | `failover_controls_take_name_and_role_from_the_card` |
+//! | C-6: a co-sign step gets the card's name AND its certificate from the handshake | `co_sign_steps_take_the_card_from_the_handshake` |
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -82,6 +83,41 @@ impl nexus_console_server::FailoverControl for TestCore {
     }
 }
 
+/// C-6: stands in for the node's co-sign desk: says which test card's certificate it was given.
+struct TestDesk {
+    operator: Vec<u8>,
+    supervisor: Vec<u8>,
+}
+impl TestDesk {
+    fn which(&self, cert: &[u8]) -> &'static str {
+        if cert == self.operator.as_slice() {
+            "CERT_IS_OPERATOR"
+        } else if cert == self.supervisor.as_slice() {
+            "CERT_IS_SUPERVISOR"
+        } else {
+            "CERT_UNKNOWN"
+        }
+    }
+}
+impl nexus_console_server::CoSignDesk for TestDesk {
+    fn state(&self, _: &str, cert: &[u8]) -> Option<nexus_console_server::CoSignState> {
+        Some(nexus_console_server::CoSignState {
+            step: "NONE".into(),
+            operator: None,
+            supervisor: None,
+            step_expires_in_s: None,
+            may: "NONE".into(),
+            last: Some("REFUSED".into()),
+            last_reason: Some(self.which(cert).into()),
+            last_operator: None,
+            last_supervisor: None,
+        })
+    }
+    fn step(&self, _: nexus_console_server::CoSignStep, _: &str, cert: &[u8]) -> (bool, String) {
+        (true, self.which(cert).into())
+    }
+}
+
 struct Console {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -140,7 +176,11 @@ fn start_site(pki: TestPki, crl: Option<String>, files_from: Option<&std::path::
             .unwrap()
             .with_feed(Arc::new(TestFeed))
             .with_signin(Arc::new(TestNode::default()))
-            .with_failover(Arc::new(TestCore)),
+            .with_failover(Arc::new(TestCore))
+            .with_cosign(Arc::new(TestDesk {
+                operator: pki.operator.cert_der.clone(),
+                supervisor: pki.supervisor.cert_der.clone(),
+            })),
     );
     let s = stop.clone();
     std::thread::spawn(move || serve(listener, config, site, s));
@@ -448,6 +488,46 @@ fn signing_in_over_mtls_is_the_cards_and_leaves_nothing_in_the_browser() {
     // No card, or a refused card: no session state and no sign-in at all.
     assert!(get(&c, None, "/session").is_err());
     assert!(send(&c, Some(&c.pki.revoked), signin).is_err());
+}
+
+#[test]
+fn co_sign_steps_take_the_card_from_the_handshake() {
+    let c = start();
+    let step = |card: &TestCert, path: &str, extra: &str| {
+        send(
+            &c,
+            Some(card),
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-Nexus-Ack: 1\r\n{extra}Connection: close\r\n\r\n"
+            ),
+        )
+        .unwrap()
+    };
+    let r = step(&c.pki.operator, "/cosign/request", "");
+    assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+    assert!(r.contains(r#""reason":"CERT_IS_OPERATOR""#), "{r}");
+    assert!(r.contains(r#""card":"Test Operator 01""#), "{r}");
+    let r = step(&c.pki.supervisor, "/cosign/approve", "");
+    assert!(r.contains(r#""reason":"CERT_IS_SUPERVISOR""#), "{r}");
+    // The operator's card, claiming the supervisor in the request, is still the operator's.
+    let r = step(
+        &c.pki.operator,
+        "/cosign/approve",
+        "X-Principal: Test Supervisor 01\r\nX-Card-Cert: supervisor\r\n",
+    );
+    assert!(r.contains(r#""reason":"CERT_IS_OPERATOR""#), "{r}");
+    // The session poll carries the co-sign for the card in the handshake.
+    let r = get(&c, Some(&c.pki.supervisor), "/session").unwrap();
+    assert!(r.contains(r#""last_reason":"CERT_IS_SUPERVISOR""#), "{r}");
+    assert!(r.contains("Cache-Control: no-store\r\n"));
+    assert!(!r.to_ascii_lowercase().contains("set-cookie"), "{r}");
+    // A refused card takes no step at all.
+    assert!(send(
+        &c,
+        Some(&c.pki.revoked),
+        "POST /cosign/request HTTP/1.1\r\nHost: localhost\r\nX-Nexus-Ack: 1\r\n\r\n"
+    )
+    .is_err());
 }
 
 #[test]

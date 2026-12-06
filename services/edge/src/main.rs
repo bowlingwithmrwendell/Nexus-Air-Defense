@@ -60,6 +60,14 @@ mod clock;
 #[cfg(feature = "harness")]
 mod rehome;
 
+/// HZ-5: a failed key store makes this host untrusted (latched; no fallback key).
+#[cfg(feature = "harness")]
+mod trust;
+
+/// #457: heartbeat datagrams with the kernel's arrival time (SO_TIMESTAMPNS).
+#[cfg(feature = "harness")]
+mod hb_rx;
+
 /// N-7: the edge clock. Both hosts of a pair count from one origin (NAD_CLOCK_ORIGIN_UNIX_MS,
 /// set by whoever starts the second host) so their events and heartbeat times compare.
 #[cfg(feature = "harness")]
@@ -101,6 +109,18 @@ fn run_harness() -> ExitCode {
         Ok(c) => link::set_mode(&mut shared.lock().unwrap(), &c),
         Err(e) => {
             eprintln!("nexus-edge: refused to start: {e} ({})", e.code());
+            return ExitCode::FAILURE;
+        }
+    }
+    // HZ-3: the insider thresholds. Q5 unless the node's signed configuration tunes them
+    // (change control); a configuration that is named but does not verify stops the node.
+    match link::insider_thresholds(
+        std::env::var("NAD_INSIDER_CONFIG").ok().as_deref(),
+        std::env::var("NAD_MODE_KEY").ok().as_deref(),
+    ) {
+        Ok(t) => link::set_insider(&mut shared.lock().unwrap(), t),
+        Err(e) => {
+            eprintln!("nexus-edge: refused to start: {e}");
             return ExitCode::FAILURE;
         }
     }
@@ -232,20 +252,22 @@ mod buffer {
 
     impl Sealer for StoreSealer {
         fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+            crate::trust::node().check()?; // HZ-5: nothing sealed once untrusted
             let g = self
                 .store
                 .lock()
                 .map_err(|_| "key store lock poisoned".to_string())?;
             g.0.aes_gcm_seal(&self.key, aad, plaintext)
-                .map_err(|e| e.to_string())
+                .map_err(|e| crate::trust::node().failed("buffer sealing", &e))
         }
         fn open(&self, aad: &[u8], sealed: &[u8]) -> Result<Option<Vec<u8>>, String> {
+            crate::trust::node().check()?;
             let g = self
                 .store
                 .lock()
                 .map_err(|_| "key store lock poisoned".to_string())?;
             g.0.aes_gcm_open(&self.key, aad, sealed)
-                .map_err(|e| e.to_string())
+                .map_err(|e| crate::trust::node().failed("buffer opening", &e))
         }
     }
 
@@ -476,10 +498,15 @@ mod buffer {
                 let mut events = Vec::new();
                 let (mut stored, mut failed, mut error) = (0u64, 0u64, None);
                 for tel in tracks {
-                    let sealed = {
+                    let sealed = crate::trust::node().check().and_then(|()| {
                         let g = store.lock().unwrap();
-                        nexus_track_link::seal(&g.0, &g.1, tel)
-                    };
+                        nexus_track_link::seal(&g.0, &g.1, tel).map_err(|e| match e {
+                            nexus_track_link::SealError::KeyStore(k) => {
+                                crate::trust::node().failed("track sealing", &k)
+                            }
+                            e => e.to_string(),
+                        })
+                    });
                     let result = match sealed {
                         Ok(env) => ring
                             .lock()
@@ -526,6 +553,12 @@ mod buffer {
                     }
                 }
                 push(&shared, events);
+                // HZ-5: a key store failure while sealing makes this host untrusted; say so once.
+                crate::trust::node().announce(
+                    &shared,
+                    link::NODE_ID,
+                    "no track message is sealed or buffered",
+                );
             }
             status.lock().unwrap().running = false;
         });
@@ -573,6 +606,25 @@ mod console {
         }
     }
 
+    /// C-6: the isolated co-sign from the console. The edge checks both cards, has them sign
+    /// through the console's card reader, decides with A-5a and audits every step. Not on the
+    /// display path (A-4).
+    struct EdgeCoSign(Arc<Mutex<crate::link::Shared>>);
+
+    impl nexus_console_server::CoSignDesk for EdgeCoSign {
+        fn state(&self, principal: &str, cert: &[u8]) -> Option<nexus_console_server::CoSignState> {
+            crate::link::console_cosign_state(&self.0.lock().unwrap(), principal, cert)
+        }
+        fn step(
+            &self,
+            step: nexus_console_server::CoSignStep,
+            principal: &str,
+            cert: &[u8],
+        ) -> (bool, String) {
+            crate::link::console_cosign_step(&mut self.0.lock().unwrap(), step, principal, cert)
+        }
+    }
+
     fn read(name: &str) -> Result<Vec<u8>, String> {
         let path = std::env::var(name).map_err(|_| format!("{name} is not set"))?;
         std::fs::read(&path).map_err(|e| format!("{name} ({path}): {e}"))
@@ -598,7 +650,14 @@ mod console {
             .map_err(|e| e.to_string())?
             .with_feed(Arc::new(DisplayFeed(feed)))
             .with_signin(Arc::new(EdgeSignIn(shared.clone())))
-            .with_acks(Arc::new(EdgeAcks(shared)));
+            .with_cosign(Arc::new(EdgeCoSign(shared.clone())))
+            .with_acks(Arc::new(EdgeAcks(shared.clone())));
+        // C-6: the console's card reader. Harness builds: a stand-in holding the run's throwaway
+        // test cards (E-1). Without it every card step is refused (CARD_DID_NOT_SIGN).
+        if let Ok(dir) = std::env::var("NAD_CONSOLE_CARD_READER") {
+            let reader = crate::link::TestCardReader::load(std::path::Path::new(&dir))?;
+            shared.lock().unwrap().card_reader = Some(reader);
+        }
         let listener =
             std::net::TcpListener::bind(&addr).map_err(|e| format!("console on {addr}: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -663,6 +722,7 @@ impl nexus_harness_control::Service for Svc {
             "tracking",
             "track_link",
             "console",
+            "console_cosign",
             "aero_reference",
             "health_report",
             "track_buffer",
@@ -674,7 +734,8 @@ impl nexus_harness_control::Service for Svc {
             "node_mode",
             "clock_watch",
             "rehome",
-            "rehome_return",
+            "keystore_trust",
+            "insider_watch",
         ]
     }
     fn handle(
@@ -723,6 +784,10 @@ impl nexus_harness_control::Service for Svc {
                 return Some(Err("through is required".into()));
             };
             return Some(buffer::replay_ack(&self.shared, &self.buffer, through));
+        }
+        // HZ-5: whether this host still trusts its key store, and why not.
+        if op == "trust_status" {
+            return Some(Ok(trust::node().status_json()));
         }
         if op == "buffer_status" {
             return Some(Ok(buffer::status_json(&self.buffer.lock().unwrap())));
@@ -895,6 +960,16 @@ impl nexus_harness_control::Service for Svc {
         if op == "console" {
             return Some(Ok(json!({"port": self.console_port})));
         }
+        // C-6: a shorter console co-sign grant (1..15 min), so a test can watch it expire.
+        if op == "console_cosign_minutes" {
+            let m = req
+                .get("minutes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(15);
+            let mut s = self.shared.lock().unwrap();
+            s.console_cosign = nexus_edge_access::ConsoleCoSign::new().with_minutes(m);
+            return Some(Ok(json!({})));
+        }
         if op == "seal_track" {
             let id = num("id").unwrap_or(0.0) as u32;
             let Some(link_store) = &self.track_link else {
@@ -911,14 +986,27 @@ impl nexus_harness_control::Service for Svc {
             let Some(telemetry) = telemetry else {
                 return Some(Err(format!("no track {id}")));
             };
-            return Some(
+            // HZ-5: refused once untrusted; a key store failure here makes the host untrusted.
+            let sealed = crate::trust::node().check().and_then(|()| {
                 nexus_track_link::seal(store, keys, telemetry)
                     .map(|envelope| {
                         json!({"subject": nexus_track_link::subject(&keys.edge_id),
                                "envelope": envelope})
                     })
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| match e {
+                        nexus_track_link::SealError::KeyStore(k) => {
+                            crate::trust::node().failed("track sealing", &k)
+                        }
+                        e => e.to_string(),
+                    })
+            });
+            drop(guard);
+            crate::trust::node().announce(
+                &self.shared,
+                link::NODE_ID,
+                "no track message is sealed or buffered",
             );
+            return Some(sealed);
         }
         // A-4: answered from the display feed alone, without the access-control lock.
         if op == "display_frames" {
@@ -1041,8 +1129,10 @@ impl nexus_harness_control::Service for Svc {
                 let now = std::time::SystemTime::now();
                 let (d, audit) = s.sessions.control(principal, action, now);
                 let t = link::now_ms(&s);
+                let indicators = audit["threat_indicators"].clone();
                 link::audit(&mut s, t, audit);
-                Ok(json!({"decision": d.as_str()}))
+                link::raise_insider_alerts(&mut s, t);
+                Ok(json!({"decision": d.as_str(), "indicators": indicators}))
             }
             // A-9: walk the whole security log and check every link, hash and checkpoint.
             // With a stream (A-9b) the walk reads the stream itself, from its first entry.
@@ -1059,6 +1149,16 @@ impl nexus_harness_control::Service for Svc {
             }
             "cosign_message" => link::cosign_message(req),
             "grant_control" => link::grant_control(&mut s, req),
+            // HZ-3: a configuration push with both cards, and the thresholds in force.
+            "config_cosign_message" => link::config_cosign_message(req),
+            "config_push" => link::config_push(&mut s, req),
+            "insider_thresholds" => {
+                let th = s.sessions.insider_thresholds();
+                Ok(
+                    json!({"track_overrides": th.track_overrides, "window_s": th.window_s,
+                          "source": th.source}),
+                )
+            }
             "core_revoke" => link::core_revoke(&mut s, req),
             "core_hold_revocations" => {
                 s.core_lists.hold = req
@@ -1449,6 +1549,9 @@ mod link {
         pub started: Instant,
         /// A-3: the edge's sessions, checked against the core's public key.
         pub sessions: EdgeSessions,
+        /// C-6: the console's co-sign desk (one open request at a time) and its card reader.
+        pub console_cosign: nexus_edge_access::ConsoleCoSign,
+        pub card_reader: Option<TestCardReader>,
         /// Harness stand-in for the core's token key (see Cargo.toml).
         pub test_core: TestCore,
         /// A-9: every security.audit.v1 event, hash-chained with signed checkpoints.
@@ -1651,6 +1754,8 @@ mod link {
                 sessions: EdgeSessions::new(NODE_ID, check)
                     .with_site(SITE_ID)
                     .with_revocations(guard),
+                console_cosign: nexus_edge_access::ConsoleCoSign::new(),
+                card_reader: None,
                 test_core,
                 log: SecurityLog::new()?,
                 core_lists: CoreLists {
@@ -1841,6 +1946,72 @@ mod link {
     }
 
     /// OP-1: records this node's mode, and who set it, in the security log.
+    /// HZ-3: the insider thresholds: Q5 when no configuration is named, otherwise the named
+    /// file's, once it verifies with the node's configuration key (the mode key, OP-1) and is
+    /// for this node and within bounds. Anything else is an error (the node does not start).
+    pub fn insider_thresholds(
+        path: Option<&str>,
+        key_hex: Option<&str>,
+    ) -> Result<nexus_edge_access::Thresholds, String> {
+        let Some(path) = path else {
+            return Ok(nexus_edge_access::Thresholds::default());
+        };
+        let key = nexus_node_mode::mode_key(key_hex.unwrap_or(""))
+            .map_err(|e| format!("INSIDER_CONFIG_KEY: {e}"))?;
+        let file =
+            std::fs::read(path).map_err(|e| format!("INSIDER_CONFIG_MISSING: {path}: {e}"))?;
+        let text = nexus_node_mode::signed_text(&file, &key)
+            .map_err(|e| format!("INSIDER_CONFIG_BAD_SIGNATURE: {e}"))?;
+        nexus_edge_access::Thresholds::from_signed_text(&text, EDGE_NODE_ID)
+    }
+
+    /// HZ-3: puts the thresholds in force and records them, with who set them, in the log.
+    pub fn set_insider(s: &mut Shared, t: nexus_edge_access::Thresholds) {
+        let now = SystemTime::now();
+        let tm = now_ms(s);
+        let event = json!({
+            "schema_version": "1.0.0",
+            "audit_id": uuid_v7(),
+            "timestamp_utc": nexus_security::access::rfc3339_utc(now),
+            "actor": {"principal_id": t.source, "role": "configuration",
+                      "device_fingerprint": DEVICE, "source_ip": "configuration"},
+            "action": "INSIDER_THRESHOLDS",
+            "resource": format!("{EDGE_NODE_ID}/insider"),
+            "decision": "ALLOW",
+            "threat_indicators": [],
+            "automated_response_taken": format!(
+                "P1 at {} track overrides by one person within {} s; every configuration push \
+                 needs a co-sign ({})", t.track_overrides, t.window_s, t.source),
+        });
+        audit(s, tm, event);
+        s.events
+            .push(json!({"kind": "insider_thresholds", "t_ms": tm,
+            "track_overrides": t.track_overrides, "window_s": t.window_s, "set_from": t.source}));
+        let check = CoreTokenCheck::new(&s.test_core.public_key()).expect("test core key");
+        let sessions = std::mem::replace(&mut s.sessions, EdgeSessions::new(NODE_ID, check));
+        s.sessions = sessions.with_insider(t);
+    }
+
+    /// HZ-3: every P1 the sessions raised goes on the alert panel (C-3, Warning tier), for
+    /// Security Operations and ATC Shift Supervisors. Each is in its action's audit record too.
+    pub fn raise_insider_alerts(s: &mut Shared, t_ms: u64) {
+        for a in s.sessions.take_alerts() {
+            let who = a["principal"].as_str().unwrap_or("?").to_string();
+            let message = match a["reason"].as_str() {
+                Some("BULK_TRACK_OVERRIDE") => format!(
+                    "P1: {who} made {} track overrides within {} s at {NODE_ID}",
+                    a["count"], a["window_s"]
+                ),
+                _ => format!("P1: configuration push by {who} at {NODE_ID} without a co-sign"),
+            };
+            s.events
+                .push(json!({"kind": "alert", "t_ms": t_ms, "level": "WARNING",
+                "priority": "P1", "code": a["reason"].clone(),
+                "audience": ["Security Operations", "ATC Shift Supervisors"],
+                "message": message, "payload": a}));
+        }
+    }
+
     pub fn set_mode(s: &mut Shared, c: &nexus_node_mode::ModeConfig) {
         s.mode = c.mode;
         let t = now_ms(s);
@@ -2212,6 +2383,109 @@ mod link {
         let t = now_ms(s);
         audit(s, t, audit_ev);
         (d == nexus_security::access::Decision::Allow, reason)
+    }
+
+    /// C-6 (#377): the console's co-sign for card holder `principal` (certificate `cert`, both
+    /// from the console's mTLS handshake). Reads only; audits nothing.
+    pub fn console_cosign_state(
+        s: &Shared,
+        principal: &str,
+        cert: &[u8],
+    ) -> Option<nexus_console_server::CoSignState> {
+        let v = s
+            .console_cosign
+            .view(&s.sessions, principal, cert, SystemTime::now())?;
+        Some(nexus_console_server::CoSignState {
+            step: v.step.into(),
+            operator: v.operator,
+            supervisor: v.supervisor,
+            step_expires_in_s: v.step_expires_in_s,
+            may: v.may.into(),
+            last: v.last.map(str::to_string),
+            last_reason: v.last_reason.map(str::to_string),
+            last_operator: v.last_operator,
+            last_supervisor: v.last_supervisor,
+        })
+    }
+
+    /// C-6: one co-sign step from the console. Every outcome is audited (A-9).
+    pub fn console_cosign_step(
+        s: &mut Shared,
+        step: nexus_console_server::CoSignStep,
+        principal: &str,
+        cert: &[u8],
+    ) -> (bool, String) {
+        use nexus_console_server::CoSignStep as C;
+        use nexus_edge_access::{CardReader, ConsoleStep};
+        let step = match step {
+            C::Request => ConsoleStep::Request,
+            C::Approve => ConsoleStep::Approve,
+            C::Confirm => ConsoleStep::Confirm,
+        };
+        let r = {
+            let reader = s.card_reader.as_ref().map(|r| r as &dyn CardReader);
+            s.console_cosign.step(
+                &mut s.sessions,
+                step,
+                principal,
+                cert,
+                reader,
+                SystemTime::now(),
+            )
+        };
+        let t = now_ms(s);
+        for ev in r.audit {
+            audit(s, t, ev);
+        }
+        (
+            r.decision == nexus_security::access::Decision::Allow,
+            r.code.to_string(),
+        )
+    }
+
+    /// C-6, harness builds only: stands in for the card reader on the site's console. It holds
+    /// this run's throwaway test cards (E-1) and signs with a card's key only for that card's
+    /// certificate, as the reader signs only with the card in it. The real reader (the kiosk's
+    /// card middleware, with the PIN on the reader) is a follow-up; see the PR.
+    pub struct TestCardReader(Vec<p256::ecdsa::SigningKey>);
+
+    impl TestCardReader {
+        /// Every `*.key.pem` in `dir` (the test PKI's output directory).
+        pub fn load(dir: &std::path::Path) -> Result<Self, String> {
+            use p256::pkcs8::DecodePrivateKey;
+            let mut keys = vec![];
+            let entries =
+                std::fs::read_dir(dir).map_err(|e| format!("card reader {dir:?}: {e}"))?;
+            for e in entries.flatten() {
+                let path = e.path();
+                if !path.to_string_lossy().ends_with(".key.pem") {
+                    continue;
+                }
+                let pem = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                if let Ok(k) = p256::ecdsa::SigningKey::from_pkcs8_pem(&pem) {
+                    keys.push(k);
+                }
+            }
+            if keys.is_empty() {
+                return Err(format!("card reader {dir:?}: no test cards"));
+            }
+            Ok(Self(keys))
+        }
+    }
+
+    impl nexus_edge_access::CardReader for TestCardReader {
+        fn sign(&self, cert_der: &[u8], message: &[u8]) -> Option<Vec<u8>> {
+            use p256::ecdsa::signature::Signer;
+            // Only the key that belongs to this certificate: its signature must verify with
+            // the certificate's own public key.
+            self.0.iter().find_map(|k| {
+                let sig: p256::ecdsa::Signature = k.sign(message);
+                let der = sig.to_der().as_bytes().to_vec();
+                nexus_signin::verify_card_proof(cert_der, message, &der)
+                    .is_ok()
+                    .then_some(der)
+            })
+        }
     }
 
     /// A-9b: while the security log cannot be written, no new control (fail closed).
@@ -2684,30 +2958,37 @@ mod link {
     /// C-2: the air picture for the console. Positions are east/north of the site in NM as last
     /// estimated, velocities in knots, and `age_ms` says how old each estimate is, so the console
     /// can move live tracks smoothly between updates. Stale tracks are marked, never hidden.
-    pub fn picture(s: &Shared, now_ms: u64) -> crate::display::Picture {
-        let tracks: Vec<Value> = s
+    ///
+    /// C-4: this only copies what the picture needs while the shared lock is held; the tracks'
+    /// JSON is written by [`PendingPicture::finish`] after the lock is released (TC-S-01).
+    pub fn picture(s: &Shared, now_ms: u64) -> PendingPicture {
+        let rows = s
             .tracker
             .tracks()
-            .map(|t| {
+            .map(|t| crate::display::TrackRow {
+                id: t.id,
+                e: t.x[0],
+                n: t.x[1],
+                ve_kt: t.x[2] * 3600.0,
+                vn_kt: t.x[3] * 3600.0,
+                age_ms: now_ms.saturating_sub(t.last_ms),
+                alt_ft: t.altitude_baro_ft.or(t.altitude_geo_ft),
+                squawk: t.squawk.clone(),
+                callsign: t.callsign.clone(),
+                stale: t.stale,
                 // R-6: the nearest airfield, from the track's position (display only).
-                let near =
-                    crate::airfields::nearest(&s.airfields, t.x[0], t.x[1]).map(|f| f.id.clone());
-                json!({
-                    "near": near,
-                    "id": format!("{EDGE_NODE_ID}-T{:05}", t.id),
-                    "e": t.x[0], "n": t.x[1],
-                    "ve_kt": t.x[2] * 3600.0, "vn_kt": t.x[3] * 3600.0,
-                    "age_ms": now_ms.saturating_sub(t.last_ms),
-                    "alt_ft": t.altitude_baro_ft.or(t.altitude_geo_ft),
-                    "squawk": t.squawk, "callsign": t.callsign,
-                    "stale": t.stale,
-                })
+                near: crate::airfields::nearest(&s.airfields, t.x[0], t.x[1]).map(|f| f.id.clone()),
+                // C-4: what the console's declutter filters work on. The classification is
+                // the track message's own; the sources are every sensor that has updated the
+                // track ("sac/sic", as the feed-health header names them).
+                class: t.classification(),
+                sources: t.sources.keys().map(|k| (k.sac, k.sic)).collect(),
             })
             .collect();
-        crate::display::Picture {
+        PendingPicture {
             at_ms: now_ms,
             link: s.monitor.status().as_str(),
-            tracks_json: Value::Array(tracks).to_string(),
+            rows,
             // R-3: every console sees whether the aerodrome data is out of date.
             airfields_json: crate::airfields::layer_json(s),
             feeds_json: feeds_json(s),
@@ -2720,6 +3001,32 @@ mod link {
         }
     }
 
+    /// C-4: a picture whose tracks are not yet written as JSON (see [`picture`]).
+    pub struct PendingPicture {
+        at_ms: u64,
+        link: &'static str,
+        rows: Vec<crate::display::TrackRow>,
+        airfields_json: String,
+        feeds_json: String,
+        mode: &'static str,
+        aero_json: String,
+    }
+
+    impl PendingPicture {
+        /// Writes the tracks' JSON. Called with no lock held.
+        pub fn finish(self) -> crate::display::Picture {
+            crate::display::Picture {
+                at_ms: self.at_ms,
+                link: self.link,
+                tracks_json: crate::display::tracks_json(EDGE_NODE_ID, &self.rows),
+                airfields_json: self.airfields_json,
+                feeds_json: self.feeds_json,
+                mode: self.mode,
+                aero_json: self.aero_json,
+            }
+        }
+    }
+
     pub fn spawn_monitor(
         shared: Arc<Mutex<Shared>>,
         started: Instant,
@@ -2727,6 +3034,7 @@ mod link {
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || loop {
             std::thread::sleep(TICK);
+            let mut pending: Option<PendingPicture> = None;
             let mut s = shared.lock().unwrap();
             // Read the clock only once the lock is held (bug #216): read before, a tick that
             // waited for the lock stamped islanding earlier than the cut that caused it.
@@ -2748,16 +3056,16 @@ mod link {
             forward_alerts(&mut s);
             let sample = (!s.probe_paused).then_some(s.link);
             let changed = s.monitor.tick(now_ms, sample);
-            // C-2: a new air picture for the display, at most every 50 ms. Lock order is always
-            // shared → feed; the display thread takes only the feed, so it never waits on us.
+            // C-2: a new air picture for the display, at most every 50 ms. The display thread
+            // takes only the feed, so it never waits on us. C-4: the rows are copied here and
+            // the JSON is written after the shared lock is released (end of the tick).
             if changed.is_some()
                 || s.picture_ms
                     .is_none_or(|p| now_ms.saturating_sub(p) >= PICTURE_EVERY_MS)
             {
                 crate::airfields::refresh(&mut s);
-                let p = picture(&s, now_ms);
+                pending = Some(picture(&s, now_ms));
                 s.picture_ms = Some(now_ms);
-                feed.lock().unwrap().picture = Some(p);
             }
             if let Some(c) = changed {
                 record(&mut s.events, &c);
@@ -2798,6 +3106,21 @@ mod link {
             // A-5b: a grant that runs out ends on the tick it expires.
             for audit in s.sessions.expire_grants(SystemTime::now()) {
                 audit_locked(&mut s, now_ms, audit);
+            }
+            // C-6: a console co-sign request left unfinished for 60 s lapses (audited).
+            let lapsed = {
+                let s = &mut *s;
+                s.console_cosign.tick(&s.sessions, SystemTime::now())
+            };
+            for audit in lapsed {
+                audit_locked(&mut s, now_ms, audit);
+            }
+            // C-4: the picture's JSON is written with the shared lock released, so ingest
+            // never waits on the display. Only the feed's own lock is taken to hand it over.
+            drop(s);
+            if let Some(p) = pending {
+                let p = p.finish();
+                feed.lock().unwrap().picture = Some(p);
             }
         })
     }
@@ -2908,6 +3231,50 @@ mod link {
         let minutes = req.get("minutes").and_then(Value::as_u64).unwrap_or(15);
         let m = nexus_edge_access::request_bytes(NODE_ID, &challenge, &op, &sup, minutes);
         Ok(json!({"message": nexus_edge_access::hex(&m)}))
+    }
+
+    /// HZ-3: the exact bytes both cards sign for one configuration push.
+    pub fn config_cosign_message(req: &Value) -> Result<Value, String> {
+        let c = unhex(req.get("challenge"), "challenge")?;
+        let challenge: [u8; 32] = c.try_into().map_err(|_| "challenge must be 32 bytes")?;
+        let rq = unhex(req.get("requester_cert"), "requester_cert")?;
+        let co = unhex(req.get("cosigner_cert"), "cosigner_cert")?;
+        let digest = req
+            .get("config_digest")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let m = nexus_edge_access::config_request_bytes(NODE_ID, &challenge, &rq, &co, digest);
+        Ok(json!({"message": nexus_edge_access::hex(&m)}))
+    }
+
+    /// HZ-3: one configuration push, as the console's card readers deliver it.
+    pub fn config_push(s: &mut Shared, req: &Value) -> Result<Value, String> {
+        let principal = req.get("principal").and_then(Value::as_str).unwrap_or("");
+        let c = unhex(req.get("challenge"), "challenge")?;
+        let challenge: [u8; 32] = c.try_into().map_err(|_| "challenge must be 32 bytes")?;
+        let digest = req
+            .get("config_digest")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let rq_cert = unhex(req.get("requester_cert"), "requester_cert")?;
+        let rq_sig = opt_unhex(req, "requester_sig")?;
+        let co_cert = opt_unhex(req, "cosigner_cert")?;
+        let co_sig = opt_unhex(req, "cosigner_sig")?;
+        let r = nexus_edge_access::ConfigCoSign {
+            challenge,
+            config_digest: &digest,
+            requester_cert: &rq_cert,
+            requester_sig: rq_sig.as_deref(),
+            cosigner_cert: co_cert.as_deref(),
+            cosigner_sig: co_sig.as_deref(),
+        };
+        let (d, ev) = s.sessions.config_push(principal, &r, SystemTime::now());
+        let indicators = ev["threat_indicators"].clone();
+        let t = now_ms(s);
+        audit(s, t, ev);
+        raise_insider_alerts(s, t);
+        Ok(json!({"decision": d.as_str(), "indicators": indicators}))
     }
 
     /// One co-sign attempt, as the console's card readers deliver it (A-5a).

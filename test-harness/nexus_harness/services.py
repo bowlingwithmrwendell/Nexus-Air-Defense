@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -59,6 +60,19 @@ def sign_mode(key: Any, node_id: str, mode: str, set_by: str = "harness.operator
     from cryptography.hazmat.primitives.asymmetric import ec
 
     text = json.dumps({"node_id": node_id, "mode": mode, "set_by": set_by,
+                       "issued_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    sig = key.sign(text.encode(), ec.ECDSA(hashes.SHA256()))
+    return json.dumps({"config": text, "signature": sig.hex()}).encode()
+
+
+def sign_insider(key: Any, node_id: str, track_overrides: int, window_s: int,
+                 set_by: str = "sec.lead") -> bytes:
+    """HZ-3: insider thresholds, signed with `key` (the node's configuration key, as the mode)."""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    text = json.dumps({"node_id": node_id, "insider_track_overrides": track_overrides,
+                       "insider_window_s": window_s, "set_by": set_by,
                        "issued_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
     sig = key.sign(text.encode(), ec.ECDSA(hashes.SHA256()))
     return json.dumps({"config": text, "signature": sig.hex()}).encode()
@@ -237,7 +251,7 @@ class ServicesTarget(Target):
                  cluster: bool = False, mode: str = "TRAINING", core_mode: str | None = None,
                  mode_files: dict[str, bytes | None] | None = None,
                  mode_signing_key: Any = None, core_env: dict[str, str] | None = None,
-                 core_pair: bool = False) -> None:
+                 core_pair: bool = False, own_key_stores: bool = False) -> None:
         if tracks is not None:
             raise Unsupported("track load injection")
         # N-4: only a test that asks gets the key store settings, passed explicitly to the edge
@@ -249,6 +263,9 @@ class ServicesTarget(Target):
         self._vip_dir: str | None = None
         self._bmc: _Bmc | None = None
         self._attest_fault: dict[str, bool] = {}
+        # HZ-5: per host settings (each host's own key store), by channel name.
+        self._host_env: dict[str, dict[str, str]] = {}
+        self._hsm_dir: str | None = None
         # RH-1: set by a test that has started the site's neighbours; then losing both hosts
         # is a scenario this target can run (4.5), not a gap.
         self.neighbours_up = False
@@ -257,6 +274,8 @@ class ServicesTarget(Target):
             if missing:
                 raise Unsupported(f"key store not configured for this run ({', '.join(missing)})")
             self._ks_env = {k: os.environ[k] for k in KEYSTORE_ENV}
+        if own_key_stores:
+            self._own_key_stores()
         bin_dir = Path(bin_dir or os.environ.get("NEXUS_BIN_DIR") or REPO_ROOT / "target" / "debug")
         if not bin_dir.is_absolute():
             bin_dir = REPO_ROOT / bin_dir
@@ -308,7 +327,7 @@ class ServicesTarget(Target):
     def _start(self, name: str, binary: str | None = None) -> None:
         edge = (binary or name) == "nexus-edge"
         env = {**self._ks_env, **self._mode_env["nexus-edge" if edge else "nexus-core"],
-               **(self._edge_env if edge else self._core_env)}
+               **(self._edge_env if edge else self._core_env), **self._host_env.get(name, {})}
         ch = _Channel(self._bin_dir / (binary or name), env or None)
         self.services[name] = ch
         hello = ch.call("hello")
@@ -353,6 +372,10 @@ class ServicesTarget(Target):
                   "bmc_port": self._bmc.port}
         self._common = common
         for node, peer, role in ((NODE_A, NODE_B, "primary"), (NODE_B, NODE_A, "standby")):
+            if self._hsm_dir and node == NODE_B:
+                # HZ-5: the key ceremony (ADR-008) puts the site's heartbeat key on both
+                # hosts' key stores; here, a copy of host A's token made after A created it.
+                shutil.copytree(self._token_dir(NODE_A), self._token_dir(NODE_B), dirs_exist_ok=True)
             self.services[CHANNEL[node]].call(
                 "cluster_start", node=node, peer=peer, role=role, hb_port=hb[node],
                 peer_hb_port=hb[peer], generate=(role == "primary"), **common)
@@ -411,6 +434,9 @@ class ServicesTarget(Target):
         if self._vip_dir:
             shutil.rmtree(self._vip_dir, ignore_errors=True)
             self._vip_dir = None
+        if getattr(self, "_hsm_dir", None):
+            shutil.rmtree(self._hsm_dir, ignore_errors=True)
+            self._hsm_dir = None
         if getattr(self, "_mode_dir", None):
             shutil.rmtree(self._mode_dir, ignore_errors=True)
             self._mode_dir = None
@@ -816,6 +842,64 @@ class ServicesTarget(Target):
     def degrade(self, node: str) -> None:
         self._node(node).call("degrade")
 
+    # ---- HZ-5: each host's own key store (SoftHSM2), removed and put back ------------------
+    def _own_key_stores(self) -> None:
+        """A throwaway SoftHSM2 token per host, so one host's key store can be pulled without
+        touching the other's (or the shared CI token). Fresh random PINs, never printed."""
+        util = shutil.which("softhsm2-util")
+        if not util or not self._ks_env.get("NAD_PKCS11_MODULE"):
+            raise Unsupported("own key stores need softhsm2-util and the key store settings")
+        self._hsm_dir = tempfile.mkdtemp(prefix="nad-hz5-hsm-")
+        label = f"nad-hz5-{secrets.token_hex(4)}"
+        pin = secrets.token_hex(16)
+        for node in (NODE_A, NODE_B):
+            base = os.path.join(self._hsm_dir, node)
+            os.makedirs(os.path.join(base, "tokens"))
+            os.makedirs(os.path.join(base, "pulled"))
+            conf = os.path.join(base, "softhsm2.conf")
+            with open(conf, "w") as fh:
+                fh.write(f"directories.tokendir = {base}/tokens\nobjectstore.backend = file\nlog.level = ERROR\n")
+            self._host_env[CHANNEL[node]] = {"SOFTHSM2_CONF": conf, "NAD_TOKEN_LABEL": label,
+                                             "SOFTHSM_USER_PIN": pin}
+        made = subprocess.run([util, "--init-token", "--free", "--label", label, "--so-pin", secrets.token_hex(16),
+                               "--pin", pin], env={"PATH": os.environ.get("PATH", ""),
+                                                   "SOFTHSM2_CONF": self._host_env[CHANNEL[NODE_A]]["SOFTHSM2_CONF"]},
+                              capture_output=True, text=True)
+        if made.returncode != 0:
+            # Not CalledProcessError: its message would carry the command line, PINs and all.
+            raise ServiceError(f"softhsm2-util could not make the host's token: {made.stderr.strip()}")
+
+    def _token_dir(self, node: str, where: str = "tokens") -> str:
+        assert self._hsm_dir, "start the target with own_key_stores=True"
+        return os.path.join(self._hsm_dir, node, where)
+
+    def remove_key_store(self, node: str) -> None:
+        """The host's key store is pulled out: its token leaves the library's token directory
+        while the host runs (staging: a technician removes the HSM)."""
+        self._node_any(node)
+        for name in os.listdir(self._token_dir(node)):
+            os.rename(os.path.join(self._token_dir(node), name), os.path.join(self._token_dir(node, "pulled"), name))
+
+    def restore_key_store(self, node: str) -> None:
+        """The same key store is put back."""
+        self._node_any(node)
+        for name in os.listdir(self._token_dir(node, "pulled")):
+            os.rename(os.path.join(self._token_dir(node, "pulled"), name), os.path.join(self._token_dir(node), name))
+
+    def key_store_pin(self, node: str) -> str:
+        """The throwaway PIN of the host's own key store, for leak checks only (never print it)."""
+        return self._host_env[CHANNEL[node]]["SOFTHSM_USER_PIN"]
+
+    def trust_status(self, node: str) -> dict:
+        return self._node(node).call("trust_status")
+
+    def service_stderr(self, node: str) -> str:
+        """What a host's process wrote to standard error so far (stopped hosts: all of it)."""
+        ch = self.services[CHANNEL[node]]
+        if ch.proc.poll() is None or not ch.proc.stderr:
+            return ""
+        return ch.proc.stderr.read() or ""
+
     # ---- N-8: fencing and controlled return --------------------------------------------
     def fenced(self, node: str) -> bool:
         self._node_any(node)
@@ -863,7 +947,12 @@ class ServicesTarget(Target):
         then the person clears the fence and the primary takes it as standby. Never primary."""
         self._node_any(node)
         if node in self._dead:
-            ch = self._boot(node, "candidate")
+            try:
+                ch = self._boot(node, "candidate")
+            except ServiceError:
+                # HZ-5: it could not even start its part (no key store): it stays out, fenced.
+                self._pull_events()
+                return False
         else:
             ch = self._node(node)
         if not ch.call("readmit_check", by=by)["ok"]:
@@ -1089,6 +1178,8 @@ class ServicesTarget(Target):
             "NAD_CONSOLE_CERT": str(pki.node_cert),
             "NAD_CONSOLE_KEY": str(pki.node_key),
             "NAD_CONSOLE_DIR": str(dist),
+            # C-6: the console's card reader stand-in holds this run's throwaway test cards.
+            "NAD_CONSOLE_CARD_READER": str(pki.directory),
         }
 
     def console_port(self) -> int:
@@ -1096,6 +1187,10 @@ class ServicesTarget(Target):
         if port is None:
             raise Unsupported("console (start the edge with console_env)")
         return int(port)
+
+    def console_cosign_minutes(self, minutes: int) -> None:
+        """C-6: a shorter console co-sign grant (1..15 min), so a test can watch it expire."""
+        self._need("nexus-edge", "console_cosign").call("console_cosign_minutes", minutes=int(minutes))
 
     # ---- N-10: health messages ------------------------------------------------------------
     def health_sent(self) -> list[dict]:
@@ -1174,6 +1269,36 @@ class ServicesTarget(Target):
             operator_cert=operator_cert.hex(), operator_sig=hx(operator_sig),
             supervisor_cert=hx(supervisor_cert), supervisor_sig=hx(supervisor_sig),
             operator_on_site=operator_on_site, supervisor_on_site=supervisor_on_site)
+        self._pull_events()
+        return r["decision"], list(r["indicators"])
+
+    # ---- HZ-3 (#381, TC-G-16): an insider with valid credentials ----------------------------
+    def edge_control_detail(self, principal: str, action: str = "TRACK_OVERRIDE") -> tuple[str, list[str]]:
+        """A control action; returns (decision, threat indicators) from its audit record."""
+        r = self._need("nexus-edge", "insider_watch").call("edge_control", principal=principal, action=action)
+        self._pull_events()
+        return r["decision"], list(r["indicators"])
+
+    def insider_thresholds(self) -> dict[str, Any]:
+        """The thresholds in force: Q5's, or the signed configuration's (change control)."""
+        return self._need("nexus-edge", "insider_watch").call("insider_thresholds")
+
+    def config_cosign_message(self, challenge: bytes, requester_cert: bytes, cosigner_cert: bytes,
+                              config_digest: str) -> bytes:
+        r = self._need("nexus-edge", "insider_watch").call(
+            "config_cosign_message", challenge=challenge.hex(), requester_cert=requester_cert.hex(),
+            cosigner_cert=cosigner_cert.hex(), config_digest=config_digest)
+        return bytes.fromhex(r["message"])
+
+    def config_push(self, principal: str, challenge: bytes, config_digest: str, requester_cert: bytes,
+                    requester_sig: bytes | None, cosigner_cert: bytes | None,
+                    cosigner_sig: bytes | None) -> tuple[str, list[str]]:
+        """One configuration push with the cards' signatures. Returns (decision, indicators)."""
+        hx = lambda b: None if b is None else b.hex()  # noqa: E731
+        r = self._need("nexus-edge", "insider_watch").call(
+            "config_push", principal=principal, challenge=challenge.hex(), config_digest=config_digest,
+            requester_cert=requester_cert.hex(), requester_sig=hx(requester_sig),
+            cosigner_cert=hx(cosigner_cert), cosigner_sig=hx(cosigner_sig))
         self._pull_events()
         return r["decision"], list(r["indicators"])
 

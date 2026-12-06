@@ -34,8 +34,12 @@
 //! them from `NAD_REHOME_SITES` and refuses to start if one does not verify or does not match
 //! `NAD_SITES` (services/core `intake.rs`). This module only takes the verified lists.
 //!
-//! RH-5 (#421) can ask the same desk "is this site LOST?" for a listed neighbour
-//! ([`NoteDesk::lost_for`]); that answer and its transport are RH-5's.
+//! RH-5 (#421): the core is the neighbours' second witness. [`WitnessPost`] says, for every
+//! sector with a signed list, what the core holds (LIVE, LOST, NO_COVERAGE, REHOMED) and how long
+//! it has gone without hearing the site, to each signed neighbour only, every
+//! `WITNESS_EVERY_MS` and at once on a change. The caller seals each statement with that
+//! neighbour's own link keys (`nexus_track_link::seal_witness`) and posts it on
+//! `nad.witness.<neighbour>`. A neighbour claims only when the core also holds the site lost.
 
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -713,6 +717,56 @@ mod tests {
         }
     }
 
+    /// RH-5 (#421): the core tells each signed neighbour, and only them, what it holds.
+    #[test]
+    fn the_core_tells_only_the_signed_neighbours_what_it_holds() {
+        let (mut r, mut d) = setup();
+        let mut post = WitnessPost::default();
+        let said = |out: &[WitnessOut]| -> Vec<(String, String, u64)> {
+            out.iter()
+                .map(|o| {
+                    let w = nexus_rehome::Witness::from_json(&o.statement).unwrap();
+                    (
+                        o.neighbour.clone(),
+                        w.says.as_str().to_string(),
+                        w.silent_ms,
+                    )
+                })
+                .collect()
+        };
+        // At once: SW-04 LIVE to its two neighbours; SW-07/09/66 have no signed list.
+        run(&mut r, &mut d, 0, 0, 1_001, &[]);
+        let out = post.due(&d, &r, 0);
+        assert_eq!(
+            said(&out),
+            vec![(N1.into(), "LIVE".into(), 0), (N2.into(), "LIVE".into(), 0)]
+        );
+        assert_ne!(out[0].id, out[1].id);
+        assert!(nexus_track_link_free_uuid_ms(&out[0].id) == Some(0));
+        // Nothing new within the period.
+        assert!(post.due(&d, &r, 100).is_empty());
+        // Then every period: the site last heard at 1,000.
+        run(&mut r, &mut d, 50, 1_000, 1_001, &[]);
+        assert_eq!(said(&post.due(&d, &r, 1_000))[0].1, "LIVE");
+        // The site goes quiet; the core declares LOST at 2,000: said at once, with how long.
+        let mut lost_at = None;
+        for t in (1_050..=2_100).step_by(50) {
+            run(&mut r, &mut d, t, t, 1_001, &[]);
+            let out = post.due(&d, &r, t);
+            if let Some(o) = out.iter().find(|o| o.statement["state"] == "LOST") {
+                lost_at.get_or_insert((t, o.statement["silent_ms"].as_u64().unwrap()));
+            }
+        }
+        let (t, silent) = lost_at.expect("LOST said");
+        assert_eq!(r.status("SW-04"), Some(Coverage::Lost));
+        assert_eq!((t, silent), (2_000, 1_000));
+    }
+
+    fn nexus_track_link_free_uuid_ms(id: &str) -> Option<u64> {
+        let h: String = id.chars().filter(|c| *c != '-').take(12).collect();
+        u64::from_str_radix(&h, 16).ok()
+    }
+
     #[test]
     fn only_a_listed_neighbour_may_ask_whether_a_site_is_lost() {
         let (mut r, mut d) = setup();
@@ -729,5 +783,97 @@ mod tests {
     #[test]
     fn the_note_schema_is_the_one_the_edge_writes() {
         assert_eq!(note(NoteKind::SensorsRehomed)["note_schema"], NOTE_SCHEMA);
+    }
+}
+
+/// RH-5 (#421): one statement for one neighbour, ready to seal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WitnessOut {
+    pub neighbour: String,
+    /// A UUIDv7 for the statement (age and replay are checked on it).
+    pub id: String,
+    pub statement: Value,
+}
+
+/// RH-5 (#421): what the core tells each signed neighbour, and when.
+#[derive(Debug, Clone, Default)]
+pub struct WitnessPost {
+    last_ms: Option<u64>,
+    said: std::collections::BTreeMap<String, Coverage>,
+    n: u64,
+}
+
+/// A UUIDv7 from the time and a counter (unique within this core; not secret).
+pub fn witness_id(ms: u64, n: u64) -> String {
+    let mut b = [0u8; 16];
+    b[..6].copy_from_slice(&ms.to_be_bytes()[2..]);
+    b[6..8].copy_from_slice(&(std::process::id() as u16).to_be_bytes());
+    b[8..16].copy_from_slice(&n.to_be_bytes());
+    b[6] = 0x70 | (b[6] & 0x0f);
+    b[8] = 0x80 | (b[8] & 0x3f);
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+impl WitnessPost {
+    /// The statements due at `now_ms`: every sector with a signed list, to each of its signed
+    /// neighbours, when `WITNESS_EVERY_MS` has passed or a sector's state changed. Nothing for
+    /// a sector without a signed list (no neighbour may act on it).
+    pub fn due(&mut self, desk: &NoteDesk, rule: &CoverageRule, now_ms: u64) -> Vec<WitnessOut> {
+        let sectors: Vec<(String, Coverage, u64, Vec<String>)> = desk
+            .neighbours
+            .by_sector
+            .iter()
+            .filter_map(|(sector, nb)| {
+                Some((
+                    sector.clone(),
+                    rule.status(sector)?,
+                    rule.last_seen(sector)?,
+                    nb.clone(),
+                ))
+            })
+            .collect();
+        let changed = sectors
+            .iter()
+            .any(|(s, c, _, _)| self.said.get(s) != Some(c));
+        let periodic = self
+            .last_ms
+            .is_none_or(|t| now_ms.saturating_sub(t) >= nexus_rehome::WITNESS_EVERY_MS);
+        if !changed && !periodic {
+            return Vec::new();
+        }
+        self.last_ms = Some(now_ms);
+        let mut out = Vec::new();
+        for (sector, cov, seen, nb) in sectors {
+            self.said.insert(sector.clone(), cov);
+            let says = match cov {
+                Coverage::Live => nexus_rehome::CoreSays::Live,
+                Coverage::Lost => nexus_rehome::CoreSays::Lost,
+                Coverage::NoCoverage => nexus_rehome::CoreSays::NoCoverage,
+                Coverage::Rehomed => nexus_rehome::CoreSays::Rehomed,
+            };
+            let statement = nexus_rehome::Witness {
+                site: sector.clone(),
+                says,
+                silent_ms: now_ms.saturating_sub(seen),
+            }
+            .to_json();
+            for neighbour in nb {
+                self.n += 1;
+                out.push(WitnessOut {
+                    neighbour,
+                    id: witness_id(now_ms, self.n),
+                    statement: statement.clone(),
+                });
+            }
+        }
+        out
     }
 }

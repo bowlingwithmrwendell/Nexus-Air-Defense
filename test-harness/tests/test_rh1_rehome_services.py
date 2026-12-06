@@ -88,7 +88,10 @@ class Rig:
         return json.dumps({
             "site_id": site, "hosts": [NODE_A, NODE_B], "neighbours": neighbours,
             "sensors": [sensor(1, "radar", self.radar), sensor(2, "adsb", self.adsb)],
-            "set_by": "ops.harness", "issued_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+            "set_by": "ops.harness", "issued_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            # RH-5 (#421): this rig has no core, so the signed configuration says beacons only
+            # (the default, when absent, is that the core must agree).
+            "witness": "none"})
 
     def write(self, body: bytes) -> str:
         path = os.path.join(self.dir, f"site-{uuid.uuid4().hex[:8]}.json")

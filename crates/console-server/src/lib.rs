@@ -45,6 +45,19 @@
 //!   any other card ───────► its own role ────────► core refuses NOT_SUPERVISOR, audited
 //! ```
 //!
+//! C-6 (#377): the isolated co-sign. While the site is cut off, `/session` also carries
+//! `"cosign"`: the open request, who asked and who co-signed (names from verified cards), the
+//! seconds left for it, and which one step the card in the reader may take. Three POSTs, each
+//! sent like the sign-in (the console's header, no body), each taken by the card in the
+//! handshake: the node gets its name AND its certificate, never anything from the request.
+//!
+//! ```text
+//!   POST /cosign/request  operator's card    ─► node: open a request (≤ 60 s)
+//!   POST /cosign/approve  supervisor's card  ─► node: a different person, a supervisor; card signs
+//!   POST /cosign/confirm  operator's card    ─► node: card signs; A-5a grants ≤ 15 min or refuses
+//!   each ─► {"decision","reason","session":{…as /session, with "cosign"…}}   no token, no cookie
+//! ```
+//!
 //! Plain Rust over `std` sockets: one thread per connection, a tiny GET-only responder for three
 //! fixed files. There is no general web server here to misconfigure.
 
@@ -259,6 +272,86 @@ pub trait SignIn: Send + Sync {
 pub const SESSION_PATH: &str = "/session";
 pub const SIGNIN_PATH: &str = "/signin";
 
+/// C-6 (#377): the co-sign as the console shows it, for the card in the reader. Names come from
+/// verified cards; everything else is a code. No challenge, signature or token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoSignState {
+    /// `NONE`, `WAITING_FOR_SUPERVISOR` or `WAITING_FOR_OPERATOR`.
+    pub step: String,
+    pub operator: Option<String>,
+    pub supervisor: Option<String>,
+    pub step_expires_in_s: Option<u64>,
+    /// `REQUEST`, `APPROVE`, `CONFIRM` or `NONE`: the one button this card is shown.
+    pub may: String,
+    /// `GRANTED`, `RENEWED`, `EXPIRED`, `LAPSED` or `REFUSED`, for this isolation.
+    pub last: Option<String>,
+    pub last_reason: Option<String>,
+    pub last_operator: Option<String>,
+    pub last_supervisor: Option<String>,
+}
+
+/// C-6: one co-sign step from the console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoSignStep {
+    Request,
+    Approve,
+    Confirm,
+}
+
+/// C-6: where the co-sign goes: the node, which checks both cards, has them sign through the
+/// console's card reader, decides with the A-5a two-person check, and audits every step.
+/// `cert_der` is the card's certificate from the mTLS handshake.
+pub trait CoSignDesk: Send + Sync {
+    /// The co-sign for this card now; `None` when there is nothing to co-sign (connected).
+    fn state(&self, principal: &str, cert_der: &[u8]) -> Option<CoSignState>;
+    /// One step. Returns (allowed, reason code).
+    fn step(&self, step: CoSignStep, principal: &str, cert_der: &[u8]) -> (bool, String);
+}
+
+/// C-6: the three co-sign steps' paths.
+pub const COSIGN_PATHS: [(&str, CoSignStep); 3] = [
+    ("/cosign/request", CoSignStep::Request),
+    ("/cosign/approve", CoSignStep::Approve),
+    ("/cosign/confirm", CoSignStep::Confirm),
+];
+
+/// C-6: a card holder's name as the page may show it: printable, at most 64 characters.
+/// Anything else is replaced (fail closed: the page never shows what it cannot trust).
+pub fn shown_name(name: &str) -> &str {
+    let ok = !name.is_empty()
+        && name.chars().count() <= 64
+        && name
+            .chars()
+            .all(|c| !c.is_control() && c != '<' && c != '>');
+    if ok {
+        name
+    } else {
+        "UNKNOWN"
+    }
+}
+
+/// C-6: the `"cosign"` part of `/session`. Only known codes pass; names are filtered.
+pub fn cosign_value(c: Option<&CoSignState>) -> serde_json::Value {
+    let Some(c) = c else {
+        return serde_json::Value::Null;
+    };
+    let one_of = |v: &str, ok: &[&'static str]| -> &'static str {
+        ok.iter().find(|k| **k == v).copied().unwrap_or(ok[0])
+    };
+    let name = |n: &Option<String>| n.as_deref().map(shown_name).map(str::to_string);
+    serde_json::json!({
+        "step": one_of(&c.step, &["NONE", "WAITING_FOR_SUPERVISOR", "WAITING_FOR_OPERATOR"]),
+        "operator": name(&c.operator),
+        "supervisor": name(&c.supervisor),
+        "step_expires_in_s": c.step_expires_in_s,
+        "may": one_of(&c.may, &["NONE", "REQUEST", "APPROVE", "CONFIRM"]),
+        "last": c.last.as_deref().map(|l| one_of(l, &["REFUSED", "GRANTED", "RENEWED", "EXPIRED", "LAPSED"])),
+        "last_reason": c.last_reason.as_deref().map(reason_code),
+        "last_operator": name(&c.last_operator),
+        "last_supervisor": name(&c.last_supervisor),
+    })
+}
+
 /// C-5: only an upper-case code passes to the browser; anything else from the node (a token,
 /// a message, a name) is replaced, so nothing about a login can leak into the page.
 pub fn reason_code(reason: &str) -> &str {
@@ -274,6 +367,15 @@ pub fn reason_code(reason: &str) -> &str {
 
 /// C-5: the `/session` body. `view` None (a node without sign-in) is VIEW ONLY (fail closed).
 pub fn session_json(principal: &str, view: Option<&SessionView>) -> String {
+    session_value(principal, view, None).to_string()
+}
+
+/// C-5/C-6: the `/session` body as JSON, with the co-sign (`null` when there is none).
+pub fn session_value(
+    principal: &str,
+    view: Option<&SessionView>,
+    cosign: Option<&CoSignState>,
+) -> serde_json::Value {
     let none = SessionView {
         control: false,
         reason: "NO_SIGN_IN_ON_THIS_NODE".into(),
@@ -290,8 +392,8 @@ pub fn session_json(principal: &str, view: Option<&SessionView>) -> String {
         "reason": reason,
         "can_sign_in": v.can_sign_in,
         "expires_in_s": if control { v.expires_in_s } else { None },
+        "cosign": cosign_value(cosign),
     })
-    .to_string()
 }
 
 /// C-7: the two single-action failover controls.
@@ -359,6 +461,7 @@ pub struct Site {
     signin: Option<Arc<dyn SignIn>>,
     acks: Option<Arc<dyn AlertAck>>,
     failover: Option<Arc<dyn FailoverControl>>,
+    cosign: Option<Arc<dyn CoSignDesk>>,
 }
 
 impl Site {
@@ -376,7 +479,14 @@ impl Site {
             signin: None,
             acks: None,
             failover: None,
+            cosign: None,
         })
+    }
+
+    /// C-6: the isolated co-sign goes to `desk` (the node).
+    pub fn with_cosign(mut self, desk: Arc<dyn CoSignDesk>) -> Self {
+        self.cosign = Some(desk);
+        self
     }
 
     /// C-5: sign-in and session state go to `signin` (the node).
@@ -464,6 +574,17 @@ pub fn respond_as(site: &Site, head: &[u8], principal: Option<&str>) -> Reply {
 /// The reply to one request head, from the verified `card` (name and role from the mTLS
 /// handshake). Pure, so it is tested without a network.
 pub fn respond_card(site: &Site, head: &[u8], card: Option<&Card>) -> Reply {
+    respond_card_cert(site, head, card, None)
+}
+
+/// As [`respond_card`], with the card's certificate from the same handshake (C-6: the co-sign
+/// needs the card itself, not only its name). Pure, so it is tested without a network.
+pub fn respond_card_cert(
+    site: &Site,
+    head: &[u8],
+    card: Option<&Card>,
+    cert: Option<&[u8]>,
+) -> Reply {
     let text = String::from_utf8_lossy(head);
     let mut lines = text.lines();
     let mut parts = lines.next().unwrap_or_default().split(' ');
@@ -483,7 +604,12 @@ pub fn respond_card(site: &Site, head: &[u8], card: Option<&Card>) -> Reply {
         return close(400, "Bad Request", b"bad request");
     }
     if method == Some("POST") {
-        return post(site, &text, target.unwrap_or_default(), card);
+        let target = target.unwrap_or_default();
+        // C-6: the co-sign steps, in their own function (beside C-3/C-5/C-7's POSTs).
+        if let Some((_, step)) = COSIGN_PATHS.iter().find(|(p, _)| *p == target) {
+            return cosign_post(site, &text, *step, card, cert);
+        }
+        return post(site, &text, target, card);
     }
     if !matches!(method, Some("GET" | "HEAD")) {
         return close(405, "Method Not Allowed", b"GET only");
@@ -503,7 +629,9 @@ pub fn respond_card(site: &Site, head: &[u8], card: Option<&Card>) -> Reply {
                 return close(403, "Forbidden", b"no card holder");
             };
             let view = site.signin.as_ref().map(|s| s.view(who));
-            let body = session_json(who, view.as_ref());
+            // C-6: the co-sign for this card, from the node, with its certificate.
+            let cosign = cosign_state(site, who, cert);
+            let body = session_value(who, view.as_ref(), cosign.as_ref()).to_string();
             reply(
                 200,
                 "OK",
@@ -723,6 +851,78 @@ fn sign_in(site: &Site, head: &str, principal: Option<&str>) -> Reply {
     }
 }
 
+/// C-6: the co-sign for this card holder, if the node has a desk and the card is known.
+fn cosign_state(site: &Site, who: &str, cert: Option<&[u8]>) -> Option<CoSignState> {
+    site.cosign.as_ref()?.state(who, cert?)
+}
+
+/// C-6: one co-sign step, sent like the sign-in (the console's header, no body). The name and
+/// the certificate are the card's, from the handshake; the node checks, signs with the card,
+/// decides and audits. The reply is the decision, a code and the new session state.
+fn cosign_post(
+    site: &Site,
+    head: &str,
+    step: CoSignStep,
+    card: Option<&Card>,
+    cert: Option<&[u8]>,
+) -> Reply {
+    let close = |code, reason, body: &[u8]| Reply {
+        bytes: reply(
+            code,
+            reason,
+            "text/plain; charset=utf-8",
+            body,
+            false,
+            false,
+        ),
+        keep_alive: false,
+    };
+    let headers: Vec<String> = head.lines().skip(1).map(str::to_ascii_lowercase).collect();
+    let header = |name: &str| {
+        headers.iter().find_map(|l| {
+            l.strip_prefix(&format!("{name}:"))
+                .map(|v| v.trim().to_string())
+        })
+    };
+    if header(ACK_HEADER).as_deref() != Some("1") {
+        return close(403, "Forbidden", b"co-sign comes from the console only");
+    }
+    if header("content-length").is_some_and(|v| v != "0") || header("transfer-encoding").is_some() {
+        return close(400, "Bad Request", b"no body");
+    }
+    let (Some(c), Some(cert)) = (card, cert) else {
+        return close(403, "Forbidden", b"no card holder");
+    };
+    let Some(desk) = site.cosign.as_ref() else {
+        return close(404, "Not Found", b"no co-sign on this node");
+    };
+    let (allowed, reason) = desk.step(step, &c.name, cert);
+    let view = site.signin.as_ref().map(|s| s.view(&c.name));
+    let state = desk.state(&c.name, cert);
+    let body = serde_json::json!({
+        "decision": if allowed { "ALLOW" } else { "DENY" },
+        "reason": reason_code(&reason),
+        "session": session_value(&c.name, view.as_ref(), state.as_ref()),
+    })
+    .to_string();
+    let (code, text) = if allowed {
+        (200, "OK")
+    } else {
+        (403, "Forbidden")
+    };
+    Reply {
+        bytes: reply(
+            code,
+            text,
+            "application/json",
+            body.as_bytes(),
+            false,
+            false,
+        ),
+        keep_alive: false,
+    }
+}
+
 fn reply(
     code: u16,
     reason: &str,
@@ -814,12 +1014,13 @@ fn handle(tcp: TcpStream, config: Arc<ServerConfig>, site: &Site) -> std::io::Re
         };
         let head: Vec<u8> = pending.drain(..end).collect();
         // C-3, C-7: the card holder and role, from the certificate the handshake verified.
-        let card = tls
+        let cert = tls
             .conn
             .peer_certificates()
             .and_then(|c| c.first())
-            .and_then(|c| Card::from_cert(c.as_ref()));
-        let r = respond_card(site, &head, card.as_ref());
+            .map(|c| c.as_ref().to_vec());
+        let card = cert.as_deref().and_then(Card::from_cert);
+        let r = respond_card_cert(site, &head, card.as_ref(), cert.as_deref());
         tls.write_all(&r.bytes)?;
         tls.flush()?;
         if !r.keep_alive {
@@ -845,6 +1046,7 @@ mod tests {
             signin: None,
             acks: None,
             failover: None,
+            cosign: None,
         }
     }
 
@@ -1355,7 +1557,8 @@ mod tests {
         assert_eq!(
             json_of(&r),
             serde_json::json!({"card": "Test Operator 01", "state": "VIEW_ONLY",
-                "reason": "NOT_SIGNED_IN", "can_sign_in": true, "expires_in_s": null})
+                "reason": "NOT_SIGNED_IN", "can_sign_in": true, "expires_in_s": null,
+                "cosign": null})
         );
         assert!(get_as(None).starts_with("HTTP/1.1 403"), "no card holder");
         // A node without sign-in (a core's console, C-1's plain server): VIEW ONLY.
@@ -1500,6 +1703,295 @@ mod tests {
         ] {
             assert_eq!(reason_code(bad), "REFUSED", "{bad}");
         }
+    }
+
+    /// C-6: stands in for the node's co-sign desk: records every step with the card's name and
+    /// certificate; allows a step only from the certificate it expects for that step.
+    #[allow(clippy::type_complexity)]
+    struct Desk6 {
+        seen: std::sync::Mutex<Vec<(CoSignStep, String, Vec<u8>)>>,
+        state: CoSignState,
+    }
+
+    impl CoSignDesk for Desk6 {
+        fn state(&self, _: &str, cert: &[u8]) -> Option<CoSignState> {
+            (cert != b"connected").then(|| self.state.clone())
+        }
+        fn step(&self, step: CoSignStep, who: &str, cert: &[u8]) -> (bool, String) {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((step, who.to_string(), cert.to_vec()));
+            match (step, cert) {
+                (CoSignStep::Request, b"op-cert") => (true, "WAITING_FOR_SUPERVISOR".into()),
+                (CoSignStep::Approve, b"sup-cert") => (true, "WAITING_FOR_OPERATOR".into()),
+                (CoSignStep::Confirm, b"op-cert") => (true, "CONTROL_GRANTED".into()),
+                _ => (false, "SAME_PERSON challenge=abcd sig=00".into()),
+            }
+        }
+    }
+
+    fn desk6() -> Arc<Desk6> {
+        Arc::new(Desk6 {
+            seen: std::sync::Mutex::new(Vec::new()),
+            state: CoSignState {
+                step: "WAITING_FOR_SUPERVISOR".into(),
+                operator: Some("Test Operator 01".into()),
+                supervisor: None,
+                step_expires_in_s: Some(58),
+                may: "APPROVE".into(),
+                last: None,
+                last_reason: None,
+                last_operator: None,
+                last_supervisor: None,
+            },
+        })
+    }
+
+    fn as_cert(s: &Site, req: &str, card: Option<&Card>, cert: Option<&[u8]>) -> String {
+        String::from_utf8(respond_card_cert(s, req.as_bytes(), card, cert).bytes).unwrap()
+    }
+
+    #[test]
+    fn the_session_carries_the_co_sign_for_the_card_in_the_reader() {
+        let desk = desk6();
+        let s = site()
+            .with_signin(Node::new("COSIGN_GRANT"))
+            .with_cosign(desk.clone());
+        let r = as_cert(
+            &s,
+            "GET /session HTTP/1.1\r\n\r\n",
+            Some(&sup()),
+            Some(b"sup-cert"),
+        );
+        assert!(r.starts_with("HTTP/1.1 200 OK"), "{r}");
+        let v = json_of(&r);
+        assert_eq!(
+            v["cosign"],
+            serde_json::json!({"step": "WAITING_FOR_SUPERVISOR", "operator": "Test Operator 01",
+                "supervisor": null, "step_expires_in_s": 58, "may": "APPROVE", "last": null,
+                "last_reason": null, "last_operator": null, "last_supervisor": null})
+        );
+        // Connected (the node says there is nothing to co-sign), or no certificate: null.
+        let r = as_cert(
+            &s,
+            "GET /session HTTP/1.1\r\n\r\n",
+            Some(&op()),
+            Some(b"connected"),
+        );
+        assert_eq!(json_of(&r)["cosign"], serde_json::Value::Null);
+        let r = as_cert(&s, "GET /session HTTP/1.1\r\n\r\n", Some(&op()), None);
+        assert_eq!(json_of(&r)["cosign"], serde_json::Value::Null);
+        assert!(
+            desk.seen.lock().unwrap().is_empty(),
+            "reading changes nothing"
+        );
+    }
+
+    #[test]
+    fn co_sign_codes_and_names_are_filtered_fail_closed() {
+        let mut c = desk6().state.clone();
+        c.step = "GRANT_EVERYTHING".into();
+        c.may = "ADMIN".into();
+        c.last = Some("nad1.ab.cd".into());
+        c.last_reason = Some("token=abc".into());
+        c.operator = Some("<img src=x>".into());
+        c.supervisor = Some("x".repeat(65));
+        c.last_operator = Some("Test Operator 01".into());
+        let v = cosign_value(Some(&c));
+        assert_eq!(v["step"], "NONE");
+        assert_eq!(v["may"], "NONE", "an unknown step is no button");
+        assert_eq!(v["last"], "REFUSED");
+        assert_eq!(v["last_reason"], "REFUSED");
+        assert_eq!(v["operator"], "UNKNOWN");
+        assert_eq!(v["supervisor"], "UNKNOWN");
+        assert_eq!(v["last_operator"], "Test Operator 01");
+        assert_eq!(shown_name("Test Supervisor 01"), "Test Supervisor 01");
+        assert_eq!(shown_name(""), "UNKNOWN");
+        assert_eq!(shown_name("a\nb"), "UNKNOWN");
+        assert_eq!(cosign_value(None), serde_json::Value::Null);
+    }
+
+    #[test]
+    fn each_co_sign_step_is_one_post_taken_by_the_card_in_the_handshake() {
+        let desk = desk6();
+        let s = site()
+            .with_signin(Node::new("COSIGN_GRANT"))
+            .with_cosign(desk.clone());
+        let post = |path: &str, extra: &str, card: Option<&Card>, cert: Option<&[u8]>| {
+            as_cert(&s, &ack_req(path, extra), card, cert)
+        };
+        let ok = post(
+            "/cosign/request",
+            "X-Nexus-Ack: 1\r\n",
+            Some(&op()),
+            Some(b"op-cert"),
+        );
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+        assert!(ok.contains("Cache-Control: no-store\r\n"));
+        assert!(!ok.to_ascii_lowercase().contains("set-cookie"));
+        let v = json_of(&ok);
+        assert_eq!(v["decision"], "ALLOW");
+        assert_eq!(v["reason"], "WAITING_FOR_SUPERVISOR");
+        assert_eq!(v["session"]["card"], "Test Operator 01");
+        assert_eq!(v["session"]["cosign"]["step"], "WAITING_FOR_SUPERVISOR");
+        let ok = post(
+            "/cosign/approve",
+            "x-nexus-ack: 1\r\n",
+            Some(&sup()),
+            Some(b"sup-cert"),
+        );
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "{ok}");
+        let ok = post(
+            "/cosign/confirm",
+            "X-Nexus-Ack: 1\r\n",
+            Some(&op()),
+            Some(b"op-cert"),
+        );
+        assert_eq!(json_of(&ok)["reason"], "CONTROL_GRANTED");
+        // A name or certificate in the request counts for nothing: the operator's card stays
+        // the operator's, and the node's refusal text (with a challenge in it) is a code only.
+        let forged = post(
+            "/cosign/approve",
+            "X-Nexus-Ack: 1\r\nX-Principal: Test Supervisor 01\r\nX-Card-Cert: sup-cert\r\n",
+            Some(&op()),
+            Some(b"op-cert"),
+        );
+        assert!(forged.starts_with("HTTP/1.1 403"), "{forged}");
+        let v = json_of(&forged);
+        assert_eq!(
+            (v["decision"].as_str(), v["reason"].as_str()),
+            (Some("DENY"), Some("REFUSED"))
+        );
+        assert!(
+            !forged.contains("challenge") && !forged.contains("sig="),
+            "{forged}"
+        );
+        assert_eq!(
+            *desk.seen.lock().unwrap(),
+            vec![
+                (
+                    CoSignStep::Request,
+                    "Test Operator 01".to_string(),
+                    b"op-cert".to_vec()
+                ),
+                (
+                    CoSignStep::Approve,
+                    "Test Supervisor 01".to_string(),
+                    b"sup-cert".to_vec()
+                ),
+                (
+                    CoSignStep::Confirm,
+                    "Test Operator 01".to_string(),
+                    b"op-cert".to_vec()
+                ),
+                (
+                    CoSignStep::Approve,
+                    "Test Operator 01".to_string(),
+                    b"op-cert".to_vec()
+                ),
+            ],
+            "name and certificate are the handshake's, passed to the node"
+        );
+        // Refused before reaching the node: not the console, a body, no card or certificate.
+        for (path, extra, card, cert, code) in [
+            (
+                "/cosign/request",
+                "",
+                Some(op()),
+                Some(&b"op-cert"[..]),
+                "403",
+            ),
+            (
+                "/cosign/request",
+                "X-Nexus-Ack: yes\r\n",
+                Some(op()),
+                Some(&b"op-cert"[..]),
+                "403",
+            ),
+            (
+                "/cosign/approve",
+                "X-Nexus-Ack: 1\r\n",
+                None,
+                Some(&b"sup-cert"[..]),
+                "403",
+            ),
+            (
+                "/cosign/approve",
+                "X-Nexus-Ack: 1\r\n",
+                Some(sup()),
+                None,
+                "403",
+            ),
+            (
+                "/cosign/confirm",
+                "X-Nexus-Ack: 1\r\nContent-Length: 4\r\n",
+                Some(op()),
+                Some(&b"op-cert"[..]),
+                "400",
+            ),
+            (
+                "/cosign/confirm",
+                "X-Nexus-Ack: 1\r\nTransfer-Encoding: chunked\r\n",
+                Some(op()),
+                Some(&b"op-cert"[..]),
+                "400",
+            ),
+            (
+                "/cosign/grant",
+                "X-Nexus-Ack: 1\r\n",
+                Some(op()),
+                Some(&b"op-cert"[..]),
+                "405",
+            ),
+            (
+                "/cosign/request/",
+                "X-Nexus-Ack: 1\r\n",
+                Some(op()),
+                Some(&b"op-cert"[..]),
+                "405",
+            ),
+            (
+                "/cosign",
+                "X-Nexus-Ack: 1\r\n",
+                Some(op()),
+                Some(&b"op-cert"[..]),
+                "405",
+            ),
+        ] {
+            let r = post(path, extra, card.as_ref(), cert);
+            assert!(
+                r.starts_with(&format!("HTTP/1.1 {code}")),
+                "{path} {extra:?}: {r}"
+            );
+        }
+        assert_eq!(
+            desk.seen.lock().unwrap().len(),
+            4,
+            "none of those reached the node"
+        );
+        // A node without a co-sign desk refuses the steps.
+        let r = as_cert(
+            &site(),
+            &ack_req("/cosign/request", "X-Nexus-Ack: 1\r\n"),
+            Some(&op()),
+            Some(b"op-cert"),
+        );
+        assert!(r.starts_with("HTTP/1.1 404"), "{r}");
+        // Only POST takes a step.
+        for m in ["GET", "PUT", "DELETE"] {
+            let r = as_cert(
+                &s,
+                &format!("{m} /cosign/confirm HTTP/1.1\r\nX-Nexus-Ack: 1\r\n\r\n"),
+                Some(&op()),
+                Some(b"op-cert"),
+            );
+            assert!(
+                r.starts_with("HTTP/1.1 404") || r.starts_with("HTTP/1.1 405"),
+                "{m}: {r}"
+            );
+        }
+        assert_eq!(desk.seen.lock().unwrap().len(), 4);
     }
 
     #[test]

@@ -31,21 +31,20 @@
 //!  every signed neighbour declined ─► nobody claims, CORE-6 marks the sector NO COVERAGE
 //! ```
 //!
-//! RH-3 (#374; blueprint 4.5, Q2): return home.
+//! RH-5 (#421): a second witness before re-homing.
 //!
 //! ```text
-//!  neighbour holds the site's feeds; it keeps reading the site hosts' beacons ([`SiteHealth`])
-//!     a beacon must be newer than any it saw before the loss (the beacon's sequence starts from
-//!     the clock, so a restarted host continues above its old numbers; a replay is refused)
-//!  site healthy (a host serving, no 3 missed beacons) for RETURN_STABLE_MS (60 s, as N-8)
-//!     ─► ready; a supervisor approves by name ([`may_return`]); anyone else is refused
-//!  return: still healthy? ─► release the feed route (the sensors go home; the neighbour keeps
-//!     its bindings) ─► site healthy for RETURN_CONFIRM_MS ─► the neighbour lets go of the
-//!     site's sensors ─► sensors_returned (approved_by)
-//!     the edge drops before or during the return ─► the route is claimed back (or never
-//!     released): the feeds stay on the neighbour, nothing unbound ─► return_aborted
-//!  RH-2's decline markers are cleared with the route ([`FeedRoute::release`]), or by a
-//!  neighbour that did not take the feeds once the site is healthy again ([`FeedRoute::clear_marks`])
+//!  the core posts, every WITNESS_EVERY_MS and at once on a change, to each signed neighbour
+//!     of each sector, sealed with that neighbour's own N-4 link keys ([`Witness`]):
+//!     {site, state LIVE | LOST | NO_COVERAGE | REHOMED, silent_ms (since it last heard the site)}
+//!  neighbour sees the site lost from its beacons ─► waits for the core ([`judge_witness`]):
+//!     the core says LOST / NO_COVERAGE (fresh) ─► AGREE: claim (the hold-off counts from here)
+//!     the core still hears the site at the deadline ─► SITE_LIVE_AT_CORE: no claim, audited,
+//!        advisory naming the cut link (site ↔ neighbour)
+//!     nothing fresh from the core by the deadline ─► MISSING: no claim (stay safe); CORE-6
+//!        declares NO COVERAGE
+//!  the site's signed configuration says whether the core is needed ("witness": "core", the
+//!  default) or not ("none": beacons only, as RH-1), so only the configuration key can drop it
 //! ```
 //!
 //! Pure logic and std only (plus OP-1's signature check); the edge service runs the threads.
@@ -116,6 +115,26 @@ pub struct SiteConfig {
     /// Who signed it off (recorded in the audit log).
     pub set_by: String,
     pub issued_utc: String,
+    /// RH-5: who must agree before a neighbour claims (signed; the core by default).
+    pub witness: WitnessRule,
+}
+
+/// RH-5 (#421): the second witness a neighbour needs before it claims the site's feeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WitnessRule {
+    /// The core must also hold the site LOST (the default when the configuration says nothing).
+    Core,
+    /// Beacons only (RH-1): only where the signed configuration says so.
+    None,
+}
+
+impl WitnessRule {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::None => "none",
+        }
+    }
 }
 
 impl SiteConfig {
@@ -330,6 +349,18 @@ pub fn verify(file: &[u8], key: &VerifyingKey, site_id: &str) -> Result<SiteConf
         ));
     }
     let set_by = field("set_by")?;
+    // RH-5: absent means the core must agree (fail closed); anything but the two words is
+    // refused, never read as "none".
+    let witness = match c.get("witness") {
+        None => WitnessRule::Core,
+        Some(Value::String(w)) if w == "core" => WitnessRule::Core,
+        Some(Value::String(w)) if w == "none" => WitnessRule::None,
+        Some(w) => {
+            return Err(ConfigError::Malformed(format!(
+                "witness must be \"core\" or \"none\", not {w}"
+            )))
+        }
+    };
     Ok(SiteConfig {
         site_id: configured,
         hosts,
@@ -337,6 +368,7 @@ pub fn verify(file: &[u8], key: &VerifyingKey, site_id: &str) -> Result<SiteConf
         sensors,
         set_by,
         issued_utc: field("issued_utc")?,
+        witness,
     })
 }
 
@@ -1080,6 +1112,147 @@ impl Note {
             .filter(|s| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_graphic()))
             .ok_or(BAD)?;
         Ok(Note::new(kind, site))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// RH-5 (#421): the core as a second witness
+// ---------------------------------------------------------------------------------------------
+
+/// The witness statement's schema (inside an envelope sealed with the neighbour's own link
+/// keys, `nexus_track_link::seal_witness`).
+pub const WITNESS_SCHEMA: &str = "nad.rehome-witness.v1";
+/// The core posts each sector's state to its signed neighbours this often (and at once when it
+/// changes).
+pub const WITNESS_EVERY_MS: u64 = 250;
+/// A statement older than this (by when the neighbour received it) says nothing.
+pub const WITNESS_FRESH_MS: u64 = 750;
+/// How long after it sees the site lost a neighbour waits for the core to agree. The core
+/// declares a site LOST after 1 s without a sealed message (CORE-6, `SITE_SILENT_MS`), so a
+/// real loss is agreed by about 1.1 s; past this the 2 s re-home budget could not be met.
+pub const WITNESS_WAIT_MS: u64 = 1_500;
+/// The core still "hears" the site if its last sealed message is this recent (CORE-6's
+/// `SITE_SILENT_MS`).
+pub const CORE_SILENT_MS: u64 = 1_000;
+
+/// What the core says about a site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreSays {
+    Live,
+    Lost,
+    NoCoverage,
+    Rehomed,
+}
+
+impl CoreSays {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "LIVE",
+            Self::Lost => "LOST",
+            Self::NoCoverage => "NO_COVERAGE",
+            Self::Rehomed => "REHOMED",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "LIVE" => Self::Live,
+            "LOST" => Self::Lost,
+            "NO_COVERAGE" => Self::NoCoverage,
+            "REHOMED" => Self::Rehomed,
+            _ => return None,
+        })
+    }
+}
+
+/// One statement from the core to one neighbour about one site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Witness {
+    pub site: String,
+    pub says: CoreSays,
+    /// How long the core had gone without a sealed message from the site.
+    pub silent_ms: u64,
+}
+
+impl Witness {
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({"schema": WITNESS_SCHEMA, "site": self.site,
+            "state": self.says.as_str(), "silent_ms": self.silent_ms})
+    }
+
+    /// Reads a statement; anything not exactly this form is refused (and says nothing).
+    pub fn from_json(v: &Value) -> Option<Self> {
+        if v.get("schema").and_then(Value::as_str) != Some(WITNESS_SCHEMA) {
+            return None;
+        }
+        Some(Witness {
+            site: v
+                .get("site")?
+                .as_str()
+                .filter(|s| !s.is_empty())?
+                .to_string(),
+            says: CoreSays::parse(v.get("state")?.as_str()?)?,
+            silent_ms: v.get("silent_ms")?.as_u64()?,
+        })
+    }
+}
+
+/// The neighbour's judgement of the two witnesses after its beacons said the site is lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Judged {
+    /// Both agree: claim. `at_ms` is when the core's agreement arrived.
+    Agree { at_ms: u64, says: CoreSays },
+    /// Not yet: keep waiting.
+    Wait,
+    /// The core still hears the site: only the link to this neighbour is cut. No claim.
+    SiteLiveAtCore { silent_ms: u64 },
+    /// Nothing fresh from the core by the deadline: no claim (stay safe).
+    Missing,
+}
+
+impl Judged {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Agree { .. } => "WITNESSES_AGREE",
+            Self::Wait => "WITNESS_WAIT",
+            Self::SiteLiveAtCore { .. } => "REHOME_WITNESS_SITE_LIVE",
+            Self::Missing => "REHOME_WITNESS_MISSING",
+        }
+    }
+}
+
+/// RH-5: the decision, at `now_ms`, for a site the beacons said was lost at `observed_ms`, from
+/// the latest statement about it (`latest`: the statement and when it was received; already
+/// opened and checked). Only a statement received after the loss was seen can agree.
+pub fn judge_witness(observed_ms: u64, now_ms: u64, latest: Option<(&Witness, u64)>) -> Judged {
+    let fresh = latest.filter(|(_, rx)| now_ms.saturating_sub(*rx) <= WITNESS_FRESH_MS);
+    if let Some((w, rx)) = fresh {
+        // REHOMED: the core held the site LOST and another neighbour already carries it; the
+        // site is gone all the same (the atomic claim then stands this neighbour back).
+        if rx >= observed_ms
+            && matches!(
+                w.says,
+                CoreSays::Lost | CoreSays::NoCoverage | CoreSays::Rehomed
+            )
+        {
+            return Judged::Agree {
+                at_ms: rx,
+                says: w.says,
+            };
+        }
+    }
+    if now_ms.saturating_sub(observed_ms) < WITNESS_WAIT_MS {
+        return Judged::Wait;
+    }
+    match fresh {
+        Some((w, _)) if w.says == CoreSays::Live && w.silent_ms < CORE_SILENT_MS => {
+            Judged::SiteLiveAtCore {
+                silent_ms: w.silent_ms,
+            }
+        }
+        // LIVE but already silent for a second (about to be declared LOST), or a statement
+        // from before the loss was seen: nothing that agrees, so no claim.
+        _ => Judged::Missing,
     }
 }
 

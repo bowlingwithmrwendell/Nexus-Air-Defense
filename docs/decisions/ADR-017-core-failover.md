@@ -109,6 +109,14 @@ Testing CORE-5 showed that 12 s into a site outage, the surviving core went DEGR
 
 Both cores share one store, so handing over cannot make the other core better off. A core now hands over (for DEGRADED, a predicted failure, or "Fail over now") only if it heard the other core within the last 500 ms. Otherwise it stays active, logs `core_handover_held` (`NO_OTHER_CORE`), and the DEGRADED alert stands. "Fail over now" with no other core running is refused and audited (`FAIL_OVER_REFUSED NO_OTHER_CORE`). The cluster test `a_long_site_outage_never_hands_over_to_a_core_that_is_down` holds this.
 
+## Never fail back automatically (#415)
+
+A cut-and-restore test of the primary's site (#415) found the secondary handing the lease to the primary with nobody's approval. Core B was active (the primary standing by, as in the C-7 test) when core A's site was cut. Restored 5 s later, A's store server was back but not yet current, so B's "store server lost > 5 s" rule (CORE-2) still fired after the restore (20–130 ms after it in the failing runs, up to 470 ms in others). When A's core had already restarted and been heard, B handed over to it: A was writing 160–310 ms after the restore, with no supervisor's approval and no stable period (its copy had been complete for 140–290 ms, against the 60 s rule). Seen in 3 of 7 runs at a 5 s delay; never when A's site was cut while A was active (13 delays from 0 to 6 s), because B's 5 s count then starts only once B holds the lease.
+
+When the active core is not the primary, the only core it can hand over to is the primary, and that is a failback. An automatic trigger (DEGRADED, or a predicted failure) on that core no longer hands over: it stays active, logs `core_handover_held` (`FAILBACK_NEEDS_APPROVAL`), and the DEGRADED alert stands. The supervisor can then approve the failback through the checks of CORE-5 (resynced, stable, fresh). The primary still hands over automatically to the secondary as before.
+
+**"Fail over now" on the secondary (#449).** On the secondary, "Fail over now" also goes to the primary, so it is a failback too. It is refused, and audited, with the CORE-5 refusal `PRIMARY_NOT_RESYNCED` until the primary is failback ready (`NO_OTHER_CORE` while the primary is not heard at all). The console does not offer it until then (`fail_over_now` false; the panel's failback line says why). Once accepted, it is carried out as a failback (`core_failback_started`; it aborts and stays active if the primary does not take over within 1 s). On the primary, "Fail over now" is unchanged. Cluster test `fail_over_now_on_the_secondary_waits_for_the_primary_to_be_failback_ready`. The cluster test `a_primary_site_cut_and_restored_never_fails_back_without_approval` holds this (50 runs at the failing delay).
+
 ## Consequences
 
 - Edges and consoles must know both cores' addresses (already true for edges via `connect_cluster`).
@@ -123,3 +131,4 @@ Both cores share one store, so handing over cannot make the other core better of
 - [ ] Write buffer limit: 10,000 writes or 30 s, then refuse with a P1
 - [ ] Failback only on an operator's request, once the primary's copy is complete (CORE-5)
 - [ ] A degraded core with no other core running stays active instead of handing over
+- [ ] A degraded (or predicted-failing) secondary never hands back to the primary on its own; failback stays the supervisor's decision (#415)

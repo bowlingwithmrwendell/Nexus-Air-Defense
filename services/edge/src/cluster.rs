@@ -23,21 +23,27 @@
 //!
 //! The BMC is simulated by the harness (power off kills the host's process). The fence list it
 //! keeps is the only way a host is fenced or unfenced; no host can unfence itself.
+//!
+//! HZ-5 (#384): a key store that fails (removed, locked, missing at start) makes the host
+//! untrusted (`crate::trust`). Every heartbeat and frame tag goes through the key store, so a
+//! primary finds out within one heartbeat and stands down; with no signed heartbeat the standby
+//! sees 3 misses, fences it and takes over. A standby whose key store fails stands down and never
+//! takes over: it checks its own key store before it fences anyone.
 
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
-use nexus_keystore::{KeyStore, SecretKey, SecretKind};
+use nexus_keystore::{KeyStore, KeyStoreError, SecretKey, SecretKind};
 use nexus_security::access::{audit_event, Decision, LoginRequest};
 use nexus_standby::{
     frame, Cause, Detector, DetectorConfig, FrameReader, Heartbeat, Mac, Op, Verdict, Vip,
 };
 use serde_json::{json, Value};
 
-use crate::link;
+use crate::{hb_rx, link, trust};
 
 /// Replication frames the primary may queue for a standby that is slow or not yet connected.
 /// Past this the standby is out of step: the primary says so and stops replicating.
@@ -46,6 +52,10 @@ pub const QUEUE: usize = 1 << 16;
 pub const CATCH_UP_MS: u64 = 20;
 /// A refused heartbeat raises at most one Warning a minute (every one is still logged).
 pub const REFUSED_ALERT_EVERY_MS: u64 = 60_000;
+
+/// #457: the most queued heartbeats read in one pass before the detector decides (far more
+/// than can queue at 20 a second; a flood of junk cannot hold the loop).
+const DRAIN_MAX: usize = 64;
 /// N-8: how long a standby waits for the BMC to confirm the failed primary is off.
 pub const FENCE_WAIT_MS: u64 = 60;
 /// N-8: who P1 alerts about the site go to.
@@ -87,19 +97,47 @@ impl Role {
 /// RH-1: the beacon to the neighbours uses this same open key store (a second one in the
 /// process would log the token out and in again, invalidating this one's key handles).
 pub(crate) struct StoreMac {
-    pub(crate) store: Mutex<KeyStore>,
+    pub(crate) store: TrustedStore,
     key: SecretKey,
+}
+
+/// HZ-5: the open key store, handed out only while this host is trusted. Once any key store
+/// call has failed, nothing more is signed or checked with it, even if the store comes back.
+pub(crate) struct TrustedStore(Mutex<KeyStore>);
+
+impl TrustedStore {
+    pub(crate) fn lock(&self) -> Result<MutexGuard<'_, KeyStore>, String> {
+        trust::node().check()?;
+        self.0
+            .lock()
+            .map_err(|_| "key store lock poisoned".to_string())
+    }
+}
+
+/// What a probe tags: nothing secret, only proof that the key store still answers.
+const PROBE: &[u8] = b"nad-hz5-key-store-probe";
+
+impl StoreMac {
+    /// HZ-5: the key store still works (one tag). A failure makes this host untrusted.
+    fn probe(&self) -> Result<(), String> {
+        self.tag(PROBE).map(|_| ())
+    }
+}
+
+fn failed(during: &'static str, e: &KeyStoreError) -> String {
+    trust::node().failed(during, e)
 }
 
 impl Mac for StoreMac {
     fn tag(&self, m: &[u8]) -> Result<Vec<u8>, String> {
-        let s = self.store.lock().map_err(|_| "key store lock poisoned")?;
-        s.hmac_sha384(&self.key, m).map_err(|e| e.to_string())
+        let s = self.store.lock()?;
+        s.hmac_sha384(&self.key, m)
+            .map_err(|e| failed("heartbeat or replication tag", &e))
     }
     fn check(&self, m: &[u8], t: &[u8]) -> Result<bool, String> {
-        let s = self.store.lock().map_err(|_| "key store lock poisoned")?;
+        let s = self.store.lock()?;
         s.hmac_sha384_verify(&self.key, m, t)
-            .map_err(|e| e.to_string())
+            .map_err(|e| failed("heartbeat or replication check", &e))
     }
 }
 
@@ -124,6 +162,10 @@ pub struct State {
     pub detected: bool,
     /// N-8: this host has marked itself DEGRADED (harness fault): it will not take the site.
     pub degraded: bool,
+    /// HZ-5: this host's key store failed and it has stood down (it stays down).
+    pub untrusted: bool,
+    /// #457: how heartbeat arrival is timed here ("kernel", or "receive_time" as a fallback).
+    pub rx_stamp: &'static str,
     /// N-8: where the heartbeats go (the other host).
     peer_hb: SocketAddr,
     /// N-8: the site's BMC (simulated by the harness).
@@ -251,12 +293,19 @@ pub fn start(
     let kcfg = KeyStoreConfig::from_env().map_err(|e| e.to_string())?;
     let pin = pin_from_env("SOFTHSM_USER_PIN").map_err(|e| e.to_string())?;
     let sh = shared.clone();
+    // HZ-5: a host that starts without a working key store (removed, missing, locked) is
+    // untrusted: it takes no part in the pair, and says so.
+    let untrusted = |e: KeyStoreError| {
+        trust::node().record("start", &e);
+        trust::node().announce(&shared, &node, "this host takes no part in the site's pair");
+        format!("NODE_UNTRUSTED: {e}")
+    };
     let store = KeyStore::open(&kcfg, &pin, link::NODE_ID, &mut |event| {
         let mut s = sh.lock().unwrap();
         let t = link::now_ms(&s);
         link::audit(&mut s, t, event);
     })
-    .map_err(|e| e.to_string())?;
+    .map_err(untrusted)?;
     let label = key_label();
     // `generate` (CI) makes the key only if it is missing: a second key with the same label
     // would make it unusable (AmbiguousKey). In the field it comes from the key ceremony.
@@ -266,11 +315,12 @@ pub fn start(
         }
         other => other,
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(untrusted)?;
     let mac = Arc::new(StoreMac {
-        store: Mutex::new(store),
+        store: TrustedStore(Mutex::new(store)),
         key,
     });
+    trust::node().check()?;
 
     let sock = UdpSocket::bind(("127.0.0.1", hb_port))
         .map_err(|e| format!("heartbeat port {hb_port}: {e}"))?;
@@ -297,6 +347,8 @@ pub fn start(
             vip,
             detected: false,
             degraded: false,
+            untrusted: false,
+            rx_stamp: "none",
             peer_hb,
             bmc,
             cfg,
@@ -367,8 +419,10 @@ impl Cluster {
             "last_heartbeat_ms": c.detector.last_heartbeat_ms(),
             "heartbeats_sent": c.heartbeats_sent,
             "refused": c.refused,
+            "heartbeat_rx_stamp": c.rx_stamp,
             "attestation_ok": c.attestation_ok,
             "degraded": c.degraded,
+            "trusted": !c.untrusted && trust::node().failure().is_none(),
             "fenced": c.vip.fenced(&c.node),
             "rep_written": self.rep_written.load(Ordering::SeqCst),
             "rep_applied": self.rep_applied.load(Ordering::SeqCst),
@@ -395,7 +449,8 @@ impl Cluster {
             }
             "restore_attestation" => {
                 // The fault is cleared; the role does not change (re-admission is a person's step).
-                c.attestation_ok = true;
+                // HZ-5: an untrusted host stays untrusted.
+                c.attestation_ok = !c.untrusted;
             }
             "degrade" => {
                 c.degraded = true;
@@ -480,9 +535,19 @@ impl Cluster {
                 }
             }
             let mut events = vec![];
+            let mut stood_down = None;
             {
                 let mut c = self.state.lock().unwrap();
                 let now = ms(self.started);
+                // HZ-5: the key store failed (here or anywhere in this host): stand down now.
+                if !c.untrusted && trust::node().failure().is_some() {
+                    c.untrusted = true;
+                    c.attestation_ok = false;
+                    stood_down = Some(c.role);
+                    if matches!(c.role, Role::Primary | Role::Standby) {
+                        c.role = Role::Failed;
+                    }
+                }
                 if c.role == Role::Primary {
                     if let Ok(Some(owner)) = c.vip.owner() {
                         if owner != c.node {
@@ -495,7 +560,9 @@ impl Cluster {
                         }
                     }
                 }
-                let sends = matches!(c.role, Role::Primary | Role::Failed) && !c.suppressed;
+                // An untrusted host sends nothing: it has no key to sign with, and no other.
+                let sends =
+                    matches!(c.role, Role::Primary | Role::Failed) && !c.suppressed && !c.untrusted;
                 if sends && c.drop_next > 0 && timer {
                     c.drop_next -= 1;
                 } else if sends {
@@ -520,6 +587,12 @@ impl Cluster {
                     }
                 }
             }
+            if let Some(was) = stood_down {
+                self.stand_down_untrusted(was);
+            } else if !self.state.lock().unwrap().untrusted && trust::node().failure().is_some() {
+                // This heartbeat's own tag failed: stand down now, not at the next tick.
+                let _ = self.wake.try_send(());
+            }
             if !events.is_empty() {
                 let deposed = events.iter().any(|e| e["kind"] == "vip_lost");
                 let mut s = self.shared.lock().unwrap();
@@ -539,8 +612,30 @@ impl Cluster {
     }
 
     /// Standby: every heartbeat checked; misses counted; takeover on failure.
+    ///
+    /// #457: a heartbeat counts from when it *arrived* (the kernel's timestamp), and every
+    /// heartbeat already waiting in the socket is read before the detector is asked anything.
+    /// So a standby whose own thread was held up (a paused VM, a loaded host) does not take
+    /// the primary's queued heartbeats for silence. A primary that really is silent is still
+    /// declared failed at 3 intervals + grace (4.2): nothing arrives to read.
     fn receive(self, sock: Arc<UdpSocket>) {
         let mut buf = [0u8; 512];
+        let stamp = hb_rx::enable(&sock);
+        {
+            self.state.lock().unwrap().rx_stamp = stamp.as_str();
+            let t = ms(self.started);
+            let note = match stamp {
+                hb_rx::Stamp::Kernel => "heartbeat arrival stamped by the kernel",
+                hb_rx::Stamp::ReceiveTime => {
+                    "no kernel timestamps on this host: heartbeat arrival is the receive time"
+                }
+            };
+            push(
+                &self.shared,
+                vec![json!({"kind": "heartbeat_rx_stamp", "t_ms": t,
+                            "stamp": stamp.as_str(), "detail": note})],
+            );
+        }
         loop {
             if self.stop.load(Ordering::SeqCst) {
                 return;
@@ -549,12 +644,35 @@ impl Cluster {
             let now = ms(self.started);
             let wait = deadline.map_or(50, |d| d.saturating_sub(now)).clamp(1, 50);
             let _ = sock.set_read_timeout(Some(Duration::from_millis(wait)));
-            let got = sock
-                .recv_from(&mut buf)
-                .ok()
-                .map(|(n, _)| buf[..n].to_vec());
-            let rx = ms(self.started);
-            let decoded = got.map(|w| Heartbeat::decode(&w, &*self.mac));
+            // Wait for one datagram (up to the next deadline). Then, whatever that wait gave,
+            // read every one already queued: a wait that "timed out" while this thread was held
+            // up can still leave heartbeats in the socket (found in the 20-run check).
+            let mut got = vec![];
+            let stamp_read = |d: hb_rx::Datagram, got: &mut Vec<(u64, Vec<u8>)>| {
+                let read_at = ms(self.started);
+                let age = d.age.as_millis() as u64;
+                got.push((read_at.saturating_sub(age), d.bytes));
+            };
+            if let Ok(Some(d)) = hb_rx::recv(&sock, &mut buf, true) {
+                stamp_read(d, &mut got);
+            }
+            while got.len() < DRAIN_MAX {
+                match hb_rx::recv(&sock, &mut buf, false) {
+                    Ok(Some(d)) => stamp_read(d, &mut got),
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            let decoded: Vec<_> = got
+                .into_iter()
+                .map(|(rx, w)| (rx, Heartbeat::decode(&w, &*self.mac)))
+                .collect();
+            let mut rx = ms(self.started);
+            if trust::node().failure().is_some() {
+                // HZ-5: this standby's key store failed. It cannot tell a live primary from a
+                // dead one, so it never takes over; the heartbeat thread stands it down now.
+                let _ = self.wake.try_send(());
+                return;
+            }
             let mut events = vec![];
             let mut failed = None;
             let mut alert_refused = None;
@@ -564,27 +682,31 @@ impl Cluster {
                     return;
                 }
                 let mut verdicts = vec![];
-                let refused = match decoded {
-                    None => None,
-                    Some(Err(e)) => Some(format!("KEY_STORE: {e}")),
-                    Some(Ok(Err(r))) => Some(r.code().to_string()),
-                    Some(Ok(Ok(hb))) => match c.detector.on_heartbeat(&hb, rx) {
-                        Ok(v) => {
-                            verdicts.extend(v);
-                            None
+                for (at, decoded) in decoded {
+                    rx = at;
+                    let refused = match decoded {
+                        Err(e) => Some(format!("KEY_STORE: {e}")),
+                        Ok(Err(r)) => Some(r.code().to_string()),
+                        Ok(Ok(hb)) => match c.detector.on_heartbeat(&hb, at) {
+                            Ok(v) => {
+                                verdicts.extend(v);
+                                None
+                            }
+                            Err(r) => Some(r.code().to_string()),
+                        },
+                    };
+                    if let Some(reason) = refused {
+                        c.refused += 1;
+                        events.push(
+                            json!({"kind": "heartbeat_refused", "t_ms": at, "reason": reason}),
+                        );
+                        let due = c
+                            .refused_alert_ms
+                            .is_none_or(|t| at.saturating_sub(t) >= REFUSED_ALERT_EVERY_MS);
+                        if due {
+                            c.refused_alert_ms = Some(at);
+                            alert_refused = Some(reason);
                         }
-                        Err(r) => Some(r.code().to_string()),
-                    },
-                };
-                if let Some(reason) = refused {
-                    c.refused += 1;
-                    events.push(json!({"kind": "heartbeat_refused", "t_ms": rx, "reason": reason}));
-                    let due = c
-                        .refused_alert_ms
-                        .is_none_or(|t| rx.saturating_sub(t) >= REFUSED_ALERT_EVERY_MS);
-                    if due {
-                        c.refused_alert_ms = Some(rx);
-                        alert_refused = Some(reason);
                     }
                 }
                 verdicts.extend(c.detector.poll(ms(self.started)));
@@ -643,6 +765,8 @@ impl Cluster {
             std::thread::sleep(Duration::from_millis(1));
         }
         let applied = self.rep_applied.load(Ordering::SeqCst);
+        // HZ-5: a standby that cannot sign must not take the site: check its key store first.
+        let key_store_ok = self.mac.probe().is_ok();
         let (node, peer, attested, degraded, bmc) = {
             let c = self.state.lock().unwrap();
             (
@@ -653,14 +777,19 @@ impl Cluster {
                 c.bmc,
             )
         };
-        if !attested || degraded {
+        if !key_store_ok || !attested || degraded {
             // A standby that is not healthy itself must not take the site (fail closed). The
             // site is not hidden: P1 to the operators, and the core hears it in a health report.
-            let indicator = if attested {
+            let indicator = if !key_store_ok {
+                "KEYSTORE_FAILED"
+            } else if attested {
                 "STANDBY_DEGRADED"
             } else {
                 "HSM_ATTESTATION_FAILED"
             };
+            if !key_store_ok {
+                let _ = self.wake.try_send(()); // stand down (heartbeat thread)
+            }
             self.refuse(
                 &node,
                 &peer,
@@ -746,6 +875,28 @@ impl Cluster {
                                link::EDGE_NODE_ID, cause.code())}));
         // The core hears that the site now runs on one host.
         link::report_health(&mut s, t, "FAILOVER_ACTIVE");
+    }
+
+    /// HZ-5: this host's key store failed. It has stopped signing and sealing (the trust latch),
+    /// takes no sensor input and replicates nothing; logged, audited and a P1 raised.
+    fn stand_down_untrusted(&self, was: Role) {
+        let node = self.state.lock().unwrap().node.clone();
+        let consequence = match was {
+            Role::Primary => "primary stood down; the standby takes over",
+            Role::Standby => "standby stood down; it will not take over (the site has no standby)",
+            _ => "this host cannot serve the site",
+        };
+        {
+            let mut s = self.shared.lock().unwrap();
+            let t = link::now_ms(&s);
+            if was == Role::Primary {
+                s.replicate = None;
+            }
+            s.events
+                .push(json!({"kind": "stood_down", "t_ms": t, "node": node,
+                                 "role": was.as_str(), "reason": "KEYSTORE_FAILED"}));
+        }
+        trust::node().announce(&self.shared, &node, consequence);
     }
 
     /// No takeover: logged, audited, a P1 to the operators and a health report to the core.
@@ -849,11 +1000,15 @@ impl Cluster {
             let c = self.state.lock().unwrap();
             (c.node.clone(), c.attestation_ok && !c.degraded, c.role)
         };
+        // HZ-5: the host's key store is checked again (one tag); it must work to come back.
+        let key_store_ok = role != Role::Candidate || self.mac.probe().is_ok();
         let mut s = self.shared.lock().unwrap();
         let t = link::now_ms(&s);
-        if role != Role::Candidate || !ok {
+        if role != Role::Candidate || !ok || !key_store_ok {
             let reason = if role != Role::Candidate {
                 "NOT_A_CANDIDATE"
+            } else if !key_store_ok {
+                "KEYSTORE_FAILED"
             } else {
                 "ATTESTATION_INVALID"
             };
@@ -902,6 +1057,7 @@ impl Cluster {
             if !c.attestation_ok {
                 return Err("attestation failed".into());
             }
+            trust::node().check()?;
             c.peer = peer.clone();
             c.detector = Detector::new(c.cfg, &peer);
             c.role = Role::Standby;

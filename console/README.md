@@ -39,6 +39,36 @@ C-5 (#376): card sign-in and session state. The banner always ends in **CONTROL*
  cut off from the core: VIEW ONLY, sign-in refused (no cached logins); link back: sign in again
 ```
 
+C-4 (#375): declutter filters (ADR-022). Page memory only, no request added.
+
+```text
+ DECLUTTER ▸ (left)   hide by classification, altitude band, sensor source, alert tier
+   never hidden (Q3): HOSTILE and UNKNOWN tracks, WARNING and P1 alerts, even if tampered with
+   the filters belong to the card GET /session names; dropped at sign-out, card change,
+   a lost session answer (1 s) and reload
+ ┃ FILTERS ON: 37 tracks hidden · 4 alert lines hidden ┃  top of the scope, while any filter is on
+ ┃ Hiding: FRIENDLY · below 10,000 ft · ADVISORY ...    ┃  [ CLEAR ALL FILTERS ]
+```
+
+C-6 (#377): the isolated co-sign. While the site is cut off, `/session` also carries the
+co-sign, and a panel bottom left shows it (an edge's console has no failover panel there).
+The console has one card reader; each step is one card in it and one press:
+
+```text
+ 1  operator's card    [ Ask a supervisor to co-sign ]   POST /cosign/request  (signed in before the cut)
+ 2  supervisor's card  [ Co-sign for … with your card ]  POST /cosign/approve  (a different person,
+                                                          a supervisor's card, read on this console)
+ 3  operator's card    [ Confirm with your card ]        POST /cosign/confirm  → A-5a grants ≤ 15 min
+    steps 1-3 within 60 s, or the request lapses. The node says which one button this card gets.
+ under the grant:  CONTROL (co-signed by Test Supervisor 01) · 14:59 left   [ Renew: … ]  (a new co-sign)
+ 0:00:             VIEW ONLY at once on the page, without waiting for the node; "ENDED" in warning colour
+ every step, allowed or refused, is audited by name on the node; replies carry codes and names only
+```
+
+Card swap on the kiosk: the browser must present the card now in the reader on each new
+connection (each step's POST closes its connection). Checking this on the real kiosk is part
+of the manual test.
+
 | Folder | What |
 |---|---|
 | `src/` | `app.ts` (the scope), `index.html`, `theme.css` |

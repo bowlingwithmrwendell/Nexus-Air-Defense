@@ -64,11 +64,11 @@ tests/                       one file per plan section; test_zz_plan_status.py k
 | 4.2 N+1 failover | 8 of 8 | — |
 | 4.3 Core failover | 7 of 8 | TC-4.3-06 manual |
 | 4.4 Breach containment | 8 of 9 | TC-4.4-06 manual |
-| Gap analysis | 10 of 16 | G-02, G-03, G-06, G-15; G-13 and G-16 manual |
+| Gap analysis | 11 of 16 | G-02, G-03, G-06, G-15; G-16 manual (G-13 hybrid since HZ-5: services automated, staging run sheet) |
 | Scalability 3.4 | 3 of 8 | S-03, S-04, S-05, S-06; S-07 manual |
-| **Total** | **45 of 59** | 10 to build, 5 manual |
+| **Total** | **46 of 59** | 10 to build, 4 manual |
 
-Against the simulator: **59 plan and harness checks pass, with 0 expected failures**. The 15 cases not yet automated or manual-only are listed as skips with the reason. `test_zz_plan_status.py` fails if the catalog stops matching the plan's 59 cases and 33/21/5 split.
+Against the simulator: **59 plan and harness checks pass, with 0 expected failures**. The 14 cases not yet automated or manual-only are listed as skips with the reason. `test_zz_plan_status.py` fails if the catalog stops matching the plan's 59 cases and 33/22/4 split.
 
 The four gap cases that were TBD are now real pass/fail tests of the approved design decisions (`Design-Decisions.MD`, folded into `Architecture.MD`):
 

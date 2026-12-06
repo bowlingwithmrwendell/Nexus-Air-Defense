@@ -37,8 +37,10 @@
 //   2026-11-28, option A). Since C-5, GET /session and one POST /signin ("Sign in with card").
 //   The node takes the name from the card and audits it. Since C-7, a console served from a
 //   core also has the two failover controls (below), shown only to a shift supervisor's card
-//   and checked again by the core. No other button, form or command exists: no control is
-//   offered without a verified session.
+//   and checked again by the core. Since C-6, three co-sign steps (POST /cosign/request,
+//   /approve, /confirm), one button at a time, as the node allows. No other button, form or
+//   command exists: no control is offered without a verified session. (C-4's declutter
+//   buttons change only what this page draws; they send nothing and keep nothing.)
 //
 // C-3 (#215): tiered alerts, beside the scope.
 //
@@ -64,6 +66,22 @@
 //   is shown the two buttons; each is one click, one POST, no confirmation step (as C-3's
 //   acknowledgment). The core checks the card's role again, refuses anyone else and audits
 //   every request by name. Failback is enabled only while the primary reports itself ready.
+// C-6 (#377): the isolated co-sign, bottom left (an edge's console has no failover panel).
+//
+//   ┌ SUPERVISOR CO-SIGN ─────────────────────────────────────┐
+//   │ Cut off from the core: control needs a supervisor on    │
+//   │ site to co-sign, for at most 15 minutes.                 │
+//   │ 1 ✓ Test Operator 01 asked  2 ✓ Test Supervisor 01 co-signed  3 … operator confirms │
+//   │ [ Confirm with your card ]           0:48 left to finish │
+//   └──────────────────────────────────────────────────────────┘
+//   under the grant:  CONTROL (co-signed by Test Supervisor 01) · 14:59 left   [ Renew … ]
+//   ended:            Co-signed control ENDED at 0:00 · VIEW ONLY · a new co-sign is needed
+//
+//   One card in the reader, one press per step: the operator's card asks, a supervisor's card
+//   co-signs (a different person, read on this same console: on site), the operator's card
+//   confirms. The node says which one button this card gets; it checks again and audits every
+//   step. The countdown runs on the page between answers, and at 0:00 the page shows VIEW ONLY
+//   at once, without waiting for the node (fail closed).
 // - Every function that does arithmetic is exported and tested without a browser.
 
 /** Default display range: the radius from the node to the edge of the scope, in nautical miles. */
@@ -124,6 +142,10 @@ export interface Track {
   stale: boolean;
   /** R-6: the nearest airfield within 10 NM (its ICAO code or LID), or null. */
   near: string | null;
+  /** C-4: the track's classification; UNKNOWN from a node that does not say. */
+  class: Classification;
+  /** C-4: every sensor that has updated the track ("sac/sic"); empty from a node that does not say. */
+  sources: string[];
 }
 
 /** R-6: one airfield on the map layer, east/north of the node in NM. */
@@ -275,9 +297,16 @@ export function parseFrame(text: string): Frame | null {
     if (!strOrNull(r.squawk) || !strOrNull(r.callsign) || typeof r.stale !== "boolean") return null;
     const near = r.near === undefined ? null : r.near;
     if (!strOrNull(near)) return null;
+    // C-4: a node that does not say is UNKNOWN (never hidden); a value outside the four is
+    // refused with the frame, as anything else malformed is.
+    const cls = r.class === undefined ? "UNKNOWN" : r.class;
+    if (typeof cls !== "string" || !(CLASSES as readonly string[]).includes(cls)) return null;
+    const sources = r.sources === undefined ? [] : r.sources;
+    if (!Array.isArray(sources) || !sources.every((x) => typeof x === "string")) return null;
     tracks.push({
       id: r.id, e: r.e, n: r.n, ve_kt: r.ve_kt, vn_kt: r.vn_kt, age_ms: r.age_ms,
       alt_ft: r.alt_ft, squawk: r.squawk, callsign: r.callsign, stale: r.stale, near,
+      class: cls as Classification, sources: [...(sources as string[])],
     });
   }
   const airfields: Airfield[] = [];
@@ -650,6 +679,8 @@ export function parseSession(text: string): Session | null {
 export function hasControl(s: Session | null, ageMs: number, link: Frame["link"] | null): boolean {
   if (s === null || !(ageMs >= 0 && ageMs < SESSION_STALE_MS)) return false;
   if (s.state !== "CONTROL") return false;
+  // C-6: control ends on the page the moment its countdown does, without waiting for the node.
+  if (s.expires_in_s !== null && ageMs >= s.expires_in_s * 1000) return false;
   if (s.reason === "SIGNED_IN") return link === "HEALTHY" || link === "DEGRADED";
   if (s.reason === "COSIGN_GRANT") return link === "HEALTHY" || link === "DEGRADED" || link === "ISOLATED";
   return false;
@@ -729,6 +760,163 @@ export function signInScreen(
     title: `CARD SIGN-IN · ${s.card} · VIEW ONLY`, lines,
     button: s.reason !== "NO_SIGN_IN_ON_THIS_NODE", enabled: s.can_sign_in, control: false,
   };
+}
+
+// C-6 (#377): the isolated co-sign from the console. Pure functions; drawn by renderCoSign.
+
+/** C-6: the three co-sign steps (POST, the console's header, no body). */
+export const COSIGN_PATHS = {
+  REQUEST: "/cosign/request",
+  APPROVE: "/cosign/approve",
+  CONFIRM: "/cosign/confirm",
+} as const;
+/** C-6: under this many seconds left, the panel asks for renewal in the caution colour. */
+export const RENEW_SOON_S = 180;
+
+/** C-6: the co-sign as the node sends it with the session (names from verified cards). */
+export interface CoSign {
+  step: "NONE" | "WAITING_FOR_SUPERVISOR" | "WAITING_FOR_OPERATOR";
+  operator: string | null;
+  supervisor: string | null;
+  step_expires_in_s: number | null;
+  may: "NONE" | "REQUEST" | "APPROVE" | "CONFIRM";
+  last: "GRANTED" | "RENEWED" | "EXPIRED" | "LAPSED" | "REFUSED" | null;
+  last_reason: string | null;
+  last_operator: string | null;
+  last_supervisor: string | null;
+}
+
+const NAME = /^[^\u0000-\u001f<>]{1,64}$/;
+const COSIGN_STEPS = ["NONE", "WAITING_FOR_SUPERVISOR", "WAITING_FOR_OPERATOR"] as const;
+const COSIGN_MAY = ["NONE", "REQUEST", "APPROVE", "CONFIRM"] as const;
+const COSIGN_LAST = ["GRANTED", "RENEWED", "EXPIRED", "LAPSED", "REFUSED"] as const;
+
+function oneOf<T extends string>(v: unknown, ok: readonly T[]): T | undefined {
+  return ok.find((k) => k === v);
+}
+
+/** C-6: the `cosign` part of a session answer (or of a step's reply's session). `null`: no
+ *  co-sign to show (connected, or nothing from the node). Anything malformed: `null` too, so no
+ *  button is offered (fail closed). */
+export function parseCoSign(text: string): CoSign | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof v !== "object" || v === null) return null;
+  const c = (v as Record<string, unknown>).cosign;
+  if (typeof c !== "object" || c === null) return null;
+  const o = c as Record<string, unknown>;
+  const name = (x: unknown): string | null | undefined =>
+    x === null ? null : typeof x === "string" && NAME.test(x) ? x : undefined;
+  const step = oneOf(o.step, COSIGN_STEPS);
+  const may = oneOf(o.may, COSIGN_MAY);
+  const last = o.last === null ? null : oneOf(o.last, COSIGN_LAST);
+  const reason = o.last_reason === null ? null
+    : typeof o.last_reason === "string" && CODE.test(o.last_reason) ? o.last_reason : undefined;
+  const left = o.step_expires_in_s === null ? null : num(o.step_expires_in_s) ? o.step_expires_in_s : undefined;
+  const [operator, supervisor] = [name(o.operator), name(o.supervisor)];
+  const [lastOp, lastSup] = [name(o.last_operator), name(o.last_supervisor)];
+  if (step === undefined || may === undefined || last === undefined || reason === undefined) return null;
+  if (left === undefined || operator === undefined || supervisor === undefined) return null;
+  if (lastOp === undefined || lastSup === undefined) return null;
+  return {
+    step, operator, supervisor, step_expires_in_s: left, may, last, last_reason: reason,
+    last_operator: lastOp, last_supervisor: lastSup,
+  };
+}
+
+/** C-6: a countdown as m:ss, never below 0:00. */
+export function countdown(seconds: number): string {
+  const s = Math.max(0, Math.ceil(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+/** C-6: why a co-sign step was refused, in plain words. */
+const COSIGN_REFUSED: Record<string, string> = {
+  SAME_PERSON: "Refused: the co-sign must come from a different person. One person cannot ask and co-sign.",
+  COSIGNER_NOT_SUPERVISOR: "Refused: this card is not a supervisor's.",
+  NO_SESSION: "Refused: only an operator signed in on this console before the cut can ask.",
+  NO_COSIGN_REQUEST: "Refused: there is no open request to co-sign (it may have lapsed).",
+  COSIGN_IN_PROGRESS: "Refused: another operator's request is open. Wait for it to finish or lapse.",
+  NOT_THE_REQUESTING_OPERATOR: "Refused: only the operator who asked confirms, with their own card.",
+  ALREADY_COSIGNED: "Refused: this request is already co-signed.",
+  CARD_DID_NOT_SIGN: "Refused: the card in the reader did not sign.",
+  CARD_CERT_REVOKED: "Refused: this card has been revoked.",
+  CARD_CERT_EXPIRED: "Refused: this card has expired.",
+  AUDIT_LOG_UNAVAILABLE: "Refused: the security log cannot be written, so no control until it can.",
+  EDGE_CONNECTED: "Not needed: the link to the core is back. Sign in again instead.",
+  COSIGN_STEP_LAPSED: "The request was not finished within 60 seconds and has lapsed.",
+};
+
+/** C-6: what the co-sign panel shows. Text and at most one button, chosen by the node. */
+export interface CoSignScreen {
+  title: string;
+  lines: string[];
+  /** The one step this card may take, or null. */
+  button: { text: string; path: string } | null;
+  /** A countdown shown large (the grant's, or the open request's). */
+  clock: string | null;
+  level: "control" | "caution" | "warning" | "normal";
+}
+
+/** C-6: the co-sign panel for the session `s` (answer `ageMs` old) and its co-sign `c`.
+ *  `null`: nothing to show (connected, or no answer: the sign-in panel already says why). */
+export function coSignScreen(
+  s: Session | null, c: CoSign | null, ageMs: number, link: Frame["link"] | null,
+  last: Attempt | null = null,
+): CoSignScreen | null {
+  if (s === null || c === null || !(ageMs >= 0 && ageMs < SESSION_STALE_MS)) return null;
+  const control = hasControl(s, ageMs, link) && s.reason === "COSIGN_GRANT";
+  const left = control && s.expires_in_s !== null ? s.expires_in_s - ageMs / 1000 : null;
+  const stepLeft = c.step_expires_in_s === null ? null : c.step_expires_in_s - ageMs / 1000;
+  const lines: string[] = [];
+  let title = "SUPERVISOR CO-SIGN · VIEW ONLY";
+  let clock: string | null = null;
+  let level: CoSignScreen["level"] = "caution";
+  if (control && left !== null) {
+    const by = c.last_supervisor ? ` by ${c.last_supervisor}` : "";
+    title = `${s.card} · CONTROL (co-signed${by})`;
+    clock = `${countdown(left)} left`;
+    level = left <= RENEW_SOON_S ? "caution" : "control";
+    lines.push(left <= RENEW_SOON_S
+      ? "Renew now: control ends at 0:00 and the console returns to VIEW ONLY."
+      : "Control ends at 0:00 and the console returns to VIEW ONLY. Renewing is a new co-sign.");
+  } else if (c.last === "EXPIRED") {
+    title = "CO-SIGNED CONTROL ENDED · VIEW ONLY";
+    clock = "0:00";
+    level = "warning";
+    lines.push("The co-signed control period has ended. A new co-sign is needed for control.");
+  } else {
+    lines.push("Cut off from the core: control needs a supervisor on site to co-sign, for at most 15 minutes.");
+  }
+  if (c.step !== "NONE") {
+    const who = c.operator ?? "the operator";
+    lines.push(c.step === "WAITING_FOR_SUPERVISOR"
+      ? `1 ✓ ${who} asked · 2 … a supervisor's card co-signs · 3 … ${who} confirms`
+      : `1 ✓ ${who} asked · 2 ✓ ${c.supervisor ?? "a supervisor"} co-signed · 3 … ${who} confirms`);
+    if (stepLeft !== null) lines.push(`${countdown(stepLeft)} left to finish, or the request lapses.`);
+  }
+  if (c.last === "LAPSED" || c.last === "REFUSED") {
+    lines.push(COSIGN_REFUSED[c.last_reason ?? ""] ?? `The last co-sign was refused (${c.last_reason ?? "REFUSED"}).`);
+  }
+  if (last && last.decision === "DENY") {
+    lines.push(COSIGN_REFUSED[last.reason] ?? `Refused (${last.reason}).`);
+  }
+  const renew = control ? "Renew: ask a supervisor to co-sign" : "Ask a supervisor to co-sign";
+  const button = c.may === "REQUEST" ? { text: renew, path: COSIGN_PATHS.REQUEST }
+    : c.may === "APPROVE" ? { text: `Co-sign for ${c.operator ?? "the operator"} with your card`, path: COSIGN_PATHS.APPROVE }
+      : c.may === "CONFIRM" ? { text: "Confirm with your card", path: COSIGN_PATHS.CONFIRM }
+        : null;
+  if (c.step === "WAITING_FOR_SUPERVISOR" && c.may !== "APPROVE") {
+    lines.push("Supervisor: put your card in the reader to co-sign. The same person cannot co-sign.");
+  }
+  if (c.step === "WAITING_FOR_OPERATOR" && c.may !== "CONFIRM") {
+    lines.push(`${c.operator ?? "The operator"}: put your card back in the reader to confirm.`);
+  }
+  return { title, lines, button, clock, level };
 }
 
 /** Counts events in the last second, for the redraw and feed rates shown in the header. */
@@ -815,6 +1003,329 @@ export function drawTracks(
     drawn++;
   }
   return drawn;
+}
+
+// ─── C-4 (#375): declutter filters ──────────────────────────────────────────────────────────
+//
+//   ┌ DECLUTTER ▾ ───────────────────┐        ┏━ FILTERS ON: 37 tracks hidden · 4 alert lines hidden ━┓
+//   │ Classification  FRIENDLY HIDDEN│        ┃ Hiding: FRIENDLY · below 10,000 ft · ADVISORY          ┃
+//   │                 NEUTRAL  shown │        ┃ Always shown: HOSTILE and UNKNOWN tracks, WARNING and  ┃
+//   │                 HOSTILE  always│        ┃ P1 alerts                      [ CLEAR ALL FILTERS ]   ┃
+//   │ Altitude band   below 10,000 ft│        ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+//   │ Sensor source   0/1  0/2       │         (top centre of the scope, inverted caution colours)
+//   │ Alert tier      ADVISORY CAUTION│
+//   └────────────────────────────────┘
+//
+// Rules (ADR-022):
+// - Q3 (Product Owner, 2026-12-02): a filter can never hide a HOSTILE or UNKNOWN track, or a
+//   Warning (Critical) or P1 alert. The check runs before the filter is read, and the filter is
+//   cleaned of anything else first, so a tampered filter can still hide nothing protected.
+// - Per operator, page memory only: the filters belong to the card the node names in GET /session
+//   (C-5). They are dropped when the card changes, when a signed-in session ends (sign-out,
+//   expiry, islanding), when the node has not answered for 1 s, and on reload. Nothing is
+//   written anywhere, and no request is added.
+// - While any filter is on, a banner over the scope says so and counts what is hidden.
+
+/** The four classifications a track can carry (telemetry.track.v2). */
+export const CLASSES = Object.freeze(["FRIENDLY", "NEUTRAL", "UNKNOWN", "HOSTILE"] as const);
+export type Classification = (typeof CLASSES)[number];
+/** Q3: the only classifications a filter may hide. Everything else, known or not, stays. */
+export const HIDEABLE_CLASSES: readonly string[] = Object.freeze(["FRIENDLY", "NEUTRAL"]);
+/** Q3: the only alert tiers a filter may hide (and never a P1 line). */
+export const HIDEABLE_TIERS: readonly string[] = Object.freeze(["ADVISORY", "CAUTION"]);
+/** Altitude bands: below 10,000 ft; 10,000 ft to below FL180; FL180 and above; no altitude. */
+export const BANDS = Object.freeze(["LOW", "MEDIUM", "HIGH", "NO_ALT"] as const);
+export type Band = (typeof BANDS)[number];
+export const BAND_MEDIUM_FT = 10_000;
+export const BAND_HIGH_FT = 18_000;
+const BAND_TEXT: Record<Band, string> = {
+  LOW: "below 10,000 ft", MEDIUM: "10,000 ft to FL180", HIGH: "FL180 and above", NO_ALT: "no altitude",
+};
+const SENSOR = /^[0-9]{1,3}\/[0-9]{1,3}$/;
+
+/** C-4: which band a track's altitude is in. */
+export function altitudeBand(altFt: number | null): Band {
+  if (altFt === null || !Number.isFinite(altFt)) return "NO_ALT";
+  if (altFt < BAND_MEDIUM_FT) return "LOW";
+  if (altFt < BAND_HIGH_FT) return "MEDIUM";
+  return "HIGH";
+}
+
+/** C-4: what one operator has chosen to hide. Each list holds values to hide. */
+export interface Filters {
+  classes: string[];
+  bands: string[];
+  sources: string[];
+  tiers: string[];
+}
+export const NO_FILTERS: Filters = Object.freeze({
+  classes: Object.freeze([]), bands: Object.freeze([]), sources: Object.freeze([]), tiers: Object.freeze([]),
+}) as unknown as Filters;
+export type FilterGroup = keyof Filters;
+
+/** C-4: a filter as the rules allow it, whatever it was given. Only hideable values survive;
+ *  anything odd (not a list, not text, a getter that throws) counts as no filter at all. */
+export function cleanFilters(v: unknown): Filters {
+  try {
+    if (typeof v !== "object" || v === null) return NO_FILTERS;
+    const own = (k: FilterGroup, ok: (x: string) => boolean): string[] => {
+      if (!Object.prototype.hasOwnProperty.call(v, k)) return [];
+      const list: unknown = (v as Record<string, unknown>)[k];
+      if (!Array.isArray(list)) return [];
+      const out = new Set<string>();
+      for (let i = 0; i < list.length && i < 64; i++) {
+        const x: unknown = list[i];
+        if (typeof x === "string" && ok(x)) out.add(x);
+      }
+      return [...out].sort();
+    };
+    return {
+      classes: own("classes", (x) => HIDEABLE_CLASSES.includes(x)),
+      bands: own("bands", (x) => (BANDS as readonly string[]).includes(x)),
+      sources: own("sources", (x) => SENSOR.test(x)),
+      tiers: own("tiers", (x) => HIDEABLE_TIERS.includes(x)),
+    };
+  } catch {
+    return NO_FILTERS;
+  }
+}
+
+/** C-4: is any filter on? */
+export function filtersOn(v: unknown): boolean {
+  const f = cleanFilters(v);
+  return f.classes.length + f.bands.length + f.sources.length + f.tiers.length > 0;
+}
+
+/** Q3: a track no filter may hide: anything but FRIENDLY or NEUTRAL. Written out, not looked
+ *  up, so nothing the page holds at run time can widen it. */
+export function trackProtected(t: Track): boolean {
+  const c: unknown = t.class;
+  return !(c === "FRIENDLY" || c === "NEUTRAL");
+}
+
+/** Q3: an alert line no filter may hide: a Warning (Critical), anything not Advisory or
+ *  Caution, and any P1. */
+export function alertProtected(a: AlertLine): boolean {
+  const t: unknown = a.tier;
+  return !(t === "ADVISORY" || t === "CAUTION") || a.priority === "P1";
+}
+
+/** C-4: is this track hidden? Protected tracks are decided before the filter is read. A track
+ *  seen by several sensors is hidden by the source filter only when every one is hidden. */
+export function trackHidden(t: Track, filter: unknown): boolean {
+  if (trackProtected(t)) return false;
+  const f = cleanFilters(filter);
+  if (f.classes.includes(t.class)) return true;
+  if (f.bands.includes(altitudeBand(t.alt_ft))) return true;
+  return t.sources.length > 0 && t.sources.every((x) => f.sources.includes(x));
+}
+
+/** C-4: is this alert line hidden? Protected lines are decided before the filter is read. */
+export function alertHidden(a: AlertLine, filter: unknown): boolean {
+  if (alertProtected(a)) return false;
+  return cleanFilters(filter).tiers.includes(a.tier);
+}
+
+/** C-4: the picture after the operator's filters, and how much they hide. */
+export function declutter(
+  tracks: Track[], lines: AlertLine[], filter: unknown,
+): { tracks: Track[]; lines: AlertLine[]; hiddenTracks: number; hiddenLines: number } {
+  const f = cleanFilters(filter);
+  const shownTracks = tracks.filter((t) => !trackHidden(t, f));
+  const shownLines = lines.filter((a) => !alertHidden(a, f));
+  return {
+    tracks: shownTracks, lines: shownLines,
+    hiddenTracks: tracks.length - shownTracks.length, hiddenLines: lines.length - shownLines.length,
+  };
+}
+
+/** C-4: one value's words on the panel and the banner. */
+export function filterValueText(group: FilterGroup, value: string): string {
+  if (group === "bands") return BAND_TEXT[value as Band] ?? value;
+  if (group === "sources") return `sensor ${value}`;
+  return value;
+}
+
+/** C-4: the banner while any filter is on (null when none is): what is hidden, and how much. */
+export function filterBanner(
+  filter: unknown, hiddenTracks: number, hiddenLines: number,
+): { text: string; detail: string } | null {
+  const f = cleanFilters(filter);
+  if (!filtersOn(f)) return null;
+  const n = (k: number, one: string, many: string) => `${k} ${k === 1 ? one : many} hidden`;
+  const what = (["classes", "bands", "sources", "tiers"] as FilterGroup[])
+    .flatMap((g) => f[g].map((v) => filterValueText(g, v)));
+  return {
+    text: `FILTERS ON: ${n(hiddenTracks, "track", "tracks")} · ${n(hiddenLines, "alert line", "alert lines")}`,
+    detail: `Hiding: ${what.join(" · ")}. Always shown: HOSTILE and UNKNOWN tracks, WARNING and P1 alerts.`,
+  };
+}
+
+/** C-4: one value switched between shown and hidden; the result is cleaned. */
+export function toggleFilter(filter: unknown, group: FilterGroup, value: string): Filters {
+  const f = cleanFilters(filter);
+  const list = f[group].includes(value) ? f[group].filter((x) => x !== value) : [...f[group], value];
+  return cleanFilters({ ...f, [group]: list });
+}
+
+/** C-4: whose filters these are (the card the node names), and whether that card was signed in. */
+export interface FilterHolder {
+  owner: string | null;
+  signedIn: boolean;
+  filters: Filters;
+}
+export const NO_HOLDER: FilterHolder = Object.freeze({ owner: null, signedIn: false, filters: NO_FILTERS });
+
+/** C-4: the filters after the node's latest session answer. They are dropped (everything shown)
+ *  when the answer is missing or older than {@link SESSION_STALE_MS}, when the card changes, and
+ *  when a signed-in session ends: sign-out, expiry, islanding, anything. Never kept past that. */
+export function holdFilters(prev: FilterHolder, s: Session | null, ageMs: number): FilterHolder {
+  if (s === null || !(ageMs >= 0 && ageMs < SESSION_STALE_MS)) return NO_HOLDER;
+  const signedIn = s.state === "CONTROL" && (s.reason === "SIGNED_IN" || s.reason === "COSIGN_GRANT");
+  if (s.card !== prev.owner || (prev.signedIn && !signedIn)) {
+    return { owner: s.card, signedIn, filters: NO_FILTERS };
+  }
+  return { owner: s.card, signedIn, filters: cleanFilters(prev.filters) };
+}
+
+/** C-4: the sensors offered in the source filter: those the feeds report and the tracks name. */
+export function sourceChoices(frame: Frame | null): string[] {
+  const all = new Set<string>();
+  for (const f of frame?.feeds ?? []) if (SENSOR.test(f.sensor)) all.add(f.sensor);
+  for (const t of frame?.tracks ?? []) for (const x of t.sources) if (SENSOR.test(x)) all.add(x);
+  return [...all].sort();
+}
+
+/** C-4: the filter panel. Text only; every button made here (the page has no form). */
+function renderDeclutter(
+  el: HTMLElement, holder: FilterHolder, choices: string[], open: boolean,
+  onToggle: (g: FilterGroup, v: string) => void, onOpen: () => void, onClear: () => void,
+): void {
+  const on = filtersOn(holder.filters);
+  const head = document.createElement("button");
+  head.type = "button";
+  head.className = "dc-head";
+  head.textContent = `DECLUTTER ${on ? "· FILTERS ON " : ""}${open ? "▾" : "▸"}`;
+  head.setAttribute("aria-expanded", String(open));
+  head.addEventListener("click", onOpen);
+  const parts: HTMLElement[] = [head];
+  if (open && holder.owner === null) {
+    const p = document.createElement("div");
+    p.className = "dc-note";
+    p.textContent = "Filters are off: the node has not said whose card this is. Everything is shown.";
+    parts.push(p);
+  } else if (open) {
+    const groups: [FilterGroup, string, string[], readonly string[]][] = [
+      ["classes", "Classification", [...CLASSES], HIDEABLE_CLASSES],
+      ["bands", "Altitude band", [...BANDS], BANDS],
+      ["sources", "Sensor source", choices, choices],
+      ["tiers", "Alert tier", ["ADVISORY", "CAUTION", "WARNING"], HIDEABLE_TIERS],
+    ];
+    for (const [g, title, values, hideable] of groups) {
+      const row = document.createElement("div");
+      row.className = "dc-group";
+      const t = document.createElement("div");
+      t.className = "dc-title";
+      t.textContent = title;
+      row.append(t);
+      if (values.length === 0) {
+        const none = document.createElement("span");
+        none.className = "dc-note";
+        none.textContent = "no sensors reported yet";
+        row.append(none);
+      }
+      for (const v of values) {
+        const b = document.createElement("button");
+        b.type = "button";
+        const hidden = holder.filters[g].includes(v);
+        const may = hideable.includes(v);
+        b.className = `dc-value${hidden ? " hidden" : ""}${may ? "" : " always"}`;
+        b.textContent = `${filterValueText(g, v)} · ${may ? (hidden ? "HIDDEN" : "shown") : "always shown"}`;
+        b.setAttribute("aria-pressed", String(hidden));
+        b.disabled = !may;
+        if (may) b.addEventListener("click", () => onToggle(g, v));
+        row.append(b);
+      }
+      parts.push(row);
+    }
+    const note = document.createElement("div");
+    note.className = "dc-note";
+    note.textContent = `Filters for ${holder.owner}: kept only in this page, dropped at sign-out.`;
+    parts.push(note);
+    if (on) {
+      const c = document.createElement("button");
+      c.type = "button";
+      c.className = "dc-clear";
+      c.textContent = "CLEAR ALL FILTERS";
+      c.addEventListener("click", onClear);
+      parts.push(c);
+    }
+  }
+  el.replaceChildren(...parts);
+  el.hidden = false;
+}
+
+/** C-4: the "filters on" banner over the scope, with one button to clear every filter. */
+function renderFilterBanner(
+  el: HTMLElement, b: ReturnType<typeof filterBanner>, onClear: () => void,
+): void {
+  if (b === null) {
+    el.replaceChildren();
+    el.hidden = true;
+    return;
+  }
+  const text = document.createElement("div");
+  text.className = "fb-text";
+  text.textContent = b.text;
+  const detail = document.createElement("div");
+  detail.className = "fb-detail";
+  detail.textContent = b.detail;
+  const clear = document.createElement("button");
+  clear.type = "button";
+  clear.className = "fb-clear";
+  clear.textContent = "CLEAR ALL FILTERS";
+  clear.addEventListener("click", onClear);
+  el.replaceChildren(text, detail, clear);
+  el.hidden = false;
+}
+
+/** C-4: the filters for one page. Memory only; `apply` is called on every redraw. */
+function bootDeclutter(panel: HTMLElement | null, bannerEl: HTMLElement | null): {
+  apply(s: Session | null, sessionAgeMs: number, frame: Frame | null): ReturnType<typeof declutter>;
+} {
+  let holder: FilterHolder = NO_HOLDER;
+  let open = false;
+  let shownPanel = "";
+  let shownBanner = "";
+  const set = (f: Filters) => {
+    if (holder.owner !== null) holder = { ...holder, filters: cleanFilters(f) };
+  };
+  return {
+    apply(s, sessionAgeMs, frame) {
+      holder = holdFilters(holder, s, sessionAgeMs);
+      const out = declutter(frame?.tracks ?? [], frame?.alerts?.lines ?? [], holder.filters);
+      if (panel) {
+        const choices = sourceChoices(frame);
+        const key = JSON.stringify([holder, choices, open]);
+        if (key !== shownPanel) {
+          shownPanel = key;
+          renderDeclutter(panel, holder, choices, open,
+            (g, v) => set(toggleFilter(holder.filters, g, v)),
+            () => { open = !open; },
+            () => set(NO_FILTERS));
+        }
+      }
+      if (bannerEl) {
+        const b = filterBanner(holder.filters, out.hiddenTracks, out.hiddenLines);
+        const key = JSON.stringify(b);
+        if (key !== shownBanner) {
+          shownBanner = key;
+          renderFilterBanner(bannerEl, b, () => set(NO_FILTERS));
+        }
+      }
+      return out;
+    },
+  };
 }
 
 function theme(): Theme {
@@ -970,6 +1481,81 @@ function renderSignIn(
   }
   el.replaceChildren(...parts);
   el.className = screen.control ? "signin control" : "signin";
+}
+
+/** C-6: draws the co-sign panel. Text only; at most one button, the step the node allows. */
+function renderCoSign(
+  el: HTMLElement, screen: CoSignScreen | null, busy: boolean, onStep: (path: string) => void,
+): void {
+  if (screen === null) {
+    el.replaceChildren();
+    el.hidden = true;
+    return;
+  }
+  const line = (cls: string, text: string) => {
+    const d = document.createElement("div");
+    d.className = cls;
+    d.textContent = text;
+    return d;
+  };
+  const parts: HTMLElement[] = [line("cs-title", screen.title)];
+  if (screen.clock) parts.push(line("cs-clock", screen.clock));
+  for (const l of screen.lines) parts.push(line("cs-line", l));
+  if (screen.button) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "cs-action";
+    b.textContent = busy ? "Sent…" : screen.button.text;
+    b.disabled = busy;
+    const path = screen.button.path;
+    b.addEventListener("click", () => onStep(path));
+    parts.push(b);
+  }
+  el.replaceChildren(...parts);
+  el.className = `cosign ${screen.level}`;
+  el.hidden = false;
+}
+
+/** C-6: the co-sign panel's state and its one request. Memory only; the session it shows comes
+ *  from the C-5 poll, and a step's reply updates it through `onSession`. */
+function coSignPanel(el: HTMLElement, onSession: (text: string) => void) {
+  let busy = false;
+  let last: Attempt | null = null;
+  let shown = "";
+  const send = async (coSignPath: string) => {
+    if (busy) return;
+    busy = true;
+    shown = "";
+    try {
+      const r = await fetch(coSignPath, {
+        method: "POST", cache: "no-store", headers: { "X-Nexus-Ack": "1" },
+      });
+      const text = await r.text();
+      last = parseSignIn(text).attempt;
+      // The reply's session (with its co-sign) is the node's newest answer.
+      const inner = (() => {
+        try {
+          return JSON.stringify((JSON.parse(text) as { session?: unknown }).session ?? null);
+        } catch {
+          return "null";
+        }
+      })();
+      onSession(inner);
+    } catch {
+      last = { decision: "DENY", reason: "REFUSED" };
+    } finally {
+      busy = false;
+      shown = "";
+    }
+  };
+  return (s: Session | null, c: CoSign | null, ageMs: number, link: Frame["link"] | null) => {
+    const screen = coSignScreen(s, c, ageMs, link, last);
+    // Redraw when anything shown changes (the countdown changes once a second).
+    const key = JSON.stringify([screen, busy]);
+    if (key === shown) return;
+    shown = key;
+    renderCoSign(el, screen, busy, (path) => void send(path));
+  };
 }
 
 /** C-7: draws the failover panel. Text only; the buttons exist only for a shift supervisor. */
@@ -1141,17 +1727,27 @@ function boot(): void {
   let lastAttempt: Attempt | null = null;
   let signingIn = false;
   let shownSignIn = "";
+  // C-4: this operator's declutter filters (memory only; see bootDeclutter).
+  const filters = bootDeclutter(document.getElementById("declutter"), document.getElementById("filters-on"));
+  // C-6: the co-sign that came with that answer.
+  let cosign: CoSign | null = null;
+  const takeSession = (text: string) => {
+    const s = parseSession(text);
+    if (s) {
+      session = s;
+      cosign = parseCoSign(text);
+      sessionAt = performance.now();
+    }
+  };
+  const cosignEl = document.getElementById("cosign");
+  const drawCoSign = cosignEl ? coSignPanel(cosignEl, takeSession) : null;
   const pollSession = async () => {
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), 1_000);
     try {
       const r = await fetch("/session", { cache: "no-store", signal: abort.signal });
-      const s = r.ok ? parseSession(await r.text()) : null;
       // A bad answer is no answer: the old one ages out and the page shows VIEW ONLY.
-      if (s) {
-        session = s;
-        sessionAt = performance.now();
-      }
+      if (r.ok) takeSession(await r.text());
     } catch {
       // As a failed poll of the picture: the answer ages, and after 1 s it counts for nothing.
     } finally {
@@ -1198,6 +1794,8 @@ function boot(): void {
         renderSignIn(signinEl, screen, signingIn, () => void signIn());
       }
     }
+    // C-6: the co-sign panel (hidden while connected).
+    if (drawCoSign) drawCoSign(session, cosign, now - sessionAt, linkNow);
     const notice = aeroNotice(frame);
     if (aero.textContent !== (notice ?? "")) aero.textContent = notice ?? "";
     aero.hidden = notice === null;
@@ -1218,11 +1816,13 @@ function boot(): void {
     const soundText = beeper.on ? "SOUND ON" : "SOUND OFF · click to enable";
     if (sound.textContent !== soundText) sound.textContent = soundText;
     sound.className = beeper.on ? "sound" : "sound off";
-    const lines = frame?.alerts?.lines ?? [];
+    // C-4: what the operator's filters leave on screen (never a protected track or alert).
+    const view = filters.apply(session, now - sessionAt, frame);
+    const lines = view.lines;
     const key = JSON.stringify(lines);
     if (key !== shown) {
       shown = key;
-      renderAlerts(panel, frame?.alerts ?? null, (id) => void ack(id));
+      renderAlerts(panel, frame?.alerts ? { ...frame.alerts, lines } : null, (id) => void ack(id));
     }
     const due = soundDue(lines, heard, now, lastWarn);
     if (due !== null) {
@@ -1237,7 +1837,7 @@ function boot(): void {
       const ppn = pixelsPerNm(w, h, RANGE_NM);
       // R-6: airfields under the tracks, in the dim text colour so tracks stay on top.
       drawAirfields(g, frame.airfields, w / 2, h / 2, ppn, colors.stale);
-      drawTracks(g, frame.tracks, w / 2, h / 2, ppn, feedAge, feedAge, colors, frame.mode === "TRAINING");
+      drawTracks(g, view.tracks, w / 2, h / 2, ppn, feedAge, feedAge, colors, frame.mode === "TRAINING");
     }
     redraws.tick(now);
     clock.textContent = utcClock(new Date());

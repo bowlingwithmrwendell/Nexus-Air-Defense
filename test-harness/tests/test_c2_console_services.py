@@ -95,6 +95,10 @@ def test_tracks_arrive_at_10_hz_and_keep_coming_when_isolated(edge):
     track = first["tracks"][0]
     assert track["id"].startswith("EDGE-US-SW-04-T")
     assert {"e", "n", "ve_kt", "vn_kt", "age_ms", "alt_ft", "squawk", "stale"} <= set(track)
+    # C-4 (#375): what the declutter filters work on. The tracker has no classifier yet, so
+    # every track is UNKNOWN, which no filter can hide (Q3). Sources are the sensors ("sac/sic").
+    assert all(tr["class"] == "UNKNOWN" for tr in first["tracks"])
+    assert all(tr["sources"] and set(tr["sources"]) <= {"0/1", "0/2"} for tr in first["tracks"])
 
     t.cut_backhaul()
     deadline = time.monotonic() + 1.0
@@ -147,9 +151,14 @@ def test_the_console_offers_no_control(edge):
     # C-7 (#378): two more, the failover panel (GET /failover) and its control (one POST). An
     # edge's console has no failover controls: its server answers 404 and the panel stays hidden.
     assert 'fetch("/failover"' in js and "fetch(path, {" in js
-    # All together: six requests, three of them POSTs (acknowledgment, sign-in, failover).
-    assert js.count("fetch(") == 6, "GET /tracks, C-3's ack, C-5's state and sign-in, C-7's panel and control"
-    assert "fetch(ackPath(id)" in js and js.count('method: "POST"') == 3
+    # C-6 (#377): one more, the co-sign step (one POST to /cosign/request, /approve or /confirm,
+    # whichever single step the node allows this card). Its state comes with GET /session, so
+    # there is no new poll.
+    assert "fetch(coSignPath, {" in js
+    # All together: seven requests, four of them POSTs (acknowledgment, sign-in, failover,
+    # co-sign step).
+    assert js.count("fetch(") == 7, "GET /tracks, C-3's ack, C-5's state and sign-in, C-7's panel and control, C-6's step"
+    assert "fetch(ackPath(id)" in js and js.count('method: "POST"') == 4
     status, _, _ = get(connect(t, pki), "/failover")
     assert status == 404, "no failover controls on an edge's console"
     c = connect(t, pki, "supervisor")

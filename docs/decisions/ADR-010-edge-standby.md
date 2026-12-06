@@ -37,6 +37,11 @@ The Sprint 6 Definition of Ready says the virtual IP, heartbeats, power loss and
    - The detection event is stamped with the due time of the 3rd missed heartbeat. That stamp is how TC-4.2-01 confirms it was the 3rd and not the 2nd or 4th.
    - `observed_ms` records when the standby actually noticed.
    - The 150 ms limit is measured from the due time, so it includes the grace. That is stricter, not looser.
+   - **"Arrived" means when the kernel received it (#457).** Each heartbeat carries the kernel's arrival time (`SO_TIMESTAMPNS`). Before the detector decides anything, the standby reads every heartbeat already waiting in its socket.
+     - Before this, a standby whose own thread was held up for about 170 ms (VM steal, a loaded host) took the queued heartbeats for silence and fenced a healthy primary: 10 times in 10, paused 200 or 400 ms. Now: 0 in 15.
+     - A primary that is really silent is declared failed at the same time as before: nothing arrives to read. A primary that dies while the standby is held up is taken over as soon as the standby runs again.
+     - Where the kernel gives no timestamp, the receive time is used, as before, and the host says so (`heartbeat_rx_stamp`). This is the edge's only `unsafe` code: two libc calls, in `services/edge/src/hb_rx.rs`.
+     - Still open: if **both** hosts are paused together, which wakes first decides (2 of 5 at 200 ms took over on one shared test VM). In the field the two hosts are separate machines.
 
 4. **State replication by input, not by snapshot.** The primary forwards every ASTERIX block it takes in and every 5 ms tick, in order, as signed frames numbered from 1. The standby runs the same code on the same inputs and discards the events they raise, because those were the primary's to raise.
    - The result is bit-identical tracks (tested, including going stale on the primary's ticks).
@@ -44,6 +49,7 @@ The Sprint 6 Definition of Ready says the virtual IP, heartbeats, power loss and
    - A primary whose queue fills (65,536 frames) says so and stops replicating.
 
 5. **Catch-up before takeover.** Each heartbeat carries the number of frames sent. On takeover the standby waits up to 20 ms to hold them all; if any are missing, it raises `replication_gap` with a Warning.
+   - **What replication cannot save (HZ-5, #459).** Replication is asynchronous. Inputs the primary has accepted but not yet replicated are lost when it dies: it cannot sign them once its key store has failed, and it cannot send them after a power loss. The standby takes over the sensors, and the next report corrects the track. Measured under load (2 busy cores, 50 runs): with the key store pulled, the new primary was one report behind once; with the primary fenced after missed heartbeats, it never was.
 
 6. **Virtual IP (simulated).** The virtual IP is a file both hosts reach, replaced atomically. The last claim wins, as with a gratuitous ARP.
    - Only the host that is primary *and* holds the address takes sensor input; others refuse with `NOT_VIP_OWNER`.

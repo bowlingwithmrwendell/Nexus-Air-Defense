@@ -21,9 +21,12 @@
     <time id="clock" class="clock">--:--:-- UTC</time>
   </header>
   <canvas id="scope" aria-label="Situation display"></canvas>
+  <div id="filters-on" class="filters-on" role="alert" aria-live="assertive" hidden></div>
+  <aside id="declutter" class="declutter" aria-label="Declutter filters"></aside>
   <aside id="signin" class="signin" aria-label="Card sign-in" aria-live="polite"></aside>
   <aside id="alerts" class="alerts" aria-label="Alerts" aria-live="assertive" hidden></aside>
   <aside id="failover" class="failover" aria-label="Core failover" aria-live="polite" hidden></aside>
+  <aside id="cosign" class="cosign" aria-label="Supervisor co-sign" aria-live="polite" hidden></aside>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

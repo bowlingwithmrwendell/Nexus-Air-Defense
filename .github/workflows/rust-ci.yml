@@ -56,7 +56,6 @@ jobs:
           exit $missing
 
       - name: Free runner disk space (preinstalled tools this job never uses)
-
         if: runner.environment == 'github-hosted'
         # The debug, harness and release builds no longer fit in the runner's default free
         # space: on 1 Dec the release build stopped with "No space left on device".
@@ -84,7 +83,6 @@ jobs:
           restore-keys: rust-${{ runner.os }}-
 
       - name: Install SoftHSM2 key store (E-2 story 59; free, BSD licence)
-
         if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -qq
@@ -110,7 +108,6 @@ jobs:
           echo "Token $NAD_TOKEN_LABEL initialised"
 
       - name: Install software TPM for posture tests (E-6 story 60; swtpm and tpm2-tools, free)
-
         if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get install -y -qq swtpm tpm2-tools
@@ -118,7 +115,6 @@ jobs:
           tpm2_quote --version
 
       - name: Install NATS server for message bus tests (E-3 story 62; pinned, checksum-checked, Apache-2.0)
-
         if: runner.environment == 'github-hosted'
         env:
           NATS_VERSION: v2.12.1

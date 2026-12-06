@@ -611,6 +611,212 @@ fn when_every_neighbour_declines_nobody_claims() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+// ---------------------------------------------------------------------------------------------
+// RH-3 (#374): return home
+// ---------------------------------------------------------------------------------------------
+
+/// A site watched until both hosts were lost at 1000 ms (A's last beacon seq 20).
+fn lost_site() -> (SiteConfig, SiteWatch) {
+    let c = good();
+    let mut w = SiteWatch::new(&c, DetectorConfig::BLUEPRINT);
+    both_until(&mut w, 1_000);
+    let mut t = 1_001;
+    while w.poll(t).is_none() {
+        t += 5;
+        assert!(t < 2_000);
+    }
+    (c, w)
+}
+
+/// Host A, started again, beacons every 50 ms from `from` to `to` with sequences from `seq0`.
+fn back(h: &mut SiteHealth, seq0: u64, from: u64, to: u64) -> u64 {
+    let mut seq = seq0;
+    let mut t = from;
+    while t <= to {
+        h.on_beacon(&counted(A, seq, t, true, Some(8)), t).unwrap();
+        h.poll(t);
+        seq += 1;
+        t += 50;
+    }
+    seq
+}
+
+#[test]
+fn the_site_is_ready_only_after_60_s_healthy_without_a_break() {
+    let (c, w) = lost_site();
+    let mut h = SiteHealth::new(
+        &c,
+        DetectorConfig::BLUEPRINT,
+        RETURN_STABLE_MS,
+        &w.last_seqs(),
+    );
+    assert!(!h.poll(5_000) && !h.ready(5_000));
+    // Back at 10 s (the beacon sequence starts from the clock: above every old one).
+    let seq = back(&mut h, 1_000_000, 10_000, 69_950);
+    assert_eq!(h.healthy_ms(69_950), 59_950);
+    assert!(!h.ready(69_950), "59.95 s is not 60 s");
+    let seq = back(&mut h, seq, 70_000, 70_000);
+    assert!(h.ready(70_000));
+    assert_eq!(h.tracks(70_000), Some(8));
+    // 3 missed beacons: a break. The 60 s start again from the next beacon.
+    let d = DetectorConfig::BLUEPRINT;
+    let window = d.interval_ms * u64::from(d.misses) + d.grace_ms;
+    assert!(h.poll(70_000 + window));
+    assert!(!h.poll(70_000 + window + 1));
+    assert!(!h.ready(70_000 + window + 1));
+    let seq = back(&mut h, seq, 70_200, 130_150);
+    assert!(!h.ready(130_150));
+    back(&mut h, seq, 130_200, 130_200);
+    assert!(h.ready(130_200));
+}
+
+#[test]
+fn a_host_that_cannot_serve_or_a_replayed_beacon_is_not_health() {
+    let (c, w) = lost_site();
+    let mut h = SiteHealth::new(&c, DetectorConfig::BLUEPRINT, 1_000, &w.last_seqs());
+    // Old beacons replayed (sequences the neighbour already saw): refused, nothing changes.
+    for seq in 1..=21 {
+        assert_eq!(
+            h.on_beacon(&beacon(A, seq, 5_000, true), 5_000),
+            Err(Refused::Replay)
+        );
+    }
+    assert!(!h.poll(5_000));
+    // Not the site's host: refused.
+    assert_eq!(
+        h.on_beacon(&beacon("edge-rogue", 99, 5_000, true), 5_000),
+        Err(Refused::WrongNode)
+    );
+    // Back but not serving (attestation failed, or stood down): not healthy.
+    for (i, t) in (6_000..=9_000).step_by(50).enumerate() {
+        h.on_beacon(&beacon(A, 100 + i as u64, t, false), t)
+            .unwrap();
+        assert!(!h.poll(t));
+    }
+    assert_eq!(h.healthy_ms(9_000), 0);
+}
+
+#[test]
+fn only_a_named_supervisor_approves_and_only_when_ready() {
+    let need = RETURN_STABLE_MS;
+    assert_eq!(
+        may_return(
+            "sup.okafor",
+            "ATC_SHIFT_SUPERVISOR",
+            true,
+            false,
+            need,
+            need
+        ),
+        Ok(())
+    );
+    for (who, role, held, busy, ms, code) in [
+        (
+            "",
+            "ATC_SHIFT_SUPERVISOR",
+            true,
+            false,
+            need,
+            "RETURN_NO_NAME",
+        ),
+        ("op.lee", "ATC_OPERATOR", true, false, need, "RETURN_ROLE"),
+        ("eng.kim", "SITE_ENGINEER", true, false, need, "RETURN_ROLE"),
+        (
+            "sup.okafor",
+            "ATC_SHIFT_SUPERVISOR",
+            false,
+            false,
+            need,
+            "RETURN_NOT_HELD",
+        ),
+        (
+            "sup.okafor",
+            "ATC_SHIFT_SUPERVISOR",
+            true,
+            true,
+            need,
+            "RETURN_IN_PROGRESS",
+        ),
+        (
+            "sup.okafor",
+            "ATC_SHIFT_SUPERVISOR",
+            true,
+            false,
+            need - 1,
+            "RETURN_NOT_READY",
+        ),
+    ] {
+        assert_eq!(
+            may_return(who, role, held, busy, ms, need)
+                .unwrap_err()
+                .code(),
+            code,
+            "{who} {role}"
+        );
+    }
+}
+
+#[test]
+fn only_the_holder_releases_the_route_and_the_declines_go_with_it() {
+    let c = good();
+    let dir = tempdir("return");
+    let route = FeedRoute::new(dir.join("route"));
+    // RH-2: rank 1 declined, rank 2 took the feeds.
+    route
+        .decline(&c, N1, "own 743 + incoming 8 = 751 > 750")
+        .unwrap();
+    route.claim(&c, N2).unwrap();
+    assert!(matches!(route.release(&c, N1), Err(RouteError::Taken(o)) if o == N2));
+    assert!(matches!(
+        route.release(&c, "EDGE-ROGUE-99"),
+        Err(RouteError::NotListed)
+    ));
+    assert_eq!(route.owner().unwrap().as_deref(), Some(N2));
+    route.release(&c, N2).unwrap();
+    assert_eq!(route.owner().unwrap(), None, "the feeds are home");
+    assert!(!route.declined(N1), "RH-2's decline cleared");
+    // A new loss starts clean: rank 1 goes first again, and can claim.
+    assert!(may_claim_now(&c, 1, 0, 0, |n| route.declined(n)));
+    assert!(!may_claim_now(&c, 2, 0, 0, |n| route.declined(n)));
+    // Nobody holds them now: a second release is refused.
+    assert!(route.release(&c, N2).is_err());
+    // The holder may claim them back (the edge dropped during the return).
+    route.claim(&c, N2).unwrap();
+    assert_eq!(route.owner().unwrap().as_deref(), Some(N2));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn declines_and_no_room_are_cleared_when_nobody_took_the_feeds() {
+    let c = good();
+    let dir = tempdir("clear");
+    let route = FeedRoute::new(dir.join("route"));
+    route.decline(&c, N1, "x").unwrap();
+    route.decline(&c, N2, "y").unwrap();
+    assert!(route.first_to_see_none(&c));
+    assert_eq!(route.clear_marks(&c).unwrap(), 3);
+    assert_eq!(route.clear_marks(&c).unwrap(), 0, "nothing left");
+    // The next loss: nobody has declined, and "nobody has room" can be said again.
+    assert!(!route.all_declined(&c));
+    route.decline(&c, N1, "x").unwrap();
+    route.decline(&c, N2, "y").unwrap();
+    assert!(route.first_to_see_none(&c));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_replayed_beacon_is_refused_by_the_watch_even_after_the_loss() {
+    let (_, mut w) = lost_site();
+    assert_eq!(
+        w.on_beacon(&beacon(A, 5, 3_000, true), 3_000),
+        Err(Refused::Replay)
+    );
+    assert_eq!(
+        beacon_seq_start(1_764_800_000_000_000),
+        1_764_800_000_000_000
+    );
+}
+
 // ---- RH-4 (#420): the note the neighbour puts in its sealed batch ----------------------------
 
 #[test]

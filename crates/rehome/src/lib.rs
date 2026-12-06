@@ -441,6 +441,8 @@ struct Host {
     served: bool,
     /// RH-2: the track count in its last "can serve" beacon (`None`: that beacon had none).
     tracks: Option<usize>,
+    /// RH-3: the sequence of its last accepted beacon (a later beacon must be newer).
+    last_seq: Option<u64>,
 }
 
 /// A neighbour's watch on one site.
@@ -462,6 +464,7 @@ impl SiteWatch {
                     failed: None,
                     served: false,
                     tracks: None,
+                    last_seq: None,
                 })
                 .collect(),
             reported: false,
@@ -481,9 +484,13 @@ impl SiteWatch {
         let Some(h) = self.hosts.iter_mut().find(|h| h.name == hb.node) else {
             return Err(Refused::WrongNode);
         };
+        if h.last_seq.is_some_and(|s| hb.seq <= s) {
+            return Err(Refused::Replay);
+        }
         if let Some(Verdict::Failed { cause, at_ms, .. }) = h.detector.on_heartbeat(hb, rx_ms)? {
             h.failed.get_or_insert((at_ms, cause));
         }
+        h.last_seq = Some(hb.seq);
         // Only an accepted beacon (tag, host and sequence checked) says anything about load.
         // A host that stands down keeps the count it last served with.
         if hb.attestation_ok {
@@ -491,6 +498,14 @@ impl SiteWatch {
             h.tracks = tracks_in(hb);
         }
         Ok(())
+    }
+
+    /// RH-3: each host and the sequence of its last accepted beacon, for [`SiteHealth`].
+    pub fn last_seqs(&self) -> Vec<(String, Option<u64>)> {
+        self.hosts
+            .iter()
+            .map(|h| (h.name.clone(), h.last_seq))
+            .collect()
     }
 
     /// RH-2: the site's last-known track count: the largest count any of its serving hosts
@@ -728,6 +743,44 @@ impl FeedRoute {
         }
     }
 
+    /// RH-3: the site's feeds go home. Only the neighbour that holds them may release them.
+    /// RH-2's decline markers for this loss are cleared with the route.
+    pub fn release(&self, cfg: &SiteConfig, node: &str) -> Result<(), RouteError> {
+        if cfg.rank_of(node).is_none() {
+            return Err(RouteError::NotListed);
+        }
+        match self.owner().map_err(RouteError::Io)? {
+            Some(o) if o == node => {}
+            Some(o) => return Err(RouteError::Taken(o)),
+            None => return Err(RouteError::Taken(String::new())),
+        }
+        std::fs::remove_file(&self.path).map_err(RouteError::Io)?;
+        self.clear_marks(cfg).map_err(RouteError::Io)?;
+        Ok(())
+    }
+
+    /// RH-3: clears RH-2's decline markers and the "nobody has room" marker. Returns how many
+    /// were there.
+    pub fn clear_marks(&self, cfg: &SiteConfig) -> io::Result<usize> {
+        let mut p = self.path.clone().into_os_string();
+        p.push(".no-room");
+        let mut paths: Vec<PathBuf> = cfg
+            .neighbours
+            .iter()
+            .map(|n| self.decline_path(n))
+            .collect();
+        paths.push(PathBuf::from(p));
+        let mut n = 0;
+        for path in paths {
+            match std::fs::remove_file(&path) {
+                Ok(()) => n += 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(n)
+    }
+
     /// RH-2: where `node`'s decline is written, next to the route (on staging: held by the
     /// site's feed switch with the route).
     fn decline_path(&self, node: &str) -> PathBuf {
@@ -781,6 +834,216 @@ impl FeedRoute {
             .open(PathBuf::from(p))
             .is_ok()
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// RH-3 (#374): return home
+// ---------------------------------------------------------------------------------------------
+
+/// Q2 (Product Owner, 2026-12-02): the site's edge must be healthy this long before a
+/// supervisor may approve the return (as N-8 and CORE-5's failback).
+pub const RETURN_STABLE_MS: u64 = 60_000;
+/// Q2: who may approve the return (as CORE-5's failback).
+pub const RETURN_APPROVER_ROLE: &str = "ATC_SHIFT_SUPERVISOR";
+/// After the route moves home, the site must stay healthy this long before the neighbour lets
+/// go of its sensors. If it drops in this time, the neighbour claims the route back.
+pub const RETURN_CONFIRM_MS: u64 = 2_000;
+
+/// A beacon sequence that starts from the clock (microseconds since 1970): a host that starts
+/// again continues above every number it sent before, so an old beacon replayed is refused.
+pub fn beacon_seq_start(unix_us: u64) -> u64 {
+    unix_us
+}
+
+#[derive(Debug, Clone)]
+struct Seen {
+    name: String,
+    last_seq: Option<u64>,
+    last_rx_ms: Option<u64>,
+    serving: bool,
+    tracks: Option<usize>,
+}
+
+/// RH-3: the lost site's health as the neighbour holding (or not) its feeds sees it, from the
+/// site hosts' beacons.
+#[derive(Debug, Clone)]
+pub struct SiteHealth {
+    hosts: Vec<Seen>,
+    /// A host is heard while its last beacon is no older than this (3 missed beacons).
+    window_ms: u64,
+    stable_ms: u64,
+    healthy_since: Option<u64>,
+}
+
+impl SiteHealth {
+    /// Starts after the loss. `last_seqs` (from [`SiteWatch::last_seqs`]): a beacon must be
+    /// newer than the last one accepted from that host.
+    pub fn new(
+        cfg: &SiteConfig,
+        d: DetectorConfig,
+        stable_ms: u64,
+        last_seqs: &[(String, Option<u64>)],
+    ) -> Self {
+        SiteHealth {
+            hosts: cfg
+                .hosts
+                .iter()
+                .map(|h| Seen {
+                    name: h.clone(),
+                    last_seq: last_seqs.iter().find(|(n, _)| n == h).and_then(|(_, s)| *s),
+                    last_rx_ms: None,
+                    serving: false,
+                    tracks: None,
+                })
+                .collect(),
+            window_ms: d.interval_ms * u64::from(d.misses) + d.grace_ms,
+            stable_ms,
+            healthy_since: None,
+        }
+    }
+
+    /// A decoded beacon (tag already checked) arrived at `rx_ms`.
+    pub fn on_beacon(&mut self, hb: &Heartbeat, rx_ms: u64) -> Result<(), Refused> {
+        let Some(h) = self.hosts.iter_mut().find(|h| h.name == hb.node) else {
+            return Err(Refused::WrongNode);
+        };
+        if h.last_seq.is_some_and(|s| hb.seq <= s) {
+            return Err(Refused::Replay);
+        }
+        h.last_seq = Some(hb.seq);
+        h.last_rx_ms = Some(rx_ms);
+        h.serving = hb.attestation_ok;
+        h.tracks = if hb.attestation_ok {
+            tracks_in(hb)
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    fn heard(&self, h: &Seen, now_ms: u64) -> bool {
+        h.serving
+            && h.last_rx_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) <= self.window_ms)
+    }
+
+    /// Healthy now: at least one of the site's hosts is serving and has not missed 3 beacons.
+    pub fn healthy(&self, now_ms: u64) -> bool {
+        self.hosts.iter().any(|h| self.heard(h, now_ms))
+    }
+
+    /// Call often (every few ms): a moment unhealthy starts the stable period again.
+    pub fn poll(&mut self, now_ms: u64) -> bool {
+        if self.healthy(now_ms) {
+            self.healthy_since.get_or_insert(now_ms);
+            true
+        } else {
+            self.healthy_since = None;
+            false
+        }
+    }
+
+    /// How long the site has been healthy without a break (0 when it is not).
+    pub fn healthy_ms(&self, now_ms: u64) -> u64 {
+        self.healthy_since.map_or(0, |t| now_ms.saturating_sub(t))
+    }
+
+    /// Healthy for the whole stable period: a supervisor may approve the return.
+    pub fn ready(&self, now_ms: u64) -> bool {
+        self.healthy_since.is_some() && self.healthy_ms(now_ms) >= self.stable_ms
+    }
+
+    pub fn stable_ms(&self) -> u64 {
+        self.stable_ms
+    }
+
+    /// The tracks the site's serving hosts say they hold now.
+    pub fn tracks(&self, now_ms: u64) -> Option<usize> {
+        self.hosts
+            .iter()
+            .filter(|h| self.heard(h, now_ms))
+            .filter_map(|h| h.tracks)
+            .max()
+    }
+}
+
+/// Why a return was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReturnRefused {
+    /// No name: every approval is logged by name.
+    NoName,
+    /// Only an ATC Shift Supervisor approves.
+    Role(String),
+    /// This neighbour does not hold the site's feeds.
+    NotHeld,
+    /// A return is already under way.
+    InProgress,
+    /// The site has not been healthy for the stable period.
+    NotReady { healthy_ms: u64, need_ms: u64 },
+}
+
+impl ReturnRefused {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NoName => "RETURN_NO_NAME",
+            Self::Role(_) => "RETURN_ROLE",
+            Self::NotHeld => "RETURN_NOT_HELD",
+            Self::InProgress => "RETURN_IN_PROGRESS",
+            Self::NotReady { .. } => "RETURN_NOT_READY",
+        }
+    }
+}
+
+impl fmt::Display for ReturnRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoName => write!(f, "the approver must be named"),
+            Self::Role(r) => write!(
+                f,
+                "{r} may not approve a return ({RETURN_APPROVER_ROLE} only)"
+            ),
+            Self::NotHeld => write!(f, "this neighbour does not hold the site's feeds"),
+            Self::InProgress => write!(f, "a return is already under way"),
+            Self::NotReady {
+                healthy_ms,
+                need_ms,
+            } => write!(
+                f,
+                "the site's edge has been healthy for {healthy_ms} ms; {need_ms} ms are needed"
+            ),
+        }
+    }
+}
+
+/// Q2: whether `principal` (in `role`) may approve the return now. `held`: this neighbour
+/// holds the feeds; `busy`: a return is under way; `healthy_ms`/`need_ms` from [`SiteHealth`].
+pub fn may_return(
+    principal: &str,
+    role: &str,
+    held: bool,
+    busy: bool,
+    healthy_ms: u64,
+    need_ms: u64,
+) -> Result<(), ReturnRefused> {
+    if principal.trim().is_empty() {
+        return Err(ReturnRefused::NoName);
+    }
+    if role != RETURN_APPROVER_ROLE {
+        return Err(ReturnRefused::Role(role.to_string()));
+    }
+    if !held {
+        return Err(ReturnRefused::NotHeld);
+    }
+    if busy {
+        return Err(ReturnRefused::InProgress);
+    }
+    if healthy_ms < need_ms {
+        return Err(ReturnRefused::NotReady {
+            healthy_ms,
+            need_ms,
+        });
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------

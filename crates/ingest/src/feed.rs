@@ -134,14 +134,6 @@ impl Feeds {
         Ok(())
     }
 
-    /// RH-3 (#374): the sensor's feed moved home; its source is no longer accepted here.
-    /// Returns the source it was bound to.
-    pub fn unbind(&mut self, sensor: SensorId) -> Option<SocketAddr> {
-        let source = self.by_sensor.remove(&sensor)?;
-        self.by_source.remove(&source);
-        Some(source)
-    }
-
     pub fn bound(&self) -> impl Iterator<Item = (&SocketAddr, &SensorId)> {
         self.by_source.iter()
     }
@@ -247,22 +239,6 @@ mod tests {
         );
         assert_eq!(f.datagrams, 6);
         assert_eq!(f.refused.values().sum::<u64>(), 4);
-    }
-
-    #[test]
-    fn an_unbound_source_is_refused_again() {
-        // RH-3 (#374): a re-homed sensor went home; its source is no longer accepted here.
-        let (r, _) = blocks();
-        let mut f = Feeds::default();
-        f.bind(RADAR, addr(4001)).unwrap();
-        assert_eq!(f.unbind(RADAR), Some(addr(4001)));
-        assert_eq!(f.unbind(RADAR), None);
-        assert_eq!(
-            f.check(addr(4001), &r[0]),
-            Err(FeedRefusal::UnknownSource(addr(4001)))
-        );
-        assert_eq!(f.bound().count(), 0);
-        f.bind(RADAR, addr(4001)).unwrap();
     }
 
     #[test]

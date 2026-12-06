@@ -35,14 +35,29 @@ env:
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux]
     # 1 Dec: with the PM, CORR-1 and CORE crates and the two-core TC-4.3 tests, the job
     # reached the release build after 23 minutes; N-9, SC-2, the demo and the audit follow.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
+      - name: Self-hosted runner has the tools CI needs (installed once, no sudo in CI)
+        # GitHub's servers get these from the install steps below, which run only there.
+        # On the self-hosted runner the owner installs them once; a missing one fails here.
+        if: runner.environment == 'self-hosted'
+        run: |
+          missing=0
+          for c in softhsm2-util swtpm tpm2_quote nats-server; do
+            command -v "$c" > /dev/null || { echo "::error::$c is not installed on the self-hosted runner"; missing=1; }
+          done
+          [ -f /usr/lib/softhsm/libsofthsm2.so ] || { echo "::error::SoftHSM2 module missing at /usr/lib/softhsm/libsofthsm2.so"; missing=1; }
+          nats-server --version | grep -q "v2.12.1" || { echo "::error::nats-server must be the pinned v2.12.1"; missing=1; }
+          exit $missing
+
       - name: Free runner disk space (preinstalled tools this job never uses)
+
+        if: runner.environment == 'github-hosted'
         # The debug, harness and release builds no longer fit in the runner's default free
         # space: on 1 Dec the release build stopped with "No space left on device".
         run: |
@@ -69,6 +84,8 @@ jobs:
           restore-keys: rust-${{ runner.os }}-
 
       - name: Install SoftHSM2 key store (E-2 story 59; free, BSD licence)
+
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq softhsm2
@@ -93,12 +110,16 @@ jobs:
           echo "Token $NAD_TOKEN_LABEL initialised"
 
       - name: Install software TPM for posture tests (E-6 story 60; swtpm and tpm2-tools, free)
+
+        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get install -y -qq swtpm tpm2-tools
           swtpm --version
           tpm2_quote --version
 
       - name: Install NATS server for message bus tests (E-3 story 62; pinned, checksum-checked, Apache-2.0)
+
+        if: runner.environment == 'github-hosted'
         env:
           NATS_VERSION: v2.12.1
           NATS_SHA256: a104163114e292f90233afd8cf2bd745d2f04d53948db987ad018735449a2232

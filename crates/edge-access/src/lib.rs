@@ -40,14 +40,18 @@
 //!   `REVOKED_WHILE_ISOLATED` with a P1 alert to Security Operations.
 //! * Every open, refusal, mode change, end, grant and control attempt returns a
 //!   `security.audit.v1` event.
+//! * C-6 (#377): the console asks for the co-sign in three card steps ([`console_cosign`]);
+//!   only [`EdgeSessions::grant_control`] can grant.
 //! * HZ-3 (#381, [`insider`]): an insider with valid credentials. Bulk track overrides (Q5: 5 in
 //!   10 minutes by one person) are flagged and raise a P1; a configuration push needs both
 //!   cards ([`EdgeSessions::config_push`]): without a co-sign it is refused, flagged and raises
 //!   a P1. P1s wait in [`EdgeSessions::take_alerts`] for the node to raise them.
 
+pub mod console_cosign;
 pub mod cosign;
 pub mod insider;
 
+pub use console_cosign::{CardReader, CoSignView, ConsoleCoSign, ConsoleStep, StepResult};
 pub use cosign::{
     config_request_bytes, request_bytes, CoSign, CoSignRequest, ConfigApproval, ConfigCoSign,
     Grant, GrantSigner, MAX_GRANT_MINUTES,

@@ -77,6 +77,11 @@ pub struct Site {
 /// OP signed in before the cut; the edge is now isolated. Test cards are valid from 5 minutes
 /// ago, so the story starts 2 minutes ago.
 pub fn isolated_site() -> Site {
+    isolated_site_with(&[])
+}
+
+/// As [`isolated_site`], with sessions for `others` too, all signed in on site before the cut.
+pub fn isolated_site_with(others: &[&str]) -> Site {
     let pki = TestPki::generate().unwrap();
     let trust = TrustStore::new(&pki.ca.cert_der, &pki.crl_der).unwrap();
     let check = CoreTokenCheck::new(&core_token_key().verifying_key().to_sec1_bytes()).unwrap();
@@ -93,6 +98,17 @@ pub fn isolated_site() -> Site {
         t0,
     );
     assert_eq!(d, Decision::Allow, "{ev}");
+    for who in others {
+        let (d, ev) = e.open(
+            who,
+            &token(who, secs(t0) - 60),
+            "edge-01",
+            Origin::Console,
+            "10.0.0.6",
+            t0,
+        );
+        assert_eq!(d, Decision::Allow, "{ev}");
+    }
     e.islanded(t0);
     Site { pki, e, t0 }
 }

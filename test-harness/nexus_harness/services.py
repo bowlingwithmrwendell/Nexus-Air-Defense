@@ -1102,6 +1102,8 @@ class ServicesTarget(Target):
             "NAD_CONSOLE_CERT": str(pki.node_cert),
             "NAD_CONSOLE_KEY": str(pki.node_key),
             "NAD_CONSOLE_DIR": str(dist),
+            # C-6: the console's card reader stand-in holds this run's throwaway test cards.
+            "NAD_CONSOLE_CARD_READER": str(pki.directory),
         }
 
     def console_port(self) -> int:
@@ -1109,6 +1111,10 @@ class ServicesTarget(Target):
         if port is None:
             raise Unsupported("console (start the edge with console_env)")
         return int(port)
+
+    def console_cosign_minutes(self, minutes: int) -> None:
+        """C-6: a shorter console co-sign grant (1..15 min), so a test can watch it expire."""
+        self._need("nexus-edge", "console_cosign").call("console_cosign_minutes", minutes=int(minutes))
 
     # ---- N-10: health messages ------------------------------------------------------------
     def health_sent(self) -> list[dict]:

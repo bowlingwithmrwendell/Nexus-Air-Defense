@@ -37,8 +37,9 @@
 //   2026-11-28, option A). Since C-5, GET /session and one POST /signin ("Sign in with card").
 //   The node takes the name from the card and audits it. Since C-7, a console served from a
 //   core also has the two failover controls (below), shown only to a shift supervisor's card
-//   and checked again by the core. No other button, form or command exists: no control is
-//   offered without a verified session.
+//   and checked again by the core. Since C-6, three co-sign steps (POST /cosign/request,
+//   /approve, /confirm), one button at a time, as the node allows. No other button, form or
+//   command exists: no control is offered without a verified session.
 //
 // C-3 (#215): tiered alerts, beside the scope.
 //
@@ -64,6 +65,22 @@
 //   is shown the two buttons; each is one click, one POST, no confirmation step (as C-3's
 //   acknowledgment). The core checks the card's role again, refuses anyone else and audits
 //   every request by name. Failback is enabled only while the primary reports itself ready.
+// C-6 (#377): the isolated co-sign, bottom left (an edge's console has no failover panel).
+//
+//   ┌ SUPERVISOR CO-SIGN ─────────────────────────────────────┐
+//   │ Cut off from the core: control needs a supervisor on    │
+//   │ site to co-sign, for at most 15 minutes.                 │
+//   │ 1 ✓ Test Operator 01 asked  2 ✓ Test Supervisor 01 co-signed  3 … operator confirms │
+//   │ [ Confirm with your card ]           0:48 left to finish │
+//   └──────────────────────────────────────────────────────────┘
+//   under the grant:  CONTROL (co-signed by Test Supervisor 01) · 14:59 left   [ Renew … ]
+//   ended:            Co-signed control ENDED at 0:00 · VIEW ONLY · a new co-sign is needed
+//
+//   One card in the reader, one press per step: the operator's card asks, a supervisor's card
+//   co-signs (a different person, read on this same console: on site), the operator's card
+//   confirms. The node says which one button this card gets; it checks again and audits every
+//   step. The countdown runs on the page between answers, and at 0:00 the page shows VIEW ONLY
+//   at once, without waiting for the node (fail closed).
 // - Every function that does arithmetic is exported and tested without a browser.
 
 /** Default display range: the radius from the node to the edge of the scope, in nautical miles. */
@@ -650,6 +667,8 @@ export function parseSession(text: string): Session | null {
 export function hasControl(s: Session | null, ageMs: number, link: Frame["link"] | null): boolean {
   if (s === null || !(ageMs >= 0 && ageMs < SESSION_STALE_MS)) return false;
   if (s.state !== "CONTROL") return false;
+  // C-6: control ends on the page the moment its countdown does, without waiting for the node.
+  if (s.expires_in_s !== null && ageMs >= s.expires_in_s * 1000) return false;
   if (s.reason === "SIGNED_IN") return link === "HEALTHY" || link === "DEGRADED";
   if (s.reason === "COSIGN_GRANT") return link === "HEALTHY" || link === "DEGRADED" || link === "ISOLATED";
   return false;
@@ -729,6 +748,163 @@ export function signInScreen(
     title: `CARD SIGN-IN · ${s.card} · VIEW ONLY`, lines,
     button: s.reason !== "NO_SIGN_IN_ON_THIS_NODE", enabled: s.can_sign_in, control: false,
   };
+}
+
+// C-6 (#377): the isolated co-sign from the console. Pure functions; drawn by renderCoSign.
+
+/** C-6: the three co-sign steps (POST, the console's header, no body). */
+export const COSIGN_PATHS = {
+  REQUEST: "/cosign/request",
+  APPROVE: "/cosign/approve",
+  CONFIRM: "/cosign/confirm",
+} as const;
+/** C-6: under this many seconds left, the panel asks for renewal in the caution colour. */
+export const RENEW_SOON_S = 180;
+
+/** C-6: the co-sign as the node sends it with the session (names from verified cards). */
+export interface CoSign {
+  step: "NONE" | "WAITING_FOR_SUPERVISOR" | "WAITING_FOR_OPERATOR";
+  operator: string | null;
+  supervisor: string | null;
+  step_expires_in_s: number | null;
+  may: "NONE" | "REQUEST" | "APPROVE" | "CONFIRM";
+  last: "GRANTED" | "RENEWED" | "EXPIRED" | "LAPSED" | "REFUSED" | null;
+  last_reason: string | null;
+  last_operator: string | null;
+  last_supervisor: string | null;
+}
+
+const NAME = /^[^\u0000-\u001f<>]{1,64}$/;
+const COSIGN_STEPS = ["NONE", "WAITING_FOR_SUPERVISOR", "WAITING_FOR_OPERATOR"] as const;
+const COSIGN_MAY = ["NONE", "REQUEST", "APPROVE", "CONFIRM"] as const;
+const COSIGN_LAST = ["GRANTED", "RENEWED", "EXPIRED", "LAPSED", "REFUSED"] as const;
+
+function oneOf<T extends string>(v: unknown, ok: readonly T[]): T | undefined {
+  return ok.find((k) => k === v);
+}
+
+/** C-6: the `cosign` part of a session answer (or of a step's reply's session). `null`: no
+ *  co-sign to show (connected, or nothing from the node). Anything malformed: `null` too, so no
+ *  button is offered (fail closed). */
+export function parseCoSign(text: string): CoSign | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof v !== "object" || v === null) return null;
+  const c = (v as Record<string, unknown>).cosign;
+  if (typeof c !== "object" || c === null) return null;
+  const o = c as Record<string, unknown>;
+  const name = (x: unknown): string | null | undefined =>
+    x === null ? null : typeof x === "string" && NAME.test(x) ? x : undefined;
+  const step = oneOf(o.step, COSIGN_STEPS);
+  const may = oneOf(o.may, COSIGN_MAY);
+  const last = o.last === null ? null : oneOf(o.last, COSIGN_LAST);
+  const reason = o.last_reason === null ? null
+    : typeof o.last_reason === "string" && CODE.test(o.last_reason) ? o.last_reason : undefined;
+  const left = o.step_expires_in_s === null ? null : num(o.step_expires_in_s) ? o.step_expires_in_s : undefined;
+  const [operator, supervisor] = [name(o.operator), name(o.supervisor)];
+  const [lastOp, lastSup] = [name(o.last_operator), name(o.last_supervisor)];
+  if (step === undefined || may === undefined || last === undefined || reason === undefined) return null;
+  if (left === undefined || operator === undefined || supervisor === undefined) return null;
+  if (lastOp === undefined || lastSup === undefined) return null;
+  return {
+    step, operator, supervisor, step_expires_in_s: left, may, last, last_reason: reason,
+    last_operator: lastOp, last_supervisor: lastSup,
+  };
+}
+
+/** C-6: a countdown as m:ss, never below 0:00. */
+export function countdown(seconds: number): string {
+  const s = Math.max(0, Math.ceil(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+/** C-6: why a co-sign step was refused, in plain words. */
+const COSIGN_REFUSED: Record<string, string> = {
+  SAME_PERSON: "Refused: the co-sign must come from a different person. One person cannot ask and co-sign.",
+  COSIGNER_NOT_SUPERVISOR: "Refused: this card is not a supervisor's.",
+  NO_SESSION: "Refused: only an operator signed in on this console before the cut can ask.",
+  NO_COSIGN_REQUEST: "Refused: there is no open request to co-sign (it may have lapsed).",
+  COSIGN_IN_PROGRESS: "Refused: another operator's request is open. Wait for it to finish or lapse.",
+  NOT_THE_REQUESTING_OPERATOR: "Refused: only the operator who asked confirms, with their own card.",
+  ALREADY_COSIGNED: "Refused: this request is already co-signed.",
+  CARD_DID_NOT_SIGN: "Refused: the card in the reader did not sign.",
+  CARD_CERT_REVOKED: "Refused: this card has been revoked.",
+  CARD_CERT_EXPIRED: "Refused: this card has expired.",
+  AUDIT_LOG_UNAVAILABLE: "Refused: the security log cannot be written, so no control until it can.",
+  EDGE_CONNECTED: "Not needed: the link to the core is back. Sign in again instead.",
+  COSIGN_STEP_LAPSED: "The request was not finished within 60 seconds and has lapsed.",
+};
+
+/** C-6: what the co-sign panel shows. Text and at most one button, chosen by the node. */
+export interface CoSignScreen {
+  title: string;
+  lines: string[];
+  /** The one step this card may take, or null. */
+  button: { text: string; path: string } | null;
+  /** A countdown shown large (the grant's, or the open request's). */
+  clock: string | null;
+  level: "control" | "caution" | "warning" | "normal";
+}
+
+/** C-6: the co-sign panel for the session `s` (answer `ageMs` old) and its co-sign `c`.
+ *  `null`: nothing to show (connected, or no answer: the sign-in panel already says why). */
+export function coSignScreen(
+  s: Session | null, c: CoSign | null, ageMs: number, link: Frame["link"] | null,
+  last: Attempt | null = null,
+): CoSignScreen | null {
+  if (s === null || c === null || !(ageMs >= 0 && ageMs < SESSION_STALE_MS)) return null;
+  const control = hasControl(s, ageMs, link) && s.reason === "COSIGN_GRANT";
+  const left = control && s.expires_in_s !== null ? s.expires_in_s - ageMs / 1000 : null;
+  const stepLeft = c.step_expires_in_s === null ? null : c.step_expires_in_s - ageMs / 1000;
+  const lines: string[] = [];
+  let title = "SUPERVISOR CO-SIGN · VIEW ONLY";
+  let clock: string | null = null;
+  let level: CoSignScreen["level"] = "caution";
+  if (control && left !== null) {
+    const by = c.last_supervisor ? ` by ${c.last_supervisor}` : "";
+    title = `${s.card} · CONTROL (co-signed${by})`;
+    clock = `${countdown(left)} left`;
+    level = left <= RENEW_SOON_S ? "caution" : "control";
+    lines.push(left <= RENEW_SOON_S
+      ? "Renew now: control ends at 0:00 and the console returns to VIEW ONLY."
+      : "Control ends at 0:00 and the console returns to VIEW ONLY. Renewing is a new co-sign.");
+  } else if (c.last === "EXPIRED") {
+    title = "CO-SIGNED CONTROL ENDED · VIEW ONLY";
+    clock = "0:00";
+    level = "warning";
+    lines.push("The co-signed control period has ended. A new co-sign is needed for control.");
+  } else {
+    lines.push("Cut off from the core: control needs a supervisor on site to co-sign, for at most 15 minutes.");
+  }
+  if (c.step !== "NONE") {
+    const who = c.operator ?? "the operator";
+    lines.push(c.step === "WAITING_FOR_SUPERVISOR"
+      ? `1 ✓ ${who} asked · 2 … a supervisor's card co-signs · 3 … ${who} confirms`
+      : `1 ✓ ${who} asked · 2 ✓ ${c.supervisor ?? "a supervisor"} co-signed · 3 … ${who} confirms`);
+    if (stepLeft !== null) lines.push(`${countdown(stepLeft)} left to finish, or the request lapses.`);
+  }
+  if (c.last === "LAPSED" || c.last === "REFUSED") {
+    lines.push(COSIGN_REFUSED[c.last_reason ?? ""] ?? `The last co-sign was refused (${c.last_reason ?? "REFUSED"}).`);
+  }
+  if (last && last.decision === "DENY") {
+    lines.push(COSIGN_REFUSED[last.reason] ?? `Refused (${last.reason}).`);
+  }
+  const renew = control ? "Renew: ask a supervisor to co-sign" : "Ask a supervisor to co-sign";
+  const button = c.may === "REQUEST" ? { text: renew, path: COSIGN_PATHS.REQUEST }
+    : c.may === "APPROVE" ? { text: `Co-sign for ${c.operator ?? "the operator"} with your card`, path: COSIGN_PATHS.APPROVE }
+      : c.may === "CONFIRM" ? { text: "Confirm with your card", path: COSIGN_PATHS.CONFIRM }
+        : null;
+  if (c.step === "WAITING_FOR_SUPERVISOR" && c.may !== "APPROVE") {
+    lines.push("Supervisor: put your card in the reader to co-sign. The same person cannot co-sign.");
+  }
+  if (c.step === "WAITING_FOR_OPERATOR" && c.may !== "CONFIRM") {
+    lines.push(`${c.operator ?? "The operator"}: put your card back in the reader to confirm.`);
+  }
+  return { title, lines, button, clock, level };
 }
 
 /** Counts events in the last second, for the redraw and feed rates shown in the header. */
@@ -972,6 +1148,81 @@ function renderSignIn(
   el.className = screen.control ? "signin control" : "signin";
 }
 
+/** C-6: draws the co-sign panel. Text only; at most one button, the step the node allows. */
+function renderCoSign(
+  el: HTMLElement, screen: CoSignScreen | null, busy: boolean, onStep: (path: string) => void,
+): void {
+  if (screen === null) {
+    el.replaceChildren();
+    el.hidden = true;
+    return;
+  }
+  const line = (cls: string, text: string) => {
+    const d = document.createElement("div");
+    d.className = cls;
+    d.textContent = text;
+    return d;
+  };
+  const parts: HTMLElement[] = [line("cs-title", screen.title)];
+  if (screen.clock) parts.push(line("cs-clock", screen.clock));
+  for (const l of screen.lines) parts.push(line("cs-line", l));
+  if (screen.button) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "cs-action";
+    b.textContent = busy ? "Sent…" : screen.button.text;
+    b.disabled = busy;
+    const path = screen.button.path;
+    b.addEventListener("click", () => onStep(path));
+    parts.push(b);
+  }
+  el.replaceChildren(...parts);
+  el.className = `cosign ${screen.level}`;
+  el.hidden = false;
+}
+
+/** C-6: the co-sign panel's state and its one request. Memory only; the session it shows comes
+ *  from the C-5 poll, and a step's reply updates it through `onSession`. */
+function coSignPanel(el: HTMLElement, onSession: (text: string) => void) {
+  let busy = false;
+  let last: Attempt | null = null;
+  let shown = "";
+  const send = async (coSignPath: string) => {
+    if (busy) return;
+    busy = true;
+    shown = "";
+    try {
+      const r = await fetch(coSignPath, {
+        method: "POST", cache: "no-store", headers: { "X-Nexus-Ack": "1" },
+      });
+      const text = await r.text();
+      last = parseSignIn(text).attempt;
+      // The reply's session (with its co-sign) is the node's newest answer.
+      const inner = (() => {
+        try {
+          return JSON.stringify((JSON.parse(text) as { session?: unknown }).session ?? null);
+        } catch {
+          return "null";
+        }
+      })();
+      onSession(inner);
+    } catch {
+      last = { decision: "DENY", reason: "REFUSED" };
+    } finally {
+      busy = false;
+      shown = "";
+    }
+  };
+  return (s: Session | null, c: CoSign | null, ageMs: number, link: Frame["link"] | null) => {
+    const screen = coSignScreen(s, c, ageMs, link, last);
+    // Redraw when anything shown changes (the countdown changes once a second).
+    const key = JSON.stringify([screen, busy]);
+    if (key === shown) return;
+    shown = key;
+    renderCoSign(el, screen, busy, (path) => void send(path));
+  };
+}
+
 /** C-7: draws the failover panel. Text only; the buttons exist only for a shift supervisor. */
 function renderFailover(
   el: HTMLElement, s: FailoverState | null, result: string, busy: boolean,
@@ -1141,17 +1392,25 @@ function boot(): void {
   let lastAttempt: Attempt | null = null;
   let signingIn = false;
   let shownSignIn = "";
+  // C-6: the co-sign that came with that answer.
+  let cosign: CoSign | null = null;
+  const takeSession = (text: string) => {
+    const s = parseSession(text);
+    if (s) {
+      session = s;
+      cosign = parseCoSign(text);
+      sessionAt = performance.now();
+    }
+  };
+  const cosignEl = document.getElementById("cosign");
+  const drawCoSign = cosignEl ? coSignPanel(cosignEl, takeSession) : null;
   const pollSession = async () => {
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), 1_000);
     try {
       const r = await fetch("/session", { cache: "no-store", signal: abort.signal });
-      const s = r.ok ? parseSession(await r.text()) : null;
       // A bad answer is no answer: the old one ages out and the page shows VIEW ONLY.
-      if (s) {
-        session = s;
-        sessionAt = performance.now();
-      }
+      if (r.ok) takeSession(await r.text());
     } catch {
       // As a failed poll of the picture: the answer ages, and after 1 s it counts for nothing.
     } finally {
@@ -1198,6 +1457,8 @@ function boot(): void {
         renderSignIn(signinEl, screen, signingIn, () => void signIn());
       }
     }
+    // C-6: the co-sign panel (hidden while connected).
+    if (drawCoSign) drawCoSign(session, cosign, now - sessionAt, linkNow);
     const notice = aeroNotice(frame);
     if (aero.textContent !== (notice ?? "")) aero.textContent = notice ?? "";
     aero.hidden = notice === null;

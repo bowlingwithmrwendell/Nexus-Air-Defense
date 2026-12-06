@@ -218,6 +218,19 @@ impl CoSign {
         Ok(grant)
     }
 
+    /// C-6: the same card check as [`CoSign::check`] (CA root, dates, revocation list, a card),
+    /// returning (name, role) or the refusal indicator. Decides nothing on its own: the grant
+    /// is still given only by the full check.
+    pub(crate) fn card(
+        &self,
+        cert_der: &[u8],
+        now: SystemTime,
+    ) -> Result<(String, String), &'static str> {
+        self.trust
+            .check_card(cert_der, unix(now) as i64)
+            .map_err(|r| r.indicator())
+    }
+
     /// Whether `grant` is a valid, unexpired grant for `principal` at `edge`.
     pub(crate) fn grant_valid(
         &self,

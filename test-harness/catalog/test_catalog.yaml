@@ -206,6 +206,8 @@ tests:
 
   # ---------------- Gap analysis ----------------
   - id: TC-G-01
+    # C-6 (#377), console side: the card plus supervisor co-sign from the console, its 15-minute
+    # countdown, renewal and expiry (tests/test_c6_console_cosign_services.py).
     title: Breach during islanding
     mode: hybrid
     flow: ["Revoke a credential while connected", Isolate an edge node, "Revoke a logged-in operator at the core", "Try login, one-person control, then hardware card plus supervisor co-sign", Reconnect]

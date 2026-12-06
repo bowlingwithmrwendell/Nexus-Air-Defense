@@ -27,6 +27,73 @@ pub const PERIOD: Duration = Duration::from_millis(50);
 /// Frames kept for the harness to measure (about 14 hours at 20 Hz).
 const KEEP: usize = 1_000_000;
 
+/// C-4 (#375): one track as the console's picture needs it. The monitor thread copies these out
+/// while it holds the edge's shared lock and writes the JSON only after releasing it, so the
+/// display never lengthens the time ingest waits for that lock (TC-S-01).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackRow {
+    pub id: u32,
+    /// East and north of the site (NM), and velocity (knots).
+    pub e: f64,
+    pub n: f64,
+    pub ve_kt: f64,
+    pub vn_kt: f64,
+    pub age_ms: u64,
+    pub alt_ft: Option<f64>,
+    pub squawk: Option<String>,
+    pub callsign: Option<String>,
+    pub stale: bool,
+    /// R-6: the nearest airfield within 10 NM.
+    pub near: Option<String>,
+    /// C-4: the track message's classification.
+    pub class: &'static str,
+    /// C-4: every sensor that has updated the track, as (SAC, SIC).
+    pub sources: Vec<(u8, u8)>,
+}
+
+/// C-4: the tracks as the console's JSON array, written straight into one buffer (no JSON tree,
+/// no per-field key strings). Numbers and text go through serde_json, so escaping and
+/// non-finite numbers (`null`) are exactly as before.
+pub fn tracks_json(edge_node_id: &str, rows: &[TrackRow]) -> String {
+    use std::io::Write;
+    // `,"key":value`, the value written by serde_json. Writing into a Vec cannot fail, and
+    // these values always serialise.
+    macro_rules! put {
+        ($b:expr, $key:literal, $v:expr) => {{
+            $b.extend_from_slice(concat!(",\"", $key, "\":").as_bytes());
+            let _ = serde_json::to_writer(&mut $b, $v);
+        }};
+    }
+    let mut b: Vec<u8> = Vec::with_capacity(rows.len() * 260 + 2);
+    b.push(b'[');
+    for (i, r) in rows.iter().enumerate() {
+        if i > 0 {
+            b.push(b',');
+        }
+        let _ = write!(b, "{{\"id\":");
+        let _ = serde_json::to_writer(&mut b, &format!("{edge_node_id}-T{:05}", r.id));
+        put!(b, "e", &r.e);
+        put!(b, "n", &r.n);
+        put!(b, "ve_kt", &r.ve_kt);
+        put!(b, "vn_kt", &r.vn_kt);
+        put!(b, "age_ms", &r.age_ms);
+        put!(b, "alt_ft", &r.alt_ft);
+        put!(b, "squawk", &r.squawk);
+        put!(b, "callsign", &r.callsign);
+        put!(b, "stale", &r.stale);
+        put!(b, "near", &r.near);
+        put!(b, "class", r.class);
+        b.extend_from_slice(b",\"sources\":[");
+        for (k, (sac, sic)) in r.sources.iter().enumerate() {
+            let _ = write!(b, "{}\"{sac}/{sic}\"", if k > 0 { "," } else { "" });
+        }
+        b.extend_from_slice(b"]}");
+    }
+    b.push(b']');
+    // Only serde_json output and ASCII were written.
+    String::from_utf8(b).unwrap_or_else(|_| "[]".into())
+}
+
 /// One air picture from the tracker: the link state and the tracks, as a JSON array.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Picture {
@@ -155,6 +222,58 @@ mod tests {
         assert_eq!(f.frames_between(50, 150), 2);
         assert_eq!(f.frames_between(0, 1000), 5);
         assert_eq!(f.frames_between(300, 400), 0);
+    }
+
+    /// C-4: the direct writer gives exactly what the old `json!` tree gave, plus the two new
+    /// fields, for awkward values too (escaping, non-finite numbers, nulls, several sources).
+    #[test]
+    fn tracks_json_matches_the_json_tree() {
+        assert_eq!(tracks_json("EDGE-US-SW-04", &[]), "[]");
+        let row = |id: u32| TrackRow {
+            id,
+            e: 1.25,
+            n: -0.000_000_1,
+            ve_kt: 3600.0,
+            vn_kt: f64::NAN,
+            age_ms: 7,
+            alt_ft: None,
+            squawk: Some("1200".into()),
+            callsign: Some("Q\"\\\u{1}é\n".into()),
+            stale: true,
+            near: None,
+            class: "UNKNOWN",
+            sources: vec![(0, 1), (12, 255)],
+        };
+        let mut b = row(3);
+        b.alt_ft = Some(f64::INFINITY);
+        b.squawk = None;
+        b.callsign = None;
+        b.near = Some("KDFW".into());
+        b.stale = false;
+        b.sources = vec![];
+        let rows = [row(42), b, row(99_999)];
+        let want: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "near": t.near, "id": format!("EDGE-US-SW-04-T{:05}", t.id),
+                    "e": t.e, "n": t.n, "ve_kt": t.ve_kt, "vn_kt": t.vn_kt, "age_ms": t.age_ms,
+                    "alt_ft": t.alt_ft, "squawk": t.squawk, "callsign": t.callsign,
+                    "stale": t.stale, "class": t.class,
+                    "sources": t.sources.iter().map(|(a, c)| format!("{a}/{c}")).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let got: serde_json::Value =
+            serde_json::from_str(&tracks_json("EDGE-US-SW-04", &rows)).unwrap();
+        assert_eq!(got, serde_json::Value::Array(want));
+        assert_eq!(got[0]["id"], "EDGE-US-SW-04-T00042");
+        assert_eq!(
+            got[0]["vn_kt"],
+            serde_json::Value::Null,
+            "NaN is null, never invalid JSON"
+        );
+        assert_eq!(got[1]["sources"], serde_json::json!([]));
     }
 
     #[test]

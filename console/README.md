@@ -39,6 +39,17 @@ C-5 (#376): card sign-in and session state. The banner always ends in **CONTROL*
  cut off from the core: VIEW ONLY, sign-in refused (no cached logins); link back: sign in again
 ```
 
+C-4 (#375): declutter filters (ADR-022). Page memory only, no request added.
+
+```text
+ DECLUTTER ▸ (left)   hide by classification, altitude band, sensor source, alert tier
+   never hidden (Q3): HOSTILE and UNKNOWN tracks, WARNING and P1 alerts, even if tampered with
+   the filters belong to the card GET /session names; dropped at sign-out, card change,
+   a lost session answer (1 s) and reload
+ ┃ FILTERS ON: 37 tracks hidden · 4 alert lines hidden ┃  top of the scope, while any filter is on
+ ┃ Hiding: FRIENDLY · below 10,000 ft · ADVISORY ...    ┃  [ CLEAR ALL FILTERS ]
+```
+
 C-6 (#377): the isolated co-sign. While the site is cut off, `/session` also carries the
 co-sign, and a panel bottom left shows it (an edge's console has no failover panel there).
 The console has one card reader; each step is one card in it and one press:

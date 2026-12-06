@@ -4,7 +4,12 @@ name: failover-tests
 on:
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "**/*.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**/*.md"]
+concurrency:
+  group: failover-tests-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   simulator:
     runs-on: ubuntu-latest

@@ -1,6 +1,6 @@
 # Sprint 8 — Planning, Review and Retrospective
 
-**Sprint:** 8 (no blind spots, control on screen) · **Dates:** Dec 2 – Dec 15, 2026 (Sprint 7 closed early, Dec 2, with #387) · **Status:** IN PROGRESS
+**Sprint:** 8 (no blind spots, control on screen) · **Dates:** Dec 2 – Dec 15, 2026 (Sprint 7 closed early, Dec 2, with #387) · **Status:** CLOSED Dec 6, 2026 (89 points delivered)
 **Product Owner / Scrum Master:** Wendell Killette · **Board:** Nexus Air Defense — Delivery · **Planned:** Dec 2, 2026
 
 ## Sprint goal
@@ -123,8 +123,48 @@ All nine committed stories (42 points) were merged on **Dec 3, day 2 of 10**: CO
 
 ## Review: what was delivered
 
-*To be written at the Sprint 8 Review.*
+**Closed Dec 6, 2026 (day 5 of 10), Product Owner decision.** Committed **42**, delivered **89** points in 18 stories. RH-3 (#374, 5 points) was merged and then reverted (#543, below); it carries to Sprint 9.
+
+| | Stories | Points |
+|---|---|---|
+| Committed and delivered | CORE-5, CORE-6, RH-1, RH-2, C-5, C-7, HZ-1, HZ-2, SP-5 | 42 |
+| Pulled in and delivered (planned Sprint 9 or 10) | RH-4, C-6, A-11, C-4, HZ-5, HZ-4, SP-6, RH-5, HZ-3 | 47 |
+| Carried to Sprint 9 | RH-3 (#374) | 5 |
+| **Delivered** | **18** | **89** |
+
+**Sprint goal: met.** A site that loses both edges keeps its sensors on a neighbour within 2 s (RH-1, RH-2, RH-4, RH-5) or every console shows NO COVERAGE within 1 s (CORE-6). Failback (CORE-5) completes core failover, and supervisors fail over and back from the console (C-7). Operators sign in and always see CONTROL or VIEW ONLY (C-5); declutter (C-4) and the isolated co-sign (C-6) are on the console.
+
+**Velocity:** Sprints 0–8 delivered 36, 31, 31, 55, 46, 49, 51, 124, 89. Planning average stays 43.4 (committed points); the last two sprints delivered about twice what they committed.
+
+**Also in the sprint:**
+- The repo went public (Dec 6) so CI is no longer limited to 2,000 free minutes a month.
+- Spikes SP-5 and SP-6 became stories FD-1 to FD-7 and RL-1 to RL-7 (Ready, Sprints 9–10).
+- Refinement for Sprints 11–18 in 3 program increments (#482), stories #483–#542, including Epic 10 CDR (#539–#542).
+- Blueprint updated for FD-1 (track schema v3 with an `iff` block) and FR-1.1 (feeds now ingested).
+- Found: #465 (C-4 declutter hidden under the C-6 co-sign panel, by Biju), #466 (flaky failback test TC-4.3-08; spike SP-7 #467).
+
+**Main broken, then reverted.** #450 (RH-3) merged with main red: rust-ci failed at Formatting, which hid that `nexus-edge --features harness` no longer compiled (25 errors in `services/edge/src/rehome.rs`). The branch was behind main, and bringing main in hit conflicts in 13 files; the resolution dropped parts of RH-3. Reverted by #543 (PO decision, Dec 6).
 
 ## Retrospective
 
-*To be written at the Sprint 8 Retrospective.*
+**Went well**
+- 89 points against 42 committed; the sprint goal was met by day 2 and the team kept pulling by priority.
+- Testers found real defects before release (#465 by Biju; the #466 race).
+- Every Product Owner decision is on its issue, and refinement stayed two sprints ahead.
+
+**Did not go well**
+- PRs were merged before all checks finished (#447, #433), and #450 was merged with rust-ci red.
+- A failing format check stopped the job before build and test, so a compile failure went unseen.
+- Long-lived branches (RH-3) fell behind main and produced a 13-file merge.
+- CI minutes ran out mid-sprint until the repo went public.
+
+**Actions for Sprint 9**
+
+| # | Action | Owner |
+|---|---|---|
+| 1 | Merge only when every check is green; make rust-ci a required check on main | Wendell (PO) |
+| 2 | rust-ci runs build, clippy and test even when Formatting fails, so one failure never hides another | Gorge |
+| 3 | Merge main into an open branch at least daily; a branch more than 2 days behind is rebased before review | All devs |
+| 4 | Before opening a PR touching the edge: `cargo check -p nexus-edge --features harness --all-targets` | All devs |
+| 5 | RH-3 redone on current main by Shawm and Jerald, first in Sprint 9 | Shawm, Jerald |
+| 6 | Carried: decide on automating parent status on the board (open since Sprint 1) | Wendell (PO) |

@@ -18,6 +18,11 @@ pub const HEARTBEAT_EVERY_MS: u64 = 100;
 /// A core handing over releases the lease once it sees the other core serving, or after
 /// this long if it does not.
 pub const HANDOVER_WAIT_MS: u64 = 1_000;
+/// CORE-5 failback only: how long the core handing back waits for the restored primary to
+/// answer before it calls the failback off. Longer than [`HANDOVER_WAIT_MS`]: the core
+/// handing back is healthy and keeps serving and holding the lease while it waits, so
+/// waiting costs nothing, and the restored site's store may be electing a leader (SP-7).
+pub const FAILBACK_WAIT_MS: u64 = 5_000;
 /// A standby that has just started waits this long for a serving peer before it treats
 /// silence as loss, so it does not race the primary that is still starting. Hearing a
 /// serving peer ends the grace at once; if no core ever serves, it takes over after this.
@@ -120,6 +125,33 @@ impl Failover {
         }
     }
 
+    /// When a handover gives up waiting. A degraded handover releases after
+    /// [`HANDOVER_WAIT_MS`]. A failback calls itself off after 1 s only if the restored
+    /// primary has also gone silent (lost again); a primary that is still running but slow
+    /// to answer (its store electing a leader) gets [`FAILBACK_WAIT_MS`] (SP-7).
+    fn handover_due(&self, at_ms: u64) -> bool {
+        let waited = at_ms.saturating_sub(self.handover_ms);
+        if !self.failback {
+            return waited >= HANDOVER_WAIT_MS;
+        }
+        waited >= FAILBACK_WAIT_MS || (waited >= HANDOVER_WAIT_MS && !self.peer_alive(at_ms))
+    }
+
+    /// Feeds a heartbeat received at `at_ms` but read at `now_ms` (the caller's loop may
+    /// fall behind, for example during a store election). A beat older than
+    /// [`HEARTBEAT_SILENCE_MS`] only says the other core was running: it never starts a
+    /// takeover or a release, because the other core may have changed its mind since
+    /// (SP-7: a failback called off one second earlier was still taken up).
+    pub fn on_beat_seen_at(&mut self, at_ms: u64, role: Role, now_ms: u64) -> Vec<Action> {
+        if now_ms.saturating_sub(at_ms) > HEARTBEAT_SILENCE_MS {
+            if self.peer_heard_ms.is_none_or(|t| t < at_ms) {
+                self.peer_heard_ms = Some(at_ms);
+            }
+            return vec![];
+        }
+        self.on(Event::Heartbeat { at_ms, role })
+    }
+
     /// CORE-5: true while a failback is under way.
     pub fn failing_back(&self) -> bool {
         self.role == Role::HandingOver && self.failback
@@ -194,8 +226,7 @@ impl Failover {
                 }
             }
             (Role::HandingOver, Event::Tick { at_ms })
-                if at_ms.saturating_sub(self.handover_ms) >= HANDOVER_WAIT_MS
-                    && self.handover_ms < u64::MAX / 2 =>
+                if self.handover_ms < u64::MAX / 2 && self.handover_due(at_ms) =>
             {
                 if self.failback {
                     // CORE-5: the restored primary did not take over. This core is healthy
@@ -478,6 +509,7 @@ mod tests {
     fn a_failback_the_primary_never_takes_aborts_and_the_core_stays_active() {
         let mut b = Failover::new(true, 0);
         b.on(Event::FailbackApproved { at_ms: 100 });
+        // The primary is silent (lost again): called off after 1 s, as before.
         assert!(b.on(Event::Tick { at_ms: 1_099 }).is_empty());
         assert!(b.role().serves(), "never stops serving");
         assert_eq!(b.on(Event::Tick { at_ms: 1_100 }), vec![FailbackAborted]);
@@ -487,6 +519,69 @@ mod tests {
             b.on(Event::Tick { at_ms: 2_200 }).is_empty(),
             "aborted once"
         );
+    }
+
+    #[test]
+    fn a_failback_to_a_running_but_slow_primary_waits_5_s() {
+        let mut b = Failover::new(true, 0);
+        b.on(Event::FailbackApproved { at_ms: 100 });
+        for at in (100..=5_100).step_by(100) {
+            b.on(Event::Heartbeat {
+                at_ms: at,
+                role: Role::Standby,
+            });
+            if at < 5_100 {
+                assert!(b.on(Event::Tick { at_ms: at }).is_empty(), "{at} ms");
+            }
+        }
+        assert_eq!(b.on(Event::Tick { at_ms: 5_100 }), vec![FailbackAborted]);
+        assert_eq!(b.role(), Role::Active);
+    }
+
+    /// SP-7 (#467), the TC-4.3-08 flake (#466). The core handing back (B) gives up after
+    /// HANDOVER_WAIT_MS because the restored primary (A) has not yet answered: A's loop was
+    /// held up by a slow store call and its heartbeats queued. B goes back to ACTIVE. A then
+    /// works through its queue, still meets the old HANDING_OVER beat, and starts serving
+    /// (logging `core_failover_complete`) for a handover that was called off a second ago.
+    /// A beat older than the silence limit must not start a takeover.
+    #[test]
+    fn sp7_a_stale_handing_over_beat_does_not_start_a_takeover() {
+        let mut b = Failover::new(true, 0);
+        b.on(Event::FailbackApproved { at_ms: 100 });
+        // A is running (standing by, beating every 100 ms) but slow to take over.
+        for at in (100..=5_100).step_by(100) {
+            b.on(Event::Heartbeat {
+                at_ms: at,
+                role: Role::Standby,
+            });
+        }
+        // A's answer never reaches B in time: B aborts and stays active.
+        assert!(
+            b.on(Event::Tick { at_ms: 1_100 }).is_empty(),
+            "failback gets 5 s, not 1 s"
+        );
+        assert_eq!(
+            b.on(Event::Tick { at_ms: 5_100 }),
+            vec![Action::FailbackAborted]
+        );
+        assert_eq!(b.role(), Role::Active);
+
+        // A, stalled since 150 ms, now reads its queue at 5_400 ms.
+        let mut a = Failover::new(false, 0);
+        a.end_startup_grace(0);
+        let acts = a.on_beat_seen_at(150, Role::HandingOver, 5_400);
+        assert!(
+            acts.is_empty(),
+            "a 5.25 s old HANDING_OVER beat started a takeover: {acts:?}"
+        );
+        assert_eq!(a.role(), Role::Standby);
+        assert!(
+            a.peer_alive(500),
+            "a stale beat still says the other core was running"
+        );
+        // A fresh beat is acted on as before.
+        let acts = a.on_beat_seen_at(5_380, Role::HandingOver, 5_400);
+        assert!(matches!(&acts[0], Action::StartServing { cause } if cause == "PLANNED_HANDOVER"));
     }
 
     #[test]

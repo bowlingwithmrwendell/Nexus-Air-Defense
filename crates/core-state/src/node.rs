@@ -692,8 +692,10 @@ where
             sh.lock().unwrap().stored = Some(r);
         }
         let beats = std::mem::take(&mut sh.lock().unwrap().peer_beats);
+        let read_at = t();
         for (at_ms, role) in beats {
-            let acts = fo.on(Event::Heartbeat { at_ms, role });
+            // SP-7: a beat that waited in the queue past the silence limit is stale.
+            let acts = fo.on_beat_seen_at(at_ms, role, read_at);
             apply(&acts, &cfg, &emit, &t, &mut claiming, &mut releasing);
         }
         sh.lock().unwrap().role = Some(fo.role());
@@ -1179,7 +1181,7 @@ fn apply(
                 emit(
                     json!({"kind": "alert", "t_ms": t(), "level": "WARNING", "priority": "P2",
                             "code": "CORE_FAILBACK_ABORTED", "origin": cfg.core_id,
-                            "message": format!("Failback aborted: {} did not take over within {} ms; {} remains active", cfg.peer_id, crate::failover::HANDOVER_WAIT_MS, cfg.core_id)}),
+                            "message": format!("Failback aborted: {} did not take over; {} remains active", cfg.peer_id, cfg.core_id)}),
                 );
             }
             Action::FailbackComplete => {

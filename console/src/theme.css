@@ -95,12 +95,28 @@ html, body {
 /* OP-1: a training node's header notice: caution colour, dashed, never mistaken for live. */
 .training { color: var(--caution); font-weight: 700; padding: 0 0.6rem; border: 2px dashed currentColor; border-radius: 3px; }
 
+/* Bug C-4 (issue 465): one column down the left of the scope for the sign-in screen, Declutter, the
+   core failover panel and the co-sign panel, in that order. They never overlap: the sign-in
+   screen sits at the top, the failover or co-sign panel at the bottom, and Declutter takes the
+   space left between them and scrolls inside itself when that space is short. The column lets
+   clicks through to the scope; only its panels take them. */
+.left-column {
+  position: absolute;
+  top: calc(2.25rem + 0.5rem);
+  bottom: 0.5rem;
+  left: 0.5rem;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  pointer-events: none;
+}
+.left-column > * { pointer-events: auto; }
+
 /* C-5: the card sign-in screen, top left beside the scope (it never covers the picture's
    centre, and the scope keeps running behind it). CONTROL shrinks it to one line. */
 .signin {
-  position: absolute;
-  top: calc(2.25rem + 0.5rem);
-  left: 0.5rem;
+  flex: none;
   width: min(24rem, 30vw);
   display: flex;
   flex-direction: column;
@@ -132,9 +148,8 @@ html, body {
 /* C-7: the core failover panel, bottom left over the scope. Buttons only for a shift
    supervisor; the core's answer is shown in words, refusals in the warning colour. */
 .failover {
-  position: absolute;
-  left: 0.5rem;
-  bottom: 0.5rem;
+  flex: none;
+  margin-top: auto;
   width: min(30rem, 45vw);
   display: flex;
   flex-direction: column;
@@ -171,8 +186,10 @@ html, body {
 .filters-on {
   position: absolute;
   top: calc(2.25rem + 0.5rem);
-  /* Between the sign-in screen (left) and the alert panel (right): it never covers an alert. */
-  left: calc(min(24rem, 30vw) + 1.25rem);
+  /* Between the sign-in screen (left) and the alert panel (right): it never covers an alert.
+     Bug C-4 (issue 465): clear of the sign-in screen's full width, its padding (1.4rem) and borders
+     (7px) included, with a 0.75rem gap. */
+  left: calc(0.5rem + min(24rem, 30vw) + 1.4rem + 7px + 0.75rem);
   right: calc(min(34rem, 45vw) + 1.25rem);
   display: flex;
   flex-direction: column;
@@ -200,9 +217,11 @@ html, body {
   cursor: pointer;
 }
 .declutter {
-  position: absolute;
-  top: 40vh;
-  left: 0.5rem;
+  /* Bug C-4 (issue 465): shrinks to the space between the sign-in screen and the bottom panel, and
+     scrolls inside itself, so every control stays reachable. */
+  flex: 0 1 auto;
+  min-height: 2.5rem;
+  overflow-y: auto;
   width: min(24rem, 30vw);
   display: flex;
   flex-direction: column;
@@ -235,9 +254,8 @@ html, body {
 /* C-6: the isolated co-sign, bottom left (where a core's failover panel is; an edge has none).
    The countdown is large; caution colour under 3 minutes, warning once it has ended. */
 .cosign {
-  position: absolute;
-  left: 0.5rem;
-  bottom: 0.5rem;
+  flex: none;
+  margin-top: auto;
   width: min(30rem, 45vw);
   display: flex;
   flex-direction: column;

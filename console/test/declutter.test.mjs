@@ -215,3 +215,21 @@ test("the page: banner and panel present, filtered picture drawn, no form, no ne
   assert.match(css, /\.filters-on \{[^}]*background: var\(--caution\);[^}]*color: var\(--bg\);/,
     "the banner is inverted caution colours");
 });
+
+test("bug C-4 (#465): the left-hand panels share one column, so none can cover another", () => {
+  const html = readFileSync("dist/index.html", "utf8");
+  const col = html.match(/<div class="left-column">([\s\S]*?)<\/div>/);
+  assert.ok(col, "the sign-in, Declutter, failover and co-sign panels sit in one column");
+  const order = [...col[1].matchAll(/<aside id="([a-z]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(order, ["signin", "declutter", "failover", "cosign"], "top to bottom");
+  const css = readFileSync("dist/theme.css", "utf8");
+  const rule = (sel) => css.match(new RegExp(`\\n${sel.replace(".", "\\.")} \\{([^}]*)\\}`))?.[1] ?? "";
+  assert.match(rule(".left-column"), /flex-direction: column/);
+  assert.match(rule(".declutter"), /overflow-y: auto/, "Declutter scrolls inside itself when space is short");
+  assert.match(rule(".declutter"), /flex: 0 1 auto/, "Declutter shrinks to the space left");
+  for (const sel of [".signin", ".declutter", ".failover", ".cosign"]) {
+    assert.doesNotMatch(rule(sel), /position: absolute/, `${sel} is placed by the column, not on its own`);
+  }
+  assert.match(rule(".filters-on"), /left: calc\(0\.5rem \+ min\(24rem, 30vw\) \+ 1\.4rem \+ 7px \+ 0\.75rem\)/,
+    "the FILTERS ON banner starts clear of the sign-in screen's full width");
+});

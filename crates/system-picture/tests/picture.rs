@@ -398,6 +398,32 @@ fn timestamps_are_read_as_utc_milliseconds() {
 }
 
 #[test]
+fn fd1_the_squawk_is_read_from_version_3_and_from_version_2() {
+    let v2 = serde_json::json!({
+        "schema_version": "2.0.0", "event_id": "x", "timestamp_utc": "2026-11-30T12:00:00Z",
+        "edge_node_id": "EDGE-A", "track_id": "EDGE-A-T00001", "classification": "UNKNOWN",
+        "iff_squawk": "4521",
+        "kinematics": {"latitude_deg": 33.0, "longitude_deg": -97.04, "altitude_baro_ft": 9000.0,
+                       "altitude_geo_ft": null, "ground_speed_kts": 360.0, "heading_deg": 90.0,
+                       "vertical_rate_fpm": 0.0},
+        "sensor_fusion": {"source_count": 1, "confidence_score": 0.9,
+                          "covariance_matrix_3x3": [3429904.0, 0.0, 0.0, 0.0, 3429904.0, 0.0, 0.0, 0.0, 1e12]},
+        "signature_hmac": null});
+    let mut v3 = v2.clone();
+    v3.as_object_mut().unwrap().remove("iff_squawk");
+    v3["schema_version"] = serde_json::json!("3.0.0");
+    v3["iff"] = serde_json::json!({"mode1": null, "mode2": null, "mode3a": "4521", "mode_c_fl": null,
+        "mode_s_address": null, "mode4": null, "mode5": null});
+    for msg in [&v2, &v3] {
+        let r = Report::from_message(msg, 32.9, -97.04).unwrap();
+        assert_eq!(r.squawk.as_deref(), Some("4521"));
+    }
+    v3["iff"]["mode3a"] = serde_json::Value::Null;
+    let r = Report::from_message(&v3, 32.9, -97.04).unwrap();
+    assert_eq!(r.squawk, None, "no code received: none, never invented");
+}
+
+#[test]
 fn a_real_track_message_is_placed_in_the_core_frame() {
     let msg = serde_json::json!({
         "schema_version": "2.0.0", "event_id": "x", "timestamp_utc": "2026-11-30T12:00:00Z",

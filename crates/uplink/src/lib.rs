@@ -165,7 +165,7 @@ impl Sender {
         self.sent
     }
 
-    /// Seals one `telemetry.track.v2` message (N-4) and publishes it; returns once the server
+    /// Seals one `telemetry.track.v3` message (N-4) and publishes it; returns once the server
     /// has it. A message that cannot be sealed is not sent.
     pub fn send_track(
         &mut self,

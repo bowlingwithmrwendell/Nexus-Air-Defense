@@ -8,8 +8,13 @@
 /// `telemetry.track.v1` — airspace track telemetry (blueprint 3.1).
 pub const TELEMETRY_TRACK_V1: &str = include_str!("../../../schemas/telemetry.track.v1.json");
 /// `telemetry.track.v2` — airspace track telemetry, version 2 (blueprint 3.1): unknown squawk and
-/// altitudes are null, never filled in (Product Owner, 2026-11-25). The edge sends this version.
+/// altitudes are null, never filled in (Product Owner, 2026-11-25). Still read during the change
+/// to version 3 (FD-1).
 pub const TELEMETRY_TRACK_V2: &str = include_str!("../../../schemas/telemetry.track.v2.json");
+/// `telemetry.track.v3` — airspace track telemetry, version 3 (blueprint 3.1, FD-1 #468): the
+/// `iff` block replaces `iff_squawk`; every IFF field is null when not received, never filled
+/// in. The edge sends this version.
+pub const TELEMETRY_TRACK_V3: &str = include_str!("../../../schemas/telemetry.track.v3.json");
 /// `system.health.v1` — node health and telemetry (blueprint 3.2).
 pub const SYSTEM_HEALTH_V1: &str = include_str!("../../../schemas/system.health.v1.json");
 /// `system.health.v2` — node health, version 2 (blueprint 3.2): adds `thermal_c`; thermal, latency
@@ -22,9 +27,10 @@ pub const SECURITY_AUDIT_V1: &str = include_str!("../../../schemas/security.audi
 pub const AERO_REFERENCE_V1: &str = include_str!("../../../schemas/aero.reference.v1.json");
 
 /// Every schema as `(id, raw JSON)`.
-pub const ALL: [(&str, &str); 6] = [
+pub const ALL: [(&str, &str); 7] = [
     ("telemetry.track.v1", TELEMETRY_TRACK_V1),
     ("telemetry.track.v2", TELEMETRY_TRACK_V2),
+    ("telemetry.track.v3", TELEMETRY_TRACK_V3),
     ("system.health.v1", SYSTEM_HEALTH_V1),
     ("system.health.v2", SYSTEM_HEALTH_V2),
     ("security.audit.v1", SECURITY_AUDIT_V1),
@@ -60,5 +66,6 @@ mod tests {
     fn unknown_id_is_rejected() {
         assert!(schema("telemetry.track.v99").is_none());
         assert!(schema("telemetry.track.v2").is_some());
+        assert!(schema("telemetry.track.v3").is_some());
     }
 }

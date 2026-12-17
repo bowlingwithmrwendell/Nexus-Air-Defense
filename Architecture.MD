@@ -46,17 +46,25 @@ Nexus Air Defense ships with the strictest access rules. Logins are never cached
 
 ## 3. Core Data Schemas
 
-### 3.1 Airspace Track Telemetry Schema (telemetry.track.v2)
+### 3.1 Airspace Track Telemetry Schema (telemetry.track.v3)
 
 ```json
 {
-  "schema_version": "2.0.0",
+  "schema_version": "3.0.0",
   "event_id": "uuid-v7",
   "timestamp_utc": "2026-11-14T12:30:00.123456Z",
   "edge_node_id": "string (e.g., EDGE-US-SW-04)",
   "track_id": "string (unique correlated track identifier)",
   "classification": "enum [FRIENDLY, NEUTRAL, UNKNOWN, HOSTILE]",
-  "iff_squawk": "string (4-digit octal or Mode-5 status) or null when no code has been received",
+  "iff": {
+    "mode1": "string (2-digit octal) or null",
+    "mode2": "string (4-digit octal) or null",
+    "mode3a": "string (4-digit octal) or null",
+    "mode_c_fl": "int16 (flight level) or null",
+    "mode_s_address": "string (6 hex digits) or null",
+    "mode4": "enum [NO_MODE4, POSSIBLY_FRIENDLY, PROBABLY_FRIENDLY, FRIENDLY] or null (the interrogator's result only)",
+    "mode5": "{interrogated, authenticated_id_reply, authenticated_data_reply}: booleans, or null (summary only)"
+  },
   "kinematics": {
     "latitude_deg": "float64",
     "longitude_deg": "float64",
@@ -76,6 +84,8 @@ Nexus Air Defense ships with the strictest access rules. Logins are never cached
 ```
 
 A null value means the sensors have not reported it; the system never fills it with an estimate or a default. Version 2 replaces version 1 (Product Owner, 2026-11-25).
+
+Version 3 (FD-1, #468; SP-5 Q1) replaces `iff_squawk` with the `iff` block; the Mode 3/A code moves to `iff.mode3a`. A null `iff` field means that item was not received; it is never filled with a default (no `0000`). IFF is evidence only: it never sets `classification` (SP-5 Q2). NAD never interrogates, never holds an IFF key, and never decodes a Mode 5 PIN, national origin or mission code (Q3). Version 3 replaces version 2. Readers accept both during the change, and writers send v3.
 
 ### 3.2 Node Health & Telemetry Schema (system.health.v2)
 

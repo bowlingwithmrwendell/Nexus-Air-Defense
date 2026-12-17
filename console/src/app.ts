@@ -1026,7 +1026,7 @@ export function drawTracks(
 //   written anywhere, and no request is added.
 // - While any filter is on, a banner over the scope says so and counts what is hidden.
 
-/** The four classifications a track can carry (telemetry.track.v2). */
+/** The four classifications a track can carry (telemetry.track.v3, as v2). */
 export const CLASSES = Object.freeze(["FRIENDLY", "NEUTRAL", "UNKNOWN", "HOSTILE"] as const);
 export type Classification = (typeof CLASSES)[number];
 /** Q3: the only classifications a filter may hide. Everything else, known or not, stays. */

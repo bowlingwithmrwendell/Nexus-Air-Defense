@@ -165,6 +165,14 @@ def test_failback(make_target, ev):
     ev.require_signoff("Tester approved and watched the controlled failback")
     assert not early, "failback allowed before the original core resynced"
     assert resync.data["missing_after"] == 0
-    assert accepted and done is not None and t.active_core == original
+    # SP-7 (#467): on failure, show what both cores did, so a CI run explains itself.
+    timeline = "\n".join(
+        f"{e.t_ms - t0:+7d} ms  {e.source:<7} {e.kind:<24} {e.data}"
+        for e in t.log.select(after=t0 - 1000)
+        if e.kind.startswith("core_") or e.kind == "alert"
+    )
+    assert accepted and done is not None and t.active_core == original, (
+        f"active core {t.active_core}, expected {original}. Timeline (ms from failback):\n{timeline}"
+    )
     assert done.t_ms > resync.t_ms, "traffic moved before resync finished"
     assert t.lost_acknowledged_writes() == 0

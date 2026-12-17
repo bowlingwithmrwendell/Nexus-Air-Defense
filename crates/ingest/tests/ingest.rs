@@ -351,4 +351,11 @@ fn a_re_homed_sensor_is_added_once_and_a_conflicting_one_is_refused() {
     };
     assert!(ingest.add_sensor(as_adsb, 700).is_err());
     assert_eq!(ingest.is_silent(other), Some(false));
+    // RH-3 (#374): it goes home. This edge stops watching it (never reported silent here),
+    // and it can be taken again later.
+    assert!(ingest.remove_sensor(other));
+    assert!(!ingest.remove_sensor(other));
+    assert_eq!(ingest.is_silent(other), None);
+    assert!(ingest.tick(60_000).iter().all(|e| !matches!(e,
+        SensorEvent::Silent { sensor, .. } if *sensor == other)));
 }

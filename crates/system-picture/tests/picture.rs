@@ -413,7 +413,7 @@ fn fd1_the_squawk_is_read_from_version_3_and_from_version_2() {
     v3.as_object_mut().unwrap().remove("iff_squawk");
     v3["schema_version"] = serde_json::json!("3.0.0");
     v3["iff"] = serde_json::json!({"mode1": null, "mode2": null, "mode3a": "4521", "mode_c_fl": null,
-        "mode_s_address": null, "mode4": null, "mode5": null});
+        "mode_s_address": null, "mode4_result": null, "mode5_summary": null});
     for msg in [&v2, &v3] {
         let r = Report::from_message(msg, 32.9, -97.04).unwrap();
         assert_eq!(r.squawk.as_deref(), Some("4521"));

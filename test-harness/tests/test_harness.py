@@ -44,7 +44,7 @@ def _track_v3():
     t = _track() | {"schema_version": "3.0.0"}
     del t["iff_squawk"]
     t["iff"] = {"mode1": None, "mode2": None, "mode3a": "7600", "mode_c_fl": None,
-                "mode_s_address": "F0A001", "mode4": None, "mode5": None}
+                "mode_s_address": "F0A001", "mode4_result": None, "mode5_summary": None}
     return t
 
 
@@ -52,9 +52,8 @@ def test_track_v3_accepts_a_full_iff_block_and_one_with_nothing_received():
     assert errors("telemetry.track.v3", _track_v3()) == []
     full = _track_v3()
     full["iff"] = {"mode1": "52", "mode2": "1234", "mode3a": "7600", "mode_c_fl": 310,
-                   "mode_s_address": "F0A001", "mode4": "FRIENDLY",
-                   "mode5": {"interrogated": True, "authenticated_id_reply": True,
-                             "authenticated_data_reply": False}}
+                   "mode_s_address": "F0A001", "mode4_result": "VALID",
+                   "mode5_summary": "AUTHENTICATED"}
     assert errors("telemetry.track.v3", full) == []
     none = _track_v3()
     none["iff"] = {k: None for k in none["iff"]}
@@ -67,10 +66,10 @@ def test_track_v3_accepts_a_full_iff_block_and_one_with_nothing_received():
     ("mode3a", 7600),                  # a code is text, not a number
     ("mode_c_fl", 1300),               # above the Mode C range (FL1267)
     ("mode_s_address", "f0a001"),      # upper-case hex only
-    ("mode4", "HOSTILE"),              # IFF never says hostile; results only
-    ("mode5", {"interrogated": True}), # summary is all three flags
-    ("mode5", {"interrogated": True, "authenticated_id_reply": True,
-               "authenticated_data_reply": True, "mission_code": "A1"}),  # nothing beyond the summary
+    ("mode4_result", "HOSTILE"),       # IFF never says hostile; results only
+    ("mode4_result", "FRIENDLY"),      # VALID, INVALID or NO_REPLY only
+    ("mode5_summary", "AUTH"),         # AUTHENTICATED, NOT_AUTHENTICATED or NO_REPLY only
+    ("mode5_summary", {"authenticated": True, "mission_code": "A1"}),  # a summary word, nothing more
 ])
 def test_track_v3_rejects_bad_iff_values(field, value):
     bad = _track_v3()
@@ -80,7 +79,7 @@ def test_track_v3_rejects_bad_iff_values(field, value):
 
 def test_track_v3_needs_every_iff_field_and_nothing_else():
     missing = _track_v3()
-    del missing["iff"]["mode4"]
+    del missing["iff"]["mode4_result"]
     assert errors("telemetry.track.v3", missing), "a field left out is not null"
     extra = _track_v3()
     extra["iff"]["mode5_national_origin"] = "X"

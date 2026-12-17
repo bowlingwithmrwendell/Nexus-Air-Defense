@@ -46,20 +46,20 @@
     },
     "iff": {
       "type": "object",
-      "description": "FD-1 (#468, SP-5 Q1): what the transponder and the interrogator reported. Every field is null when it was not received; never filled with a default. Evidence only: IFF never sets classification (SP-5 Q2). Mode 4 and Mode 5 are the interrogator's summary result only; NAD never interrogates, never holds an IFF key, and never decodes a Mode 5 PIN, national origin or mission code (SP-5 Q3).",
+      "description": "FD-1 (#468, SP-5 Q1): what the transponder and the interrogator reported. Every field is null when it was not received; never filled with a default. Evidence only: IFF never sets classification (SP-5 Q2). Mode 4 and Mode 5 are the interrogator's result and summary only; NAD never interrogates, never holds an IFF key, and never decodes a Mode 5 PIN, national origin or mission code (SP-5 Q3).",
       "required": [
         "mode1",
         "mode2",
         "mode3a",
         "mode_c_fl",
         "mode_s_address",
-        "mode4",
-        "mode5"
+        "mode4_result",
+        "mode5_summary"
       ],
       "additionalProperties": false,
       "properties": {
         "mode1": {
-          "description": "Mode 1 code, 2 octal digits (CAT048 I048/055)",
+          "description": "Mode 1 code, 2 octal digits (CAT048 I048/055); null when not received",
           "anyOf": [
             {
               "type": "string",
@@ -71,7 +71,7 @@
           ]
         },
         "mode2": {
-          "description": "Mode 2 code, 4 octal digits (CAT048 I048/050)",
+          "description": "Mode 2 code, 4 octal digits (CAT048 I048/050); null when not received",
           "anyOf": [
             {
               "type": "string",
@@ -83,7 +83,7 @@
           ]
         },
         "mode3a": {
-          "description": "Mode 3/A code (squawk), 4 octal digits (CAT048 I048/070); version 2's iff_squawk",
+          "description": "Mode 3/A code (squawk), 4 octal digits (CAT048 I048/070); version 2's iff_squawk; null when not received",
           "anyOf": [
             {
               "type": "string",
@@ -95,7 +95,7 @@
           ]
         },
         "mode_c_fl": {
-          "description": "Mode C pressure altitude as a flight level, as the transponder sent it (CAT048 I048/100)",
+          "description": "Mode C pressure altitude as a flight level, as the transponder sent it (CAT048 I048/100); null when not received",
           "anyOf": [
             {
               "type": "integer",
@@ -108,7 +108,7 @@
           ]
         },
         "mode_s_address": {
-          "description": "Mode S 24-bit aircraft address, 6 upper-case hex digits (CAT048 I048/220, CAT021 I021/080)",
+          "description": "Mode S 24-bit aircraft address, 6 upper-case hex digits (CAT048 I048/220, CAT021 I021/080); null when not received",
           "anyOf": [
             {
               "type": "string",
@@ -119,15 +119,14 @@
             }
           ]
         },
-        "mode4": {
-          "description": "The interrogator's Mode 4 result only (CAT048 RE M4E)",
+        "mode4_result": {
+          "description": "The interrogator's Mode 4 result only (CAT048); null when not interrogated",
           "anyOf": [
             {
               "enum": [
-                "NO_MODE4",
-                "POSSIBLY_FRIENDLY",
-                "PROBABLY_FRIENDLY",
-                "FRIENDLY"
+                "VALID",
+                "INVALID",
+                "NO_REPLY"
               ]
             },
             {
@@ -135,28 +134,15 @@
             }
           ]
         },
-        "mode5": {
-          "description": "The interrogator's Mode 5 summary only (CAT048 RE MD5/M5N SUM)",
+        "mode5_summary": {
+          "description": "The interrogator's Mode 5 summary only (CAT048 RE MD5/M5N); null when not interrogated",
           "anyOf": [
             {
-              "type": "object",
-              "required": [
-                "interrogated",
-                "authenticated_id_reply",
-                "authenticated_data_reply"
-              ],
-              "additionalProperties": false,
-              "properties": {
-                "interrogated": {
-                  "type": "boolean"
-                },
-                "authenticated_id_reply": {
-                  "type": "boolean"
-                },
-                "authenticated_data_reply": {
-                  "type": "boolean"
-                }
-              }
+              "enum": [
+                "AUTHENTICATED",
+                "NOT_AUTHENTICATED",
+                "NO_REPLY"
+              ]
             },
             {
               "type": "null"
@@ -248,5 +234,5 @@
       "pattern": "^[0-9a-f]{96}$"
     }
   },
-  "description": "Version 3 (FD-1, #468; SP-5 Q1): replaces iff_squawk with the iff block (modes 1, 2, 3/A, C, Mode S address, the Mode 4 result and the Mode 5 summary). As in version 2, a null value means the sensors have not reported it; the system never fills it with an estimate or a default. sensor_fusion.covariance_matrix_3x3 is the position covariance, row-major, east/north/up in square metres. Readers accept versions 2 and 3 during the change; the edge writes version 3."
+  "description": "Version 3 (FD-1, #468; SP-5 Q1): the iff block replaces iff_squawk (modes 1, 2, 3/A, C, the Mode S address, the Mode 4 result and the Mode 5 summary). A null value means the sensors have not reported it; the system never fills it with an estimate or a default (for example, never \"0000\" for \"no code\"). The iff block carries results only: Mode 4 and Mode 5 PIN, national origin and mission code are never decoded or stored, and IFF never changes classification by itself. sensor_fusion.covariance_matrix_3x3 is the position covariance, row-major, east/north/up in square metres. Version 3 replaces version 2 (Product Owner, 2026-12-06); version 2 is kept for the record. Readers accept versions 2 and 3 during the change; the edge writes version 3."
 }

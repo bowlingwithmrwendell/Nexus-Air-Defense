@@ -57,13 +57,13 @@ Nexus Air Defense ships with the strictest access rules. Logins are never cached
   "track_id": "string (unique correlated track identifier)",
   "classification": "enum [FRIENDLY, NEUTRAL, UNKNOWN, HOSTILE]",
   "iff": {
-    "mode1": "string (2-digit octal) or null",
-    "mode2": "string (4-digit octal) or null",
-    "mode3a": "string (4-digit octal) or null",
-    "mode_c_fl": "int16 (flight level) or null",
-    "mode_s_address": "string (6 hex digits) or null",
-    "mode4": "enum [NO_MODE4, POSSIBLY_FRIENDLY, PROBABLY_FRIENDLY, FRIENDLY] or null (the interrogator's result only)",
-    "mode5": "{interrogated, authenticated_id_reply, authenticated_data_reply}: booleans, or null (summary only)"
+    "mode1": "string (2-digit octal) or null when not received",
+    "mode2": "string (4-digit octal) or null when not received",
+    "mode3a": "string (4-digit octal) or null when not received",
+    "mode_c_fl": "int16 (flight level) or null when not received",
+    "mode_s_address": "string (24-bit hex) or null when not received",
+    "mode4_result": "enum [VALID, INVALID, NO_REPLY] or null when not interrogated",
+    "mode5_summary": "enum [AUTHENTICATED, NOT_AUTHENTICATED, NO_REPLY] or null when not interrogated"
   },
   "kinematics": {
     "latitude_deg": "float64",
@@ -83,9 +83,7 @@ Nexus Air Defense ships with the strictest access rules. Logins are never cached
 }
 ```
 
-A null value means the sensors have not reported it; the system never fills it with an estimate or a default. Version 2 replaces version 1 (Product Owner, 2026-11-25).
-
-Version 3 (FD-1, #468; SP-5 Q1) replaces `iff_squawk` with the `iff` block; the Mode 3/A code moves to `iff.mode3a`. A null `iff` field means that item was not received; it is never filled with a default (no `0000`). IFF is evidence only: it never sets `classification` (SP-5 Q2). NAD never interrogates, never holds an IFF key, and never decodes a Mode 5 PIN, national origin or mission code (Q3). Version 3 replaces version 2. Readers accept both during the change, and writers send v3.
+A null value means the sensors have not reported it; the system never fills it with an estimate or a default (for example, never "0000" for "no code"). The `iff` block carries results only: Mode 4 and Mode 5 PIN, national origin and mission code are never decoded or stored, and IFF never changes `classification` by itself. Version 3 replaces version 2 (Product Owner, 2026-12-06); version 2 is kept for the record.
 
 ### 3.2 Node Health & Telemetry Schema (system.health.v2)
 

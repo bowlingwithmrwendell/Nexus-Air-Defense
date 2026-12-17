@@ -803,8 +803,8 @@ impl Tracker {
                 "mode3a": t.squawk,
                 "mode_c_fl": null,
                 "mode_s_address": t.address.filter(|a| *a <= 0xFF_FFFF).map(|a| format!("{a:06X}")),
-                "mode4": null,
-                "mode5": null,
+                "mode4_result": null,
+                "mode5_summary": null,
             },
             "kinematics": {
                 "latitude_deg": lat,

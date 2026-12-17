@@ -297,8 +297,8 @@ fn telemetry_v2_reports_only_what_sensors_said() {
         "mode3a",
         "mode_c_fl",
         "mode_s_address",
-        "mode4",
-        "mode5",
+        "mode4_result",
+        "mode5_summary",
     ] {
         assert!(
             v["iff"][f].is_null(),
@@ -376,7 +376,7 @@ fn telemetry_carries_the_aircraft_s_reported_squawk_altitude_and_motion() {
                 .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
     );
     assert!(
-        v["iff"]["mode4"].is_null() && v["iff"]["mode5"].is_null(),
+        v["iff"]["mode4_result"].is_null() && v["iff"]["mode5_summary"].is_null(),
         "FD-3 not read yet"
     );
     assert_eq!(v["kinematics"]["altitude_baro_ft"], a.flight_level * 100.0);

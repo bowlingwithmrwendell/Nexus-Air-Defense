@@ -118,6 +118,7 @@ fn sample_radar() -> RadarReport {
         callsign: Some("NAD042".into()),
         track_number: Some(4095),
         velocity: Some((450.0, 359.9)),
+        iff: Default::default(),
     }
 }
 

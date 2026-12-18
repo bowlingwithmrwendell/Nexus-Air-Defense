@@ -183,6 +183,7 @@ fn radar(tr: &Tracker, east: f64, north: f64, t_ms: u64) -> Measurement {
         velocity: None,
         position_integrity: None,
         simulated: true,
+        iff: Default::default(),
     }
 }
 

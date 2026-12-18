@@ -57,6 +57,7 @@ fn report(e: f64, n: f64, t_ms: u64, alt: Option<f64>, tr: &Tracker) -> Measurem
         velocity: None,
         position_integrity: None,
         simulated: true,
+        iff: Default::default(),
     }
 }
 

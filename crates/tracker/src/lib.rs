@@ -49,7 +49,7 @@ pub use predict::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use nexus_asterix::geo;
-use nexus_ingest::{Measurement, SensorId, SensorKind};
+use nexus_ingest::{IffCodes, Measurement, SensorId, SensorKind};
 use serde_json::{json, Value};
 
 /// The two motion models of the IMM filter (white-acceleration process noise, NM/s²):
@@ -131,6 +131,9 @@ pub struct Track {
     pub address: Option<u32>,
     pub callsign: Option<String>,
     pub squawk: Option<String>,
+    /// FD-2 (#469): the other IFF codes, the latest a radar reported as valid (see
+    /// [`nexus_ingest::IffCodes`]). Kept like the squawk: replaced only by a newer report.
+    pub iff: IffCodes,
     /// Combined estimate [east NM, north NM, v_east NM/s, v_north NM/s] relative to the site.
     pub x: [f64; 4],
     pub p: M4,
@@ -683,6 +686,7 @@ impl Tracker {
                     address: None,
                     callsign: None,
                     squawk: None,
+                    iff: IffCodes::default(),
                     x: start.x,
                     p,
                     mode: [0.9, 0.1],
@@ -795,15 +799,15 @@ impl Tracker {
             "edge_node_id": self.edge_node_id,
             "track_id": format!("{}-T{:05}", self.edge_node_id, t.id),
             "classification": t.classification(),
-            // FD-1: only what the sensors reported. The Mode 3/A code and the Mode S address
-            // are read today; the other modes come with FD-2 and FD-3 and stay null until then.
+            // FD-1, FD-2: only what the sensors reported as valid, null otherwise. Mode 5
+            // comes with FD-3 and stays null until then.
             "iff": {
-                "mode1": null,
-                "mode2": null,
+                "mode1": t.iff.mode1,
+                "mode2": t.iff.mode2,
                 "mode3a": t.squawk,
-                "mode_c_fl": null,
+                "mode_c_fl": t.iff.mode_c_fl,
                 "mode_s_address": t.address.filter(|a| *a <= 0xFF_FFFF).map(|a| format!("{a:06X}")),
-                "mode4_result": null,
+                "mode4_result": t.iff.mode4_result,
                 "mode5_summary": null,
             },
             "kinematics": {
@@ -843,6 +847,19 @@ fn absorb(t: &mut Track, m: &Measurement) {
     }
     if m.squawk.is_some() {
         t.squawk = m.squawk.clone();
+    }
+    // FD-2: each IFF code is replaced only by a newer valid one, like the squawk.
+    if m.iff.mode1.is_some() {
+        t.iff.mode1 = m.iff.mode1.clone();
+    }
+    if m.iff.mode2.is_some() {
+        t.iff.mode2 = m.iff.mode2.clone();
+    }
+    if m.iff.mode_c_fl.is_some() {
+        t.iff.mode_c_fl = m.iff.mode_c_fl;
+    }
+    if m.iff.mode4_result.is_some() {
+        t.iff.mode4_result = m.iff.mode4_result;
     }
     if let Some(ft) = m.altitude_ft {
         if let Some((prev, at)) = t.alt_at {

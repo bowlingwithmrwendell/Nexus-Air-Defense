@@ -5,7 +5,9 @@
 //! flying a straight line at constant speed. The same seed always gives the same bytes.
 
 use crate::cat021::AdsbReport;
-use crate::cat048::{Mode3A, RadarReport};
+use crate::cat048::{
+    gillham, Capability, Mode1, Mode2, Mode3A, Mode4, ModeC, RadarIff, RadarReport,
+};
 use crate::geo;
 use crate::{pack_blocks, Refused};
 
@@ -47,7 +49,17 @@ pub struct Aircraft {
     pub speed_kt: f64,
     pub heading_deg: f64,
     pub flight_level: f64,
+    /// FD-2: synthetic military IFF, seeded (`None` for a civil aircraft). Mode 1 is 5 bits.
+    pub mode1: Option<u8>,
+    /// FD-2: synthetic Mode 2 code (12 bits), military aircraft only.
+    pub mode2: Option<u16>,
+    /// FD-2: the Mode 4 interrogator's synthetic result, military aircraft only.
+    pub mode4: Option<Mode4>,
 }
+
+/// FD-2: a second stream from the same seed, so adding IFF changes none of the positions,
+/// callsigns or squawks earlier seeds already produce.
+const IFF_STREAM: u64 = 0x1FF0_1FF0_1FF0_1FF0;
 
 /// A seeded scenario around one radar site.
 #[derive(Debug, Clone)]
@@ -64,8 +76,25 @@ impl Scenario {
     /// `count` aircraft within 80 NM of the site at (`origin_lat`, `origin_lon`).
     pub fn new(seed: u64, count: usize, origin_lat: f64, origin_lon: f64) -> Self {
         let mut rng = Rng::new(seed);
+        let mut iff = Rng::new(seed ^ IFF_STREAM);
         let aircraft = (0..count)
             .map(|i| {
+                // About one aircraft in three is military and answers Modes 1, 2 and 4.
+                let military = iff.next().is_multiple_of(3);
+                let (mode1, mode2, mode4) = if military {
+                    let m4 = match iff.next() % 3 {
+                        0 => Mode4::Friendly,
+                        1 => Mode4::Unknown,
+                        _ => Mode4::NoReply,
+                    };
+                    (
+                        Some((iff.next() % 32) as u8),
+                        Some((iff.next() % 0o10000) as u16),
+                        Some(m4),
+                    )
+                } else {
+                    (None, None, None)
+                };
                 let letters: String = (0..3)
                     .map(|_| (b'A' + (rng.next() % 26) as u8) as char)
                     .collect();
@@ -79,6 +108,9 @@ impl Scenario {
                     speed_kt: rng.range(120.0, 480.0),
                     heading_deg: rng.range(0.0, 360.0),
                     flight_level: (rng.range(20.0, 400.0) * 4.0).round() / 4.0,
+                    mode1,
+                    mode2,
+                    mode4,
                 }
             })
             .collect();
@@ -136,11 +168,54 @@ impl Scenario {
                     callsign: Some(a.callsign.clone()),
                     track_number: Some(i as u16 & 0x0fff),
                     velocity: Some((a.speed_kt, a.heading_deg.rem_euclid(360.0))),
+                    iff: Self::radar_iff(a),
                 }
                 .encode()?,
             );
         }
         pack_blocks(48, &records, MAX_BLOCK)
+    }
+
+    /// FD-2: the IFF items the radar sends for one aircraft. All pulses high quality; the Mode
+    /// C reply is the aircraft's flight level to the nearest 100 ft, in Gillham code.
+    fn radar_iff(a: &Aircraft) -> RadarIff {
+        let military = a.mode1.is_some();
+        RadarIff {
+            military_emergency: false,
+            military_identification: military,
+            mode4: a.mode4,
+            mode1: a.mode1.map(|code| Mode1 {
+                code,
+                validated: true,
+                garbled: false,
+                smoothed: false,
+            }),
+            mode1_confidence: a.mode1.map(|_| 0),
+            mode2: a.mode2.map(|code| Mode2 {
+                code,
+                validated: true,
+                garbled: false,
+                smoothed: false,
+            }),
+            mode2_confidence: a.mode2.map(|_| 0),
+            mode3a_confidence: Some(0),
+            mode_c: gillham::encode(a.flight_level.round() as i32).map(|gray| ModeC {
+                gray,
+                validated: true,
+                garbled: false,
+                low_quality: 0,
+            }),
+            capability: Some(Capability {
+                com: 1,
+                stat: 0,
+                ii_capable: false,
+                mode_s_specific_services: true,
+                altitude_25_ft: true,
+                identification_capable: true,
+                b1a: false,
+                b1b: 0,
+            }),
+        }
     }
 
     /// ADS-B reports at `t` seconds: CAT021 blocks (SAC/SIC 0/2), every aircraft.

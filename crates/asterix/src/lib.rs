@@ -4,7 +4,7 @@
 //!
 //! | Category | Source | Edition |
 //! |---|---|---|
-//! | CAT048 | Monoradar target reports (radar) | 1.31 |
+//! | CAT048 | Monoradar target reports (radar) | 1.32 |
 //! | CAT021 | ADS-B target reports | 2.7 |
 //!
 //! ```text

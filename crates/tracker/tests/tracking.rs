@@ -66,6 +66,7 @@ fn radar_at(east: f64, north: f64, t_ms: u64, address: Option<u32>) -> Measureme
         velocity: None,
         position_integrity: None,
         simulated: true,
+        iff: Default::default(),
     }
 }
 
@@ -375,10 +376,21 @@ fn telemetry_carries_the_aircraft_s_reported_squawk_altitude_and_motion() {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
     );
-    assert!(
-        v["iff"]["mode4_result"].is_null() && v["iff"]["mode5_summary"].is_null(),
-        "FD-3 not read yet"
+    // FD-2: Modes 1, 2, C and the Mode 4 result as the radar sent them, null when it did not.
+    assert_eq!(
+        v["iff"]["mode1"].as_str(),
+        a.mode1.map(|c| format!("{}{}", c >> 2, c & 3)).as_deref()
     );
+    assert_eq!(
+        v["iff"]["mode2"].as_str(),
+        a.mode2.map(|c| format!("{c:04o}")).as_deref()
+    );
+    assert_eq!(v["iff"]["mode_c_fl"], a.flight_level.round() as i64);
+    assert_eq!(
+        v["iff"]["mode4_result"].as_str(),
+        a.mode4.map(|m| m.result())
+    );
+    assert!(v["iff"]["mode5_summary"].is_null(), "FD-3 not read yet");
     assert_eq!(v["kinematics"]["altitude_baro_ft"], a.flight_level * 100.0);
     assert!(
         v["kinematics"]["altitude_geo_ft"].is_null(),
@@ -517,4 +529,76 @@ fn the_address_index_follows_drops_and_restores() {
         .update(&radar_at(10.0, 10.0, 30_000, Some(0xF0_0001)))
         .track_id();
     assert!(c != a && tr.len() == 1);
+}
+
+#[test]
+fn fd2_a_military_aircraft_s_iff_reaches_the_track_message() {
+    // The first seed whose first aircraft is military (seeded Modes 1, 2 and 4).
+    let s = (0..100)
+        .map(|seed| Scenario::new(seed, 1, SITE.0, SITE.1))
+        .find(|s| s.aircraft[0].mode1.is_some())
+        .expect("a military aircraft within 100 seeds");
+    let a = s.aircraft[0].clone();
+    let mut ingest = Ingest::new(sensors(), 0);
+    let mut tr = Tracker::new(SITE.0, SITE.1, EDGE);
+    let mut id = 0;
+    for k in 0..4u64 {
+        for m in scenario_measurements(&s, &mut ingest, k as f64, k * 1000) {
+            id = tr.update(&m).track_id();
+        }
+    }
+    let v = tr
+        .telemetry(
+            id,
+            3000,
+            "0190f3e8-7c3a-7d4e-8f00-0000000000a3",
+            "2026-12-18T00:00:03Z",
+            SIG,
+        )
+        .unwrap();
+    let iff = &v["iff"];
+    let mode1 = iff["mode1"].as_str().expect("Mode 1 reported");
+    let mode2 = iff["mode2"].as_str().expect("Mode 2 reported");
+    let octal = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| (b'0'..=b'7').contains(&b));
+    assert!(
+        octal(mode1, 2) && octal(mode2, 4),
+        "schema patterns: {mode1} {mode2}"
+    );
+    assert_eq!(mode2, format!("{:04o}", a.mode2.unwrap()));
+    let fl = iff["mode_c_fl"].as_i64().unwrap();
+    assert!((-10..=1267).contains(&fl) && fl == a.flight_level.round() as i64);
+    assert!(["VALID", "INVALID", "NO_REPLY"].contains(&iff["mode4_result"].as_str().unwrap()));
+    assert!(iff["mode5_summary"].is_null());
+    assert_eq!(
+        v["classification"], "UNKNOWN",
+        "IFF never sets classification (SP-5 Q2)"
+    );
+}
+
+#[test]
+fn fd2_a_report_without_a_code_keeps_the_last_valid_one_and_an_empty_track_stays_null() {
+    let mut tr = Tracker::new(SITE.0, SITE.1, EDGE);
+    let mut m = radar_at(10.0, 30.0, 0, Some(0xF00010));
+    m.iff = nexus_ingest::IffCodes {
+        mode1: Some("52".into()),
+        mode2: Some("0007".into()),
+        mode_c_fl: Some(180),
+        mode4_result: Some("NO_REPLY"),
+    };
+    let id = tr.update(&m).track_id();
+    // The next scan has no IFF codes (not interrogated, or not valid): the last ones stay,
+    // like the squawk; nothing is invented.
+    tr.update(&radar_at(10.0, 30.05, 1000, Some(0xF00010)));
+    let v = tr.telemetry(id, 1000, "e", "t", SIG).unwrap();
+    assert_eq!(v["iff"]["mode1"], "52");
+    assert_eq!(v["iff"]["mode2"], "0007");
+    assert_eq!(v["iff"]["mode_c_fl"], 180);
+    assert_eq!(v["iff"]["mode4_result"], "NO_REPLY");
+    // A newer valid result replaces it.
+    let mut m = radar_at(10.0, 30.1, 2000, Some(0xF00010));
+    m.iff.mode4_result = Some("VALID");
+    tr.update(&m);
+    let v = tr.telemetry(id, 2000, "e", "t", SIG).unwrap();
+    assert_eq!(v["iff"]["mode4_result"], "VALID");
+    assert_eq!(v["iff"]["mode1"], "52");
 }

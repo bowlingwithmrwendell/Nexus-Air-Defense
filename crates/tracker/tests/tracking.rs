@@ -390,7 +390,15 @@ fn telemetry_carries_the_aircraft_s_reported_squawk_altitude_and_motion() {
         v["iff"]["mode4_result"].as_str(),
         a.mode4.map(|m| m.result())
     );
-    assert!(v["iff"]["mode5_summary"].is_null(), "FD-3 not read yet");
+    // FD-3: the Mode 5 summary, military aircraft only.
+    assert_eq!(
+        v["iff"]["mode5_summary"].as_str(),
+        a.mode5_authenticated.map(|auth| if auth {
+            "AUTHENTICATED"
+        } else {
+            "NOT_AUTHENTICATED"
+        })
+    );
     assert_eq!(v["kinematics"]["altitude_baro_ft"], a.flight_level * 100.0);
     assert!(
         v["kinematics"]["altitude_geo_ft"].is_null(),
@@ -568,7 +576,9 @@ fn fd2_a_military_aircraft_s_iff_reaches_the_track_message() {
     let fl = iff["mode_c_fl"].as_i64().unwrap();
     assert!((-10..=1267).contains(&fl) && fl == a.flight_level.round() as i64);
     assert!(["VALID", "INVALID", "NO_REPLY"].contains(&iff["mode4_result"].as_str().unwrap()));
-    assert!(iff["mode5_summary"].is_null());
+    assert!(
+        ["AUTHENTICATED", "NOT_AUTHENTICATED"].contains(&iff["mode5_summary"].as_str().unwrap())
+    );
     assert_eq!(
         v["classification"], "UNKNOWN",
         "IFF never sets classification (SP-5 Q2)"
@@ -584,6 +594,7 @@ fn fd2_a_report_without_a_code_keeps_the_last_valid_one_and_an_empty_track_stays
         mode2: Some("0007".into()),
         mode_c_fl: Some(180),
         mode4_result: Some("NO_REPLY"),
+        mode5_summary: Some("NOT_AUTHENTICATED"),
     };
     let id = tr.update(&m).track_id();
     // The next scan has no IFF codes (not interrogated, or not valid): the last ones stay,
@@ -601,4 +612,39 @@ fn fd2_a_report_without_a_code_keeps_the_last_valid_one_and_an_empty_track_stays
     let v = tr.telemetry(id, 2000, "e", "t", SIG).unwrap();
     assert_eq!(v["iff"]["mode4_result"], "VALID");
     assert_eq!(v["iff"]["mode1"], "52");
+}
+
+#[test]
+fn fd3_iff_never_changes_a_track_s_classification() {
+    // Every Mode 4 result and Mode 5 summary, alone and together: the classification is the
+    // same as a track with no IFF at all. No reply never makes a track HOSTILE; an
+    // authenticated Mode 5 reply never makes it FRIENDLY (SP-5 Q2).
+    let mut plain = Tracker::new(SITE.0, SITE.1, EDGE);
+    let pid = plain
+        .update(&radar_at(10.0, 30.0, 0, Some(0xF00020)))
+        .track_id();
+    let baseline = plain.telemetry(pid, 0, "e", "t", SIG).unwrap()["classification"].clone();
+    for m4 in [None, Some("VALID"), Some("INVALID"), Some("NO_REPLY")] {
+        for m5 in [
+            None,
+            Some("AUTHENTICATED"),
+            Some("NOT_AUTHENTICATED"),
+            Some("NO_REPLY"),
+        ] {
+            let mut tr = Tracker::new(SITE.0, SITE.1, EDGE);
+            let mut id = 0;
+            for k in 0..5u64 {
+                let mut m = radar_at(10.0, 30.0 + 0.05 * k as f64, k * 1000, Some(0xF00020));
+                m.iff.mode4_result = m4;
+                m.iff.mode5_summary = m5;
+                id = tr.update(&m).track_id();
+            }
+            let v = tr.telemetry(id, 4000, "e", "t", SIG).unwrap();
+            assert_eq!(v["classification"], baseline, "{m4:?} {m5:?}");
+            assert_eq!(v["iff"]["mode4_result"].as_str(), m4);
+            assert_eq!(v["iff"]["mode5_summary"].as_str(), m5);
+            let t = tr.tracks().next().unwrap();
+            assert_eq!(t.classification(), "UNKNOWN");
+        }
+    }
 }

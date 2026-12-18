@@ -34,6 +34,7 @@ The edge reads radar and ADS-B in **ASTERIX**, the EUROCONTROL standard for surv
 | 048 | 24 | I048/050 Mode-2 code (FD-2) | `iff.mode2` |
 | 048 | 25 | I048/065 Mode-1 code confidence (FD-2) | A low-quality pulse makes Mode 1 not valid |
 | 048 | 26 | I048/060 Mode-2 code confidence (FD-2) | A low-quality pulse makes Mode 2 not valid |
+| 048 | 28 | Reserved Expansion Field, Appendix A ed. 1.13 (FD-3) | **MD5 / M5N SUM** (`iff.mode5_summary`) and **M4E** only; everything else in Mode 5 stepped over by length, never decoded |
 | 021 | 1 | I021/010 Data source | Which ground station |
 | 021 | 2 | I021/040 Target report descriptor | Address type; **SIM** flag |
 | 021 | 3 | I021/161 Track number | |
@@ -114,6 +115,36 @@ The specifications are public EUROCONTROL documents. The code is our own, writte
 - A wrong length, a spare bit set or an unassigned value (I048/230 COM 5–7, STAT 6) refuses the record and its whole block, with a reason, counted like every other refusal.
 
 **Synthetic data.** The scenario gives about one aircraft in three seeded Modes 1, 2 and a Mode 4 result, from a second stream of the same seed (so earlier seeds' traffic is unchanged), and every aircraft a Mode C reply and Mode S capability. Every report still has SIM set.
+
+## FD-3 (#470): Mode 4 and Mode 5 summary only (Reserved Expansion Field)
+
+**Specification.** CAT048 Appendix A, Reserved Expansion Field, **edition 1.13** (2024-12-01): EUROCONTROL's public PDF, checked against the open `asterix-specs` definition. No Mode 4 or Mode 5 waveform, cryptographic or STANAG / AIMS document was sought or read.
+
+```text
+ RE:  LEN (1, counts itself) │ items indicator (1, no FX): MD5 M5N M4E RPC ERR RTC CPC GEN48
+       MD5  primary 1 octet:  SUM │ PMN POS GA EM1 TOS XP          (1 │ 4 6 2 2 1 1 octets)
+       M5N  primary 2 octets: SUM │ PMN POS GA EM1 TOS XP │ FOM    (FOM 1 octet)
+       M4E  1 octet:          spare (5) │ FOE/FRI (2) │ FX
+                               ▲            ▲
+                         read (summary)    stepped over by length: the bytes are never looked at,
+                                           kept, logged or passed on. PMN = PIN, national
+                                           origin, mission code (SP-5 Q3)
+```
+
+| Read | Becomes |
+|---|---|
+| SUM: M5 set, ID or DA set (an authenticated ID or data reply) | `iff.mode5_summary` **AUTHENTICATED** |
+| SUM: M5 set, ID and DA clear | **NOT_AUTHENTICATED** (interrogated, no authenticated reply: never friendly, never blank) |
+| SUM: M5 clear | null (no Mode 5 interrogation) |
+| I048/020 FOE/FRI friendly, and M4E absent or friendly | `iff.mode4_result` **VALID** |
+| I048/020 FOE/FRI friendly, M4E possibly / probably friendly or no identification | **null**: not certain, never shown as valid (as FD-2 treats any doubtful code) |
+| I048/020 unknown target / no reply | INVALID / NO_REPLY, whatever M4E says |
+
+ASTERIX's SUM does not tell "no reply" from "a reply that did not authenticate", so **NO_REPLY is never claimed for Mode 5** (Product Owner question in the FD-3 PR).
+
+**Refused (the record and its whole block):** an RE item the edge does not read (RPC, ERR, RTC, CPC, GEN48); an RE length that does not match its items; an empty items indicator; MD5 with FX set or no subfield; M5N with a spare bit or an undefined second extension; a SUM spare bit; a SUM that reports a reply without an interrogation; MD5 and M5N disagreeing; an M4E spare bit or extension.
+
+**Evidence only.** IFF never sets or changes `classification` (SP-5 Q2): no reply never makes a track HOSTILE, an authenticated Mode 5 reply never makes it FRIENDLY. The console shows IFF on the track label (`M1 73 M2 1234 M4 VALID M5 AUTH`), and its words are never FRIENDLY or HOSTILE.
 
 ## Open items
 

@@ -2984,6 +2984,8 @@ mod link {
                 // track ("sac/sic", as the feed-health header names them).
                 class: t.classification(),
                 sources: t.sources.keys().map(|k| (k.sac, k.sic)).collect(),
+                // FD-3: IFF as evidence on the console label; never sets the class above.
+                iff: t.iff.clone(),
             })
             .collect();
         PendingPicture {

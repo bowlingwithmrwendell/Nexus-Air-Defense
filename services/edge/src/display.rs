@@ -49,6 +49,9 @@ pub struct TrackRow {
     pub class: &'static str,
     /// C-4: every sensor that has updated the track, as (SAC, SIC).
     pub sources: Vec<(u8, u8)>,
+    /// FD-3 (#470): the track's IFF, for the console label as evidence. The same values as the
+    /// track message's `iff` block (null when not received or not valid); never a classification.
+    pub iff: nexus_ingest::IffCodes,
 }
 
 /// C-4: the tracks as the console's JSON array, written straight into one buffer (no JSON tree,
@@ -83,6 +86,13 @@ pub fn tracks_json(edge_node_id: &str, rows: &[TrackRow]) -> String {
         put!(b, "stale", &r.stale);
         put!(b, "near", &r.near);
         put!(b, "class", r.class);
+        // FD-3: `"iff":{"mode1":…,"mode2":…,"mode4":…,"mode5":…}`, each null when not known.
+        b.extend_from_slice(b",\"iff\":{\"mode1\":");
+        let _ = serde_json::to_writer(&mut b, &r.iff.mode1);
+        put!(b, "mode2", &r.iff.mode2);
+        put!(b, "mode4", &r.iff.mode4_result);
+        put!(b, "mode5", &r.iff.mode5_summary);
+        b.push(b'}');
         b.extend_from_slice(b",\"sources\":[");
         for (k, (sac, sic)) in r.sources.iter().enumerate() {
             let _ = write!(b, "{}\"{sac}/{sic}\"", if k > 0 { "," } else { "" });
@@ -243,6 +253,13 @@ mod tests {
             near: None,
             class: "UNKNOWN",
             sources: vec![(0, 1), (12, 255)],
+            iff: nexus_ingest::IffCodes {
+                mode1: Some("73".into()),
+                mode2: None,
+                mode_c_fl: Some(350),
+                mode4_result: Some("NO_REPLY"),
+                mode5_summary: Some("AUTHENTICATED"),
+            },
         };
         let mut b = row(3);
         b.alt_ft = Some(f64::INFINITY);
@@ -251,6 +268,7 @@ mod tests {
         b.near = Some("KDFW".into());
         b.stale = false;
         b.sources = vec![];
+        b.iff = Default::default();
         let rows = [row(42), b, row(99_999)];
         let want: Vec<serde_json::Value> = rows
             .iter()
@@ -260,6 +278,8 @@ mod tests {
                     "e": t.e, "n": t.n, "ve_kt": t.ve_kt, "vn_kt": t.vn_kt, "age_ms": t.age_ms,
                     "alt_ft": t.alt_ft, "squawk": t.squawk, "callsign": t.callsign,
                     "stale": t.stale, "class": t.class,
+                    "iff": {"mode1": t.iff.mode1, "mode2": t.iff.mode2,
+                            "mode4": t.iff.mode4_result, "mode5": t.iff.mode5_summary},
                     "sources": t.sources.iter().map(|(a, c)| format!("{a}/{c}")).collect::<Vec<_>>(),
                 })
             })

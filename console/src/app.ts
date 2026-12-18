@@ -146,6 +146,58 @@ export interface Track {
   class: Classification;
   /** C-4: every sensor that has updated the track ("sac/sic"); empty from a node that does not say. */
   sources: string[];
+  /** FD-3: the track's IFF, shown on its label as evidence; all null from a node that does not say. */
+  iff: Iff;
+}
+
+/**
+ * FD-3 (#470): IFF as the node sends it: the same values as the track message's `iff` block,
+ * each null when not received or not valid. Evidence only: it never sets or changes a track's
+ * classification (SP-5 Q2), and its words are never FRIENDLY or HOSTILE.
+ */
+export interface Iff {
+  mode1: string | null;
+  mode2: string | null;
+  mode4: "VALID" | "INVALID" | "NO_REPLY" | null;
+  mode5: "AUTHENTICATED" | "NOT_AUTHENTICATED" | "NO_REPLY" | null;
+}
+
+export const NO_IFF: Iff = Object.freeze({ mode1: null, mode2: null, mode4: null, mode5: null });
+const MODE4 = ["VALID", "INVALID", "NO_REPLY"] as const;
+const MODE5 = ["AUTHENTICATED", "NOT_AUTHENTICATED", "NO_REPLY"] as const;
+
+/** FD-3: an `iff` object from the node, or null when anything in it is not a value it may hold. */
+export function parseIff(v: unknown): Iff | null {
+  if (v === undefined) return NO_IFF;
+  if (typeof v !== "object" || v === null) return null;
+  const f = v as Record<string, unknown>;
+  const code = (x: unknown, digits: number) =>
+    x === null || (typeof x === "string" && new RegExp(`^[0-7]{${digits}}$`).test(x));
+  const oneOf = (x: unknown, allowed: readonly string[]) =>
+    x === null || (typeof x === "string" && allowed.includes(x));
+  for (const k of ["mode1", "mode2", "mode4", "mode5"]) if (!(k in f)) return null;
+  if (!code(f.mode1, 2) || !code(f.mode2, 4)) return null;
+  if (!oneOf(f.mode4, MODE4) || !oneOf(f.mode5, MODE5)) return null;
+  return {
+    mode1: f.mode1 as string | null,
+    mode2: f.mode2 as string | null,
+    mode4: f.mode4 as Iff["mode4"],
+    mode5: f.mode5 as Iff["mode5"],
+  };
+}
+
+/** FD-3: the IFF part of a track label, e.g. "M1 73 M2 1234 M4 VALID M5 AUTH"; "" when none. */
+export function iffLabel(iff: Iff | undefined): string {
+  if (!iff) return "";
+  const parts: string[] = [];
+  if (iff.mode1) parts.push(`M1 ${iff.mode1}`);
+  if (iff.mode2) parts.push(`M2 ${iff.mode2}`);
+  if (iff.mode4) parts.push(`M4 ${iff.mode4 === "NO_REPLY" ? "NO REPLY" : iff.mode4}`);
+  if (iff.mode5)
+    parts.push(
+      `M5 ${iff.mode5 === "AUTHENTICATED" ? "AUTH" : iff.mode5 === "NOT_AUTHENTICATED" ? "NOT AUTH" : "NO REPLY"}`,
+    );
+  return parts.join(" ");
 }
 
 /** R-6: one airfield on the map layer, east/north of the node in NM. */
@@ -303,10 +355,13 @@ export function parseFrame(text: string): Frame | null {
     if (typeof cls !== "string" || !(CLASSES as readonly string[]).includes(cls)) return null;
     const sources = r.sources === undefined ? [] : r.sources;
     if (!Array.isArray(sources) || !sources.every((x) => typeof x === "string")) return null;
+    // FD-3: a node that does not say sends no IFF (all null); anything malformed refuses the frame.
+    const iff = parseIff(r.iff);
+    if (iff === null) return null;
     tracks.push({
       id: r.id, e: r.e, n: r.n, ve_kt: r.ve_kt, vn_kt: r.vn_kt, age_ms: r.age_ms,
       alt_ft: r.alt_ft, squawk: r.squawk, callsign: r.callsign, stale: r.stale, near,
-      class: cls as Classification, sources: [...(sources as string[])],
+      class: cls as Classification, sources: [...(sources as string[])], iff,
     });
   }
   const airfields: Airfield[] = [];
@@ -537,12 +592,16 @@ export function flightLevel(altFt: number | null): string {
   return `FL${String(fl).padStart(3, "0")}`;
 }
 
-/** The track label: squawk (or callsign), flight level, "near KDFW" (R-6), STALE when it is. */
+/**
+ * The track label: squawk (or callsign), flight level, IFF as evidence (FD-3), "near KDFW"
+ * (R-6), STALE when it is.
+ */
 export function label(t: Track, stale: boolean, training = false): string {
   const who = t.squawk ?? t.callsign ?? "----";
+  const iff = iffLabel(t.iff);
   const near = t.near ? ` near ${t.near}` : "";
   // OP-1: a training node marks every track, so no one mistakes it for the live picture.
-  return `${training ? "TRAINING · " : ""}${who} ${flightLevel(t.alt_ft)}${near}${stale ? " STALE" : ""}`;
+  return `${training ? "TRAINING · " : ""}${who} ${flightLevel(t.alt_ft)}${iff ? ` ${iff}` : ""}${near}${stale ? " STALE" : ""}`;
 }
 
 /** OP-1: the header notice for a training node, else null. */

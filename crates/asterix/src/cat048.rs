@@ -1,5 +1,7 @@
 //! CAT048 Monoradar Target Reports, edition 1.32 (EUROCONTROL-SPEC-0149-4, 2024-07-01). Radar
-//! input. Every item read was re-checked against edition 1.32 in FD-2 (#469, ADR-007).
+//! input. Every item read was re-checked against edition 1.32 in FD-2 (#469, ADR-007). FD-3
+//! (#470) reads the Reserved Expansion Field (Appendix A, edition 1.13): the Mode 4 and Mode 5
+//! **summary only**.
 
 use crate::{callsign, read_fspec, take, take_extended, tod, write_fspec, Refused};
 
@@ -24,7 +26,10 @@ use crate::{callsign, read_fspec, take, take_extended, tod, write_fspec, Refused
 /// | 24 | I048/050 | 2 | V, G, L, spare, Mode-2 (12 bits, 4 octal digits) |
 /// | 25 | I048/065 | 1 | spare (3), Mode-1 confidence (5) |
 /// | 26 | I048/060 | 2 | spare (4), Mode-2 confidence (12) |
-pub const SUPPORTED: [u8; 17] = [1, 2, 3, 4, 5, 6, 8, 9, 11, 13, 17, 18, 21, 23, 24, 25, 26];
+/// | 28 | RE | LEN (1, counts itself) | Reserved Expansion Field, Appendix A ed. 1.13: only MD5, M5N and M4E (see [`re`]) |
+pub const SUPPORTED: [u8; 18] = [
+    1, 2, 3, 4, 5, 6, 8, 9, 11, 13, 17, 18, 21, 23, 24, 25, 26, 28,
+];
 
 /// I048/020 is at most 6 octets in edition 1.32; a longer one carries bits nobody has defined.
 const MAX_020_OCTETS: usize = 6;
@@ -81,6 +86,256 @@ impl Mode4 {
             Mode4::Unknown => "INVALID",
             Mode4::NoReply => "NO_REPLY",
         }
+    }
+}
+
+/// FD-3: the Reserved Expansion Field's M4E, the extended Mode 4 result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode4Extended {
+    /// 0: no Mode 4 identification.
+    NoIdentification,
+    /// 1: possibly friendly target.
+    PossiblyFriendly,
+    /// 2: probably friendly target.
+    ProbablyFriendly,
+    /// 3: friendly target.
+    Friendly,
+}
+
+impl Mode4Extended {
+    fn from_bits(b: u8) -> Self {
+        match b & 0x03 {
+            0 => Mode4Extended::NoIdentification,
+            1 => Mode4Extended::PossiblyFriendly,
+            2 => Mode4Extended::ProbablyFriendly,
+            _ => Mode4Extended::Friendly,
+        }
+    }
+    fn bits(self) -> u8 {
+        match self {
+            Mode4Extended::NoIdentification => 0,
+            Mode4Extended::PossiblyFriendly => 1,
+            Mode4Extended::ProbablyFriendly => 2,
+            Mode4Extended::Friendly => 3,
+        }
+    }
+}
+
+/// FD-3: the Mode 5 summary (subfield SUM of MD5 or M5N): what the interrogator says it got.
+/// Nothing else of a Mode 5 report is kept: the PIN, national origin, mission code, position,
+/// GNSS altitude, extended Mode 1 code, time offset, X pulses and figure of merit are stepped
+/// over by their length and never decoded (SP-5 Q3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mode5Summary {
+    /// M5: there was a Mode 5 interrogation.
+    pub interrogated: bool,
+    /// ID: an authenticated Mode 5 ID reply.
+    pub id_authenticated: bool,
+    /// DA: an authenticated Mode 5 data reply.
+    pub data_authenticated: bool,
+    /// M1, M2, M3, MC: that code (or altitude) in this report came from a Mode 5 reply.
+    pub mode1_from_m5: bool,
+    pub mode2_from_m5: bool,
+    pub mode3_from_m5: bool,
+    pub mode_c_from_m5: bool,
+    /// Sent in M5N (the NATO format since 2011) rather than MD5.
+    pub new_format: bool,
+}
+
+impl Mode5Summary {
+    fn from_octet(b: u8, new_format: bool) -> Result<Self, Refused> {
+        if b & 0x01 != 0 {
+            return Err(Refused::InvalidValue("RE Mode 5 summary spare bit set"));
+        }
+        if b & 0x80 == 0 && b != 0 {
+            return Err(Refused::InvalidValue(
+                "RE Mode 5 summary has a reply flag but no Mode 5 interrogation",
+            ));
+        }
+        Ok(Mode5Summary {
+            interrogated: b & 0x80 != 0,
+            id_authenticated: b & 0x40 != 0,
+            data_authenticated: b & 0x20 != 0,
+            mode1_from_m5: b & 0x10 != 0,
+            mode2_from_m5: b & 0x08 != 0,
+            mode3_from_m5: b & 0x04 != 0,
+            mode_c_from_m5: b & 0x02 != 0,
+            new_format,
+        })
+    }
+
+    fn octet(&self) -> u8 {
+        let f = |b: bool, m: u8| if b { m } else { 0 };
+        f(self.interrogated, 0x80)
+            | f(self.id_authenticated, 0x40)
+            | f(self.data_authenticated, 0x20)
+            | f(self.mode1_from_m5, 0x10)
+            | f(self.mode2_from_m5, 0x08)
+            | f(self.mode3_from_m5, 0x04)
+            | f(self.mode_c_from_m5, 0x02)
+    }
+
+    /// The track message's `iff.mode5_summary` (telemetry.track.v3): `None` when there was no
+    /// Mode 5 interrogation; AUTHENTICATED for an authenticated ID or data reply; otherwise
+    /// NOT_AUTHENTICATED. ASTERIX does not say whether an interrogation that got no
+    /// authenticated reply got no reply at all, so NO_REPLY is never claimed from it.
+    pub fn result(&self) -> Option<&'static str> {
+        if !self.interrogated {
+            None
+        } else if self.id_authenticated || self.data_authenticated {
+            Some("AUTHENTICATED")
+        } else {
+            Some("NOT_AUTHENTICATED")
+        }
+    }
+}
+
+/// FD-3: the CAT048 Reserved Expansion Field (FRN 28), Appendix A edition 1.13.
+///
+/// ```text
+///  LEN (1, counts itself) │ items indicator (1, no FX): MD5 M5N M4E RPC ERR RTC CPC GEN48
+///  MD5  primary (1, FX must be 0): SUM PMN POS GA EM1 TOS XP          lengths 1 4 6 2 2 1 1
+///  M5N  primary (2): SUM PMN POS GA EM1 TOS XP FX │ FOM, spare (6), FX  lengths as MD5, FOM 1
+///  M4E  (1): spare (5), FOE/FRI (2), FX (must be 0)
+/// ```
+///
+/// Only the summary (SUM) and M4E are read. Every other Mode 5 subfield, the PIN / national
+/// origin / mission code (PMN) above all, is **stepped over by its specified length and never
+/// decoded**: its bytes are not looked at, kept, logged or passed on. RPC, ERR, RTC, CPC and
+/// GEN48 are not read, so a field naming any of them refuses the record (fail closed), as does
+/// a length that does not match the items, a spare bit set or an undefined extension.
+pub mod re {
+    use super::{Mode4Extended, Mode5Summary};
+    use crate::{take, Refused};
+
+    const MD5: u8 = 0x80;
+    const M5N: u8 = 0x40;
+    const M4E: u8 = 0x20;
+    /// Mode 5 subfields after SUM, with their lengths: PMN, POS, GA, EM1, TOS, XP.
+    const SKIPPED: [(u8, usize); 6] = [
+        (0x40, 4),
+        (0x20, 6),
+        (0x10, 2),
+        (0x08, 2),
+        (0x04, 1),
+        (0x02, 1),
+    ];
+
+    /// What the field gives: the Mode 5 summary and the extended Mode 4 result.
+    #[derive(Debug, Default)]
+    pub(super) struct Read {
+        pub mode5: Option<Mode5Summary>,
+        pub mode4_extended: Option<Mode4Extended>,
+    }
+
+    /// One Mode 5 item (MD5 or M5N) after its primary: SUM read, everything else stepped over.
+    fn mode5(
+        b: &mut &[u8],
+        primary: u8,
+        new_format: bool,
+    ) -> Result<Option<Mode5Summary>, Refused> {
+        let sum = if primary & 0x80 != 0 {
+            Some(Mode5Summary::from_octet(take(b, 1)?[0], new_format)?)
+        } else {
+            None
+        };
+        for (bit, len) in SKIPPED {
+            if primary & bit != 0 {
+                // Stepped over by length: these bytes are never decoded (SP-5 Q3).
+                take(b, len)?;
+            }
+        }
+        Ok(sum)
+    }
+
+    pub(super) fn decode(data: &mut &[u8]) -> Result<Read, Refused> {
+        let len = take(data, 1)?[0] as usize;
+        if len < 2 {
+            return Err(Refused::InvalidValue(
+                "RE length shorter than its items indicator",
+            ));
+        }
+        let mut b = take(data, len - 1)?;
+        let items = take(&mut b, 1)?[0];
+        if items == 0 {
+            return Err(Refused::InvalidValue("RE names no item"));
+        }
+        if items & !(MD5 | M5N | M4E) != 0 {
+            return Err(Refused::InvalidValue(
+                "RE carries an item the edge does not read (RPC, ERR, RTC, CPC or GEN48)",
+            ));
+        }
+        let mut out = Read::default();
+        if items & MD5 != 0 {
+            let p = take(&mut b, 1)?[0];
+            if p & 0x01 != 0 {
+                return Err(Refused::InvalidValue(
+                    "RE MD5 has one primary octet (FX set)",
+                ));
+            }
+            if p == 0 {
+                return Err(Refused::InvalidValue("RE MD5 names no subfield"));
+            }
+            out.mode5 = mode5(&mut b, p, false)?;
+        }
+        if items & M5N != 0 {
+            let p = take(&mut b, 1)?[0];
+            let second = if p & 0x01 != 0 {
+                take(&mut b, 1)?[0]
+            } else {
+                0
+            };
+            if second & 0x7f != 0 {
+                return Err(Refused::InvalidValue(
+                    "RE M5N second primary octet: spare bit or undefined extension",
+                ));
+            }
+            if p & 0xfe == 0 && second == 0 {
+                return Err(Refused::InvalidValue("RE M5N names no subfield"));
+            }
+            let sum = mode5(&mut b, p, true)?;
+            if second & 0x80 != 0 {
+                take(&mut b, 1)?; // FOM: stepped over, not used
+            }
+            match (out.mode5, sum) {
+                (Some(a), Some(n)) if a.octet() != n.octet() => {
+                    return Err(Refused::InvalidValue("RE MD5 and M5N summaries disagree"));
+                }
+                (None, Some(n)) => out.mode5 = Some(n),
+                _ => {}
+            }
+        }
+        if items & M4E != 0 {
+            let o = take(&mut b, 1)?[0];
+            if o & 0xf8 != 0 {
+                return Err(Refused::InvalidValue("RE M4E spare bits set"));
+            }
+            if o & 0x01 != 0 {
+                return Err(Refused::InvalidValue("RE M4E extension is not defined"));
+            }
+            out.mode4_extended = Some(Mode4Extended::from_bits(o >> 1));
+        }
+        if !b.is_empty() {
+            return Err(Refused::InvalidValue("RE length does not match its items"));
+        }
+        Ok(out)
+    }
+
+    /// Summary-only field for the simulator and tests: M5N or MD5 with SUM alone, and M4E.
+    pub(super) fn encode(mode5: Option<Mode5Summary>, m4e: Option<Mode4Extended>) -> Vec<u8> {
+        let mut body = vec![0u8];
+        if let Some(m) = mode5 {
+            body[0] |= if m.new_format { M5N } else { MD5 };
+            body.push(0x80); // SUM only, no extension
+            body.push(m.octet());
+        }
+        if let Some(m) = m4e {
+            body[0] |= M4E;
+            body.push(m.bits() << 1);
+        }
+        let mut out = vec![(body.len() + 1) as u8];
+        out.extend_from_slice(&body);
+        out
     }
 }
 
@@ -171,6 +426,10 @@ pub struct RadarIff {
     pub mode3a_confidence: Option<u16>,
     pub mode_c: Option<ModeC>,
     pub capability: Option<Capability>,
+    /// FD-3: the RE's extended Mode 4 result (M4E).
+    pub mode4_extended: Option<Mode4Extended>,
+    /// FD-3: the RE's Mode 5 summary (MD5 or M5N SUM).
+    pub mode5: Option<Mode5Summary>,
 }
 
 /// One radar target report.
@@ -385,6 +644,11 @@ pub(crate) fn decode_record(data: &[u8]) -> Result<(RadarReport, usize), Refused
             take(&mut rest, 2)?,
             "I048/060 spare bits set",
         )?);
+    }
+    if has(28) {
+        let read = re::decode(&mut rest)?;
+        r.iff.mode5 = read.mode5;
+        r.iff.mode4_extended = read.mode4_extended;
     }
     used += start - rest.len();
     Ok((r, used))
@@ -640,6 +904,13 @@ impl RadarReport {
             }
             frns.push(26);
             body.extend_from_slice(&q.to_be_bytes());
+        }
+        if iff.mode5.is_some() || iff.mode4_extended.is_some() {
+            if let Some(m) = iff.mode5 {
+                Mode5Summary::from_octet(m.octet(), m.new_format)?;
+            }
+            frns.push(28);
+            body.extend_from_slice(&re::encode(iff.mode5, iff.mode4_extended));
         }
         let mut out = write_fspec(&frns);
         out.extend_from_slice(&body);

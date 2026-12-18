@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   parseFrame, isStale, position, flightLevel, label, banner, RateMeter, drawTracks, aeroNotice,
-  POLL_MS, FEED_LOST_MS,
+  POLL_MS, FEED_LOST_MS, NO_IFF, parseIff, iffLabel, CLASSES,
 } from "../dist/app.js";
 
 const track = (over = {}) => ({
@@ -18,7 +18,8 @@ test("a good picture is read; anything malformed is refused whole", () => {
   // C-4: a track from a node that does not send a classification or sources reads as UNKNOWN
   // (never hidden by a filter) with no sources.
   assert.deepEqual(parseFrame(JSON.stringify(frame())), {
-    ...frame(), tracks: [{ ...track(), class: "UNKNOWN", sources: [] }],
+    // FD-3: and with no IFF (all null).
+    ...frame(), tracks: [{ ...track(), class: "UNKNOWN", sources: [], iff: NO_IFF }],
     mode: null, alerting: null, alerts: null, feeds: [],
   });
   assert.deepEqual(parseFrame(JSON.stringify(frame({ picture_ms: null, tracks: [] }))).tracks, []);
@@ -133,5 +134,54 @@ test("R-3: an out-of-date aerodrome cycle shows its Caution; a current one shows
   assert.equal(parseFrame(JSON.stringify(legacy)).aero, null);
   for (const bad of [aero({ expired: "yes" }), aero({ caution: 7 }), "old", aero({ cycle_effective: 1 })]) {
     assert.equal(parseFrame(JSON.stringify(frame({ aero: bad }))), null, JSON.stringify(bad));
+  }
+});
+
+// ---- FD-3 (#470): IFF on the track label, as evidence -----------------------------------------
+
+const IFF = { mode1: "73", mode2: "1234", mode4: "VALID", mode5: "AUTHENTICATED" };
+
+test("FD-3: the node's IFF is read; anything it may not hold refuses the frame", () => {
+  const f = parseFrame(JSON.stringify(frame({ tracks: [track({ iff: IFF, class: "UNKNOWN" })] })));
+  assert.deepEqual(f.tracks[0].iff, IFF);
+  assert.deepEqual(parseIff({ mode1: null, mode2: null, mode4: null, mode5: null }), NO_IFF);
+  const bad = [
+    { ...IFF, mode1: "123" },            // Mode 1 is 2 octal digits
+    { ...IFF, mode2: "1280" },           // 8 is not octal
+    { ...IFF, mode4: "FRIENDLY" },       // IFF never says friendly
+    { ...IFF, mode4: "HOSTILE" },        // nor hostile
+    { ...IFF, mode5: "FRIENDLY" },
+    { ...IFF, mode5: "" },
+    { mode1: "73", mode2: null, mode4: null }, // a field missing
+    "M5 AUTH", null,
+  ];
+  for (const iff of bad) {
+    const raw = JSON.stringify(frame({ tracks: [track({ iff })] }));
+    assert.equal(parseFrame(raw), null, JSON.stringify(iff));
+  }
+});
+
+test("FD-3: the label shows IFF as evidence, and only what was received", () => {
+  assert.equal(label(track({ iff: IFF }), false), "1200 FL035 M1 73 M2 1234 M4 VALID M5 AUTH");
+  assert.equal(
+    label(track({ iff: { ...NO_IFF, mode4: "NO_REPLY", mode5: "NOT_AUTHENTICATED" }, near: "KDFW" }), true),
+    "1200 FL035 M4 NO REPLY M5 NOT AUTH near KDFW STALE",
+  );
+  assert.equal(label(track({ iff: { ...NO_IFF, mode5: "NO_REPLY" } }), false), "1200 FL035 M5 NO REPLY");
+  assert.equal(label(track({ iff: NO_IFF }), false), "1200 FL035", "nothing received: nothing shown");
+  assert.equal(iffLabel(undefined), "");
+});
+
+test("FD-3: IFF never changes a track's classification, and never reads as one", () => {
+  for (const mode4 of ["VALID", "INVALID", "NO_REPLY", null]) {
+    for (const mode5 of ["AUTHENTICATED", "NOT_AUTHENTICATED", "NO_REPLY", null]) {
+      for (const cls of CLASSES) {
+        const iff = { ...NO_IFF, mode4, mode5 };
+        const f = parseFrame(JSON.stringify(frame({ tracks: [track({ iff, class: cls })] })));
+        assert.equal(f.tracks[0].class, cls, `${mode4}/${mode5} leaves ${cls} as the node sent it`);
+        const text = label(f.tracks[0], false);
+        assert.ok(!/FRIENDLY|HOSTILE|NEUTRAL/.test(text), text);
+      }
+    }
   }
 });

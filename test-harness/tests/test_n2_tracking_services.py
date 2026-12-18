@@ -64,10 +64,9 @@ def test_track_message_is_telemetry_track_v3_with_nothing_invented(svc):
     # also send Modes 1 and 2 and a Mode 4 result; civil ones send none of the three (null).
     fl = msg["kinematics"]["altitude_baro_ft"] / 100
     assert isinstance(iff["mode_c_fl"], int) and abs(iff["mode_c_fl"] - fl) <= 0.5, (iff, fl)
-    military = [iff["mode1"] is not None, iff["mode2"] is not None, iff["mode4_result"] is not None]
+    # FD-3: and a Mode 5 summary; civil ones send none of the four (null).
+    military = [iff[f] is not None for f in ("mode1", "mode2", "mode4_result", "mode5_summary")]
     assert all(military) or not any(military), iff
-    # Mode 5 comes with FD-3: null until then.
-    assert iff["mode5_summary"] is None
     assert msg["kinematics"]["altitude_baro_ft"] is not None
     assert msg["kinematics"]["altitude_geo_ft"] is None
 
@@ -84,6 +83,7 @@ def test_fd2_military_iff_from_the_radar_reaches_the_track_message(svc):
             assert re.fullmatch(r"[0-7][0-3]", iff["mode1"]), iff
             assert re.fullmatch(r"[0-7]{4}", iff["mode2"]), iff
             assert iff["mode4_result"] in ("VALID", "INVALID", "NO_REPLY"), iff
+            assert iff["mode5_summary"] in ("AUTHENTICATED", "NOT_AUTHENTICATED"), iff
         assert msg["classification"] == "UNKNOWN", "IFF never sets classification (SP-5 Q2)"
     assert 3 <= seen <= 20, f"about a third of 30 aircraft are military: {seen}"
 

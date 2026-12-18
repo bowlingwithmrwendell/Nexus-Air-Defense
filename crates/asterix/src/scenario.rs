@@ -6,7 +6,8 @@
 
 use crate::cat021::AdsbReport;
 use crate::cat048::{
-    gillham, Capability, Mode1, Mode2, Mode3A, Mode4, ModeC, RadarIff, RadarReport,
+    gillham, Capability, Mode1, Mode2, Mode3A, Mode4, Mode4Extended, Mode5Summary, ModeC, RadarIff,
+    RadarReport,
 };
 use crate::geo;
 use crate::{pack_blocks, Refused};
@@ -55,6 +56,10 @@ pub struct Aircraft {
     pub mode2: Option<u16>,
     /// FD-2: the Mode 4 interrogator's synthetic result, military aircraft only.
     pub mode4: Option<Mode4>,
+    /// FD-3: synthetic Mode 5 summary, military aircraft only: `Some(true)` for an
+    /// authenticated reply, `Some(false)` for none. Summary flags only: no PIN, national origin
+    /// or mission code is ever generated (SP-5 Q3).
+    pub mode5_authenticated: Option<bool>,
 }
 
 /// FD-2: a second stream from the same seed, so adding IFF changes none of the positions,
@@ -95,6 +100,8 @@ impl Scenario {
                 } else {
                     (None, None, None)
                 };
+                // FD-3: drawn after FD-2's values, so those stay as they were for every seed.
+                let mode5_authenticated = mode1.map(|_| !iff.next().is_multiple_of(3));
                 let letters: String = (0..3)
                     .map(|_| (b'A' + (rng.next() % 26) as u8) as char)
                     .collect();
@@ -111,6 +118,7 @@ impl Scenario {
                     mode1,
                     mode2,
                     mode4,
+                    mode5_authenticated,
                 }
             })
             .collect();
@@ -204,6 +212,18 @@ impl Scenario {
                 validated: true,
                 garbled: false,
                 low_quality: 0,
+            }),
+            // FD-3: the RE's Mode 4 detail agrees with I048/020 for a friendly reply.
+            mode4_extended: (a.mode4 == Some(Mode4::Friendly)).then_some(Mode4Extended::Friendly),
+            mode5: a.mode5_authenticated.map(|auth| Mode5Summary {
+                interrogated: true,
+                id_authenticated: auth,
+                data_authenticated: false,
+                mode1_from_m5: false,
+                mode2_from_m5: false,
+                mode3_from_m5: false,
+                mode_c_from_m5: false,
+                new_format: true,
             }),
             capability: Some(Capability {
                 com: 1,

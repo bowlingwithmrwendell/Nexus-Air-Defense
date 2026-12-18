@@ -345,13 +345,26 @@ async fn losing_any_one_site_keeps_writing_and_loses_nothing() {
         }
     }
     wait_all_current(&mut st).await;
-    let stored: Vec<String> = st
-        .read_all()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter_map(|r| r.id)
-        .collect();
+    // Bug #556: right after two sites rejoin, JetStream itself can still answer "temporarily
+    // unavailable" (503, 10008) for longer than read_all's own 5 s retry on a loaded runner.
+    // This test proves nothing acknowledged is lost and nothing is stored twice, not read
+    // speed after a double-site recovery, so it waits up to 30 s for the store to answer.
+    let recovered = Instant::now();
+    let records = loop {
+        match st.read_all().await {
+            Ok(r) => break r,
+            Err(e) if recovered.elapsed() < Duration::from_secs(30) => {
+                eprintln!("CORE7_READ_AFTER_RECOVERY retry: {e}");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => panic!("store not readable 30 s after recovery: {e}"),
+        }
+    };
+    eprintln!(
+        "CORE7_READ_AFTER_RECOVERY: readable after {} ms",
+        recovered.elapsed().as_millis()
+    );
+    let stored: Vec<String> = records.into_iter().filter_map(|r| r.id).collect();
     let mut count: HashMap<&String, u32> = HashMap::new();
     for id in &stored {
         *count.entry(id).or_default() += 1;

@@ -574,8 +574,10 @@ fn over_the_mtls_bus_good_tracks_arrive_and_tampered_ones_are_refused() {
         let edge_client = nexus_bus::connect(&url, &certs[2])
             .await
             .expect("edge connects (mTLS)");
-        let mut sub = core.subscribe(subject(&e)).await.unwrap();
-        core.flush().await.unwrap();
+        // Bug #408: returns once the server has the subscription (flush alone does not).
+        let mut sub = nexus_bus::subscribe_ready(&core, subject(&e))
+            .await
+            .unwrap();
         wait_for_interest(&edge_client, &mut sub, &subject(&e)).await;
         // Three good tracks, one tampered on the way, and the first one sent again.
         for m in good.iter().chain([&tampered, &good[0]]) {

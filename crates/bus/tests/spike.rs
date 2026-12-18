@@ -181,8 +181,10 @@ impl Cluster {
         let edge = connect(&self.edge_url(), &self.files(&self.pki.operator))
             .await
             .unwrap();
-        let mut sub = core.subscribe("link.check").await.unwrap();
-        core.flush().await.unwrap();
+        // Bug #408: returns once the server has the subscription (flush alone does not).
+        let mut sub = nexus_bus::subscribe_ready(&core, "link.check")
+            .await
+            .unwrap();
         let t = Instant::now();
         loop {
             edge.publish("link.check", "ping".into()).await.unwrap();
@@ -225,8 +227,10 @@ async fn valid_card_connects_to_hub_and_leaf_and_messages_flow_edge_to_core() {
     let edge = connect(&c.edge_url(), &c.files(&c.pki.supervisor))
         .await
         .unwrap();
-    let mut sub = core.subscribe("telemetry.track").await.unwrap();
-    core.flush().await.unwrap();
+    // Bug #408: returns once the server has the subscription (flush alone does not).
+    let mut sub = nexus_bus::subscribe_ready(&core, "telemetry.track")
+        .await
+        .unwrap();
     // Repeat until the core's new subscription has reached the edge (plain NATS drops messages
     // published before interest arrives; JetStream is what keeps them, see the mirror test).
     let t = Instant::now();
@@ -424,8 +428,10 @@ async fn p99_publish_to_deliver_latency_edge_to_core_is_within_50_ms() {
     let edge = connect(&c.edge_url(), &c.files(&c.pki.operator))
         .await
         .unwrap();
-    let mut sub = core.subscribe("lat.track").await.unwrap();
-    core.flush().await.unwrap();
+    // Bug #408: returns once the server has the subscription (flush alone does not).
+    let mut sub = nexus_bus::subscribe_ready(&core, "lat.track")
+        .await
+        .unwrap();
     // Warm-up: wait until the core's interest has reached the edge, so no timed message is
     // dropped while the route is still being set up (plain NATS is at-most-once).
     let t = Instant::now();

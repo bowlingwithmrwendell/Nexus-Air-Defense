@@ -231,8 +231,10 @@ impl Cluster {
 
 /// Repeats a publish from `from` until `to` receives it: the link and its interest are up.
 async fn wait_route(from: &async_nats::Client, to: &async_nats::Client, subject: &str) {
-    let mut sub = to.subscribe(subject.to_string()).await.unwrap();
-    to.flush().await.unwrap();
+    // Bug #408: returns once the server has the subscription (flush alone does not).
+    let mut sub = nexus_bus::subscribe_ready(to, subject.to_string())
+        .await
+        .unwrap();
     let t = Instant::now();
     loop {
         from.publish(subject.to_string(), "ping".into())
@@ -511,8 +513,10 @@ async fn telemetry_account_cannot_see_or_send_on_the_security_link() {
 
     // And a telemetry client at the edge cannot listen to revocations or acknowledgements.
     let edge_tel = c.edge("edge_tel").await;
-    let mut spy = edge_tel.subscribe("security.>").await.unwrap();
-    edge_tel.flush().await.unwrap();
+    // Bug #408: returns once the server has the subscription (flush alone does not).
+    let mut spy = nexus_bus::subscribe_ready(&edge_tel, "security.>")
+        .await
+        .unwrap();
     let l = core
         .auth
         .revoke("op.chen", "0a", SystemTime::now())

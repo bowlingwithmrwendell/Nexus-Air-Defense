@@ -827,8 +827,18 @@ fn a_listed_neighbours_rehome_note_moves_a_lost_sector_to_rehomed() {
         acc[0]["held_ms"]
     );
     assert!(re_ms - lost_ms <= 100, "{lost:?}");
-    let cov = of(&lost, "coverage");
-    assert_eq!(cov[0]["sectors"][0]["coverage"], "REHOMED", "{lost:?}");
+    // Bug #553: when site_lost is published before the note arrives, the core first sends a
+    // coverage update saying LOST, then one saying REHOMED. The last one must be REHOMED, and any
+    // earlier one in this window may only be LOST.
+    let cov: Vec<&Value> = of(&lost, "coverage")
+        .into_iter()
+        .map(|c| &c["sectors"][0]["coverage"])
+        .collect();
+    assert_eq!(cov.last().copied(), Some(&json!("REHOMED")), "{lost:?}");
+    assert!(
+        cov[..cov.len() - 1].iter().all(|c| **c == json!("LOST")),
+        "{lost:?}"
+    );
     // CORE-6's deadline does not fire on a re-homed sector.
     let after = core.lines_for(1_500);
     assert!(of(&after, "coverage_gap").is_empty(), "{after:?}");

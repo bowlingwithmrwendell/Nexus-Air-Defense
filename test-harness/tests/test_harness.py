@@ -40,6 +40,57 @@ def test_track_schema_rejects_bad_values(field, value):
     assert errors("telemetry.track.v1", bad)
 
 
+def _track_v3():
+    t = _track() | {"schema_version": "3.0.0"}
+    del t["iff_squawk"]
+    t["iff"] = {"mode1": None, "mode2": None, "mode3a": "7600", "mode_c_fl": None,
+                "mode_s_address": "F0A001", "mode4_result": None, "mode5_summary": None}
+    return t
+
+
+def test_track_v3_accepts_a_full_iff_block_and_one_with_nothing_received():
+    assert errors("telemetry.track.v3", _track_v3()) == []
+    full = _track_v3()
+    full["iff"] = {"mode1": "52", "mode2": "1234", "mode3a": "7600", "mode_c_fl": 310,
+                   "mode_s_address": "F0A001", "mode4_result": "VALID",
+                   "mode5_summary": "AUTHENTICATED"}
+    assert errors("telemetry.track.v3", full) == []
+    none = _track_v3()
+    none["iff"] = {k: None for k in none["iff"]}
+    assert errors("telemetry.track.v3", none) == [], "nothing received: every field null"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("mode1", "123"),                  # Mode 1 is 2 octal digits
+    ("mode2", "1280"),                 # 8 is not an octal digit
+    ("mode3a", 7600),                  # a code is text, not a number
+    ("mode_c_fl", 1300),               # above the Mode C range (FL1267)
+    ("mode_s_address", "f0a001"),      # upper-case hex only
+    ("mode4_result", "HOSTILE"),       # IFF never says hostile; results only
+    ("mode4_result", "FRIENDLY"),      # VALID, INVALID or NO_REPLY only
+    ("mode5_summary", "AUTH"),         # AUTHENTICATED, NOT_AUTHENTICATED or NO_REPLY only
+    ("mode5_summary", {"authenticated": True, "mission_code": "A1"}),  # a summary word, nothing more
+])
+def test_track_v3_rejects_bad_iff_values(field, value):
+    bad = _track_v3()
+    bad["iff"] = bad["iff"] | {field: value}
+    assert errors("telemetry.track.v3", bad)
+
+
+def test_track_v3_needs_every_iff_field_and_nothing_else():
+    missing = _track_v3()
+    del missing["iff"]["mode4_result"]
+    assert errors("telemetry.track.v3", missing), "a field left out is not null"
+    extra = _track_v3()
+    extra["iff"]["mode5_national_origin"] = "X"
+    assert errors("telemetry.track.v3", extra), "unknown field in iff refused"
+    old = _track_v3() | {"iff_squawk": "7600"}
+    assert errors("telemetry.track.v3", old), "v3 has no iff_squawk"
+    no_block = _track_v3()
+    del no_block["iff"]
+    assert errors("telemetry.track.v3", no_block)
+
+
 def test_uuid7_is_version_7():
     u = uuid7(5, bytes(10))
     assert u[14] == "7" and u[19] in "89ab"

@@ -45,17 +45,23 @@ def test_one_track_per_aircraft_within_50_ms(svc):
     assert info["update_max_us"] < 50_000, f"slowest update {info['update_max_us']} µs"
 
 
-def test_track_message_is_telemetry_track_v2_with_nothing_invented(svc):
+def test_track_message_is_telemetry_track_v3_with_nothing_invented(svc):
     feed(svc, range(3), count=5)
     tid = sorted(int(i) for i in svc.track_ids())[0]
     r = svc.track_telemetry(tid)
     assert r["unsigned"] is True and r["telemetry"]["signature_hmac"] is None, "no fake signature"
     msg = dict(r["telemetry"], signature_hmac=NOT_A_SIGNATURE)
-    assert schemas.errors("telemetry.track.v2", msg) == []
+    assert msg["schema_version"] == "3.0.0"
+    assert schemas.errors("telemetry.track.v3", msg) == []
     assert UUID7.match(msg["event_id"])
     assert msg["edge_node_id"] == "EDGE-US-SW-04"
     # The scenario's aircraft send a squawk and pressure altitude, but no GPS height item yet.
-    assert re.fullmatch(r"[0-7]{4}", msg["iff_squawk"])
+    iff = msg["iff"]
+    assert re.fullmatch(r"[0-7]{4}", iff["mode3a"])
+    assert re.fullmatch(r"[0-9A-F]{6}", iff["mode_s_address"])
+    # FD-1: the scenario sends no Mode 1, 2, C code, Mode 4 or Mode 5 yet (FD-2, FD-3): null.
+    for f in ("mode1", "mode2", "mode_c_fl", "mode4_result", "mode5_summary"):
+        assert iff[f] is None, f
     assert msg["kinematics"]["altitude_baro_ft"] is not None
     assert msg["kinematics"]["altitude_geo_ft"] is None
 

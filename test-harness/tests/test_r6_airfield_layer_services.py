@@ -130,7 +130,7 @@ def test_the_track_message_does_not_change(edge, register):  # noqa: F811
     tid = sorted(int(i) for i in t.track_ids())[0]
     msg = t.track_telemetry(tid)["telemetry"]
     assert "near" not in json.dumps(msg) and "iata" not in json.dumps(msg)
-    assert schemas.errors("telemetry.track.v2", dict(msg, signature_hmac="0" * 96)) == []
+    assert schemas.errors("telemetry.track.v3", dict(msg, signature_hmac="0" * 96)) == []
 
 
 def test_no_register_no_layer(edge):  # noqa: F811

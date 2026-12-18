@@ -4,7 +4,7 @@
 //! joins them into one system track, and keeps different aircraft apart.
 //!
 //! ```text
-//!  accepted telemetry.track.v2 from any edge
+//!  accepted telemetry.track.v3 (or v2) from any edge
 //!    └─► known (edge, track_id)? ─► update that member of its system track
 //!    └─► new: brought to the same time as each candidate, then joined only if
 //!          ▸ from a different edge (one edge never reports one aircraft twice)
@@ -144,7 +144,12 @@ impl Report {
             speed_kt,
             heading_deg,
             alt_ft: k["altitude_baro_ft"].as_f64(),
-            squawk: v["iff_squawk"].as_str().map(str::to_string),
+            // FD-1: version 3 carries the Mode 3/A code in its iff block; version 2 (still read
+            // during the change) as iff_squawk.
+            squawk: v["iff"]["mode3a"]
+                .as_str()
+                .or_else(|| v["iff_squawk"].as_str())
+                .map(str::to_string),
             cov: [[cv(0), cv(1)], [cv(3), cv(4)]],
         })
     }
@@ -645,7 +650,8 @@ impl Picture {
             let (e, n) = r.at(t);
             Known {
                 id: id.to_string(),
-                // The track message carries no 24-bit address (telemetry.track.v2).
+                // Version 2 carries no 24-bit address. Version 3 does (iff.mode_s_address, FD-1);
+                // joining on it here is a separate change, not made in FD-1.
                 address: None,
                 mode3a: mode3a(&r.squawk),
                 lat: self.ref_lat + n / NM_PER_DEG_LAT,

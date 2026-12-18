@@ -2,7 +2,7 @@
 //!
 //! ```text
 //!  EDGE                                                         CORE
-//!  telemetry.track.v2 ─► signature_hmac = HMAC-SHA-384(body)    envelope from the mTLS bus
+//!  telemetry.track.v3 ─► signature_hmac = HMAC-SHA-384(body)    envelope from the mTLS bus
 //!        (key store)      body = canonical JSON, no signature        │
 //!                    ─► AES-256-GCM(message), random 96-bit nonce    ├─ unknown edge / key? ── refuse
 //!        (key store)      AAD = envelope name ‖ edge ‖ key id        ├─ GCM tag bad? ────────── refuse
@@ -44,8 +44,14 @@ pub const BATCH_ENVELOPE: &str = "nad.track-batch.v1";
 /// CORE-6: between track updates an edge sends an empty sealed batch this often, so the core
 /// can tell a quiet sky from a lost site (`nexus_core_state::coverage`).
 pub const PRESENCE_EVERY_MS: u64 = 250;
-/// The message schema inside the envelope.
-pub const MESSAGE_SCHEMA: &str = "telemetry.track.v2";
+/// The message schema inside the envelope: what an edge writes (FD-1, #468).
+pub const MESSAGE_SCHEMA: &str = "telemetry.track.v3";
+/// FD-1: the versions the core reads during the change, as (schema id, `schema_version`). An
+/// edge not yet updated still sends version 2; its tracks keep flowing.
+pub const READ_SCHEMAS: [(&str, &str); 2] = [
+    ("telemetry.track.v3", "3.0.0"),
+    ("telemetry.track.v2", "2.0.0"),
+];
 /// Bus subject for an edge's tracks: `nad.track.<edge id>`.
 pub fn subject(edge_id: &str) -> String {
     format!("nad.track.{edge_id}")
@@ -442,7 +448,7 @@ pub enum Refusal {
     UnknownKey,
     /// AES-GCM tag check failed: changed in transit, wrong key, or moved between edges.
     BadTag,
-    /// Decrypted, but not a well-formed `telemetry.track.v2` message.
+    /// Decrypted, but not a well-formed `telemetry.track.v3` (or, during the change, v2) message.
     MalformedMessage,
     /// The HMAC does not match the message.
     BadSignature,
@@ -831,51 +837,60 @@ impl Receiver {
     }
 }
 
-/// The fields `telemetry.track.v2` requires, read from the embedded schema once (SC-2: parsing
-/// the schema for every track of a 750-track batch cost more than the cryptography).
-fn required_fields() -> &'static [String] {
-    static FIELDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+/// The fields each version in [`READ_SCHEMAS`] requires, read from the embedded schemas once
+/// (SC-2: parsing the schema for every track of a 750-track batch cost more than the
+/// cryptography).
+fn required_by_version() -> &'static [(&'static str, Vec<String>)] {
+    static FIELDS: std::sync::OnceLock<Vec<(&'static str, Vec<String>)>> =
+        std::sync::OnceLock::new();
     FIELDS.get_or_init(|| {
-        nexus_schemas::schema(MESSAGE_SCHEMA)
-            .and_then(|s| {
-                s["required"].as_array().map(|a| {
-                    a.iter()
-                        .filter_map(|f| f.as_str().map(str::to_string))
-                        .collect()
-                })
+        READ_SCHEMAS
+            .iter()
+            .map(|(id, version)| {
+                let fields = nexus_schemas::schema(id)
+                    .and_then(|s| {
+                        s["required"].as_array().map(|a| {
+                            a.iter()
+                                .filter_map(|f| f.as_str().map(str::to_string))
+                                .collect()
+                        })
+                    })
+                    .expect("each track schema read is embedded with its required fields");
+                (*version, fields)
             })
-            .expect("telemetry.track.v2 is embedded with its required fields")
+            .collect()
     })
 }
 
-/// A track inside a batch: every field `telemetry.track.v2` requires, version 2.0.0, a null
-/// `signature_hmac` (the batch's HMAC covers it), and a UUIDv7 event_id. Returns its time.
+/// Every field its own version requires (FD-1: version 3, or version 2 during the change). A
+/// message that mixes them, or names another version, is not well formed.
+fn has_required_fields(obj: &serde_json::Map<String, Value>) -> Option<()> {
+    let version = obj.get("schema_version")?.as_str()?;
+    let (_, fields) = required_by_version().iter().find(|(v, _)| *v == version)?;
+    fields
+        .iter()
+        .all(|f| obj.contains_key(f.as_str()))
+        .then_some(())
+}
+
+/// A track inside a batch: every field its version requires (v3, or v2 during the change), a
+/// null `signature_hmac` (the batch's HMAC covers it), and a UUIDv7 event_id. Returns its time.
 fn well_formed_in_batch(msg: &Value) -> Option<u64> {
     let obj = msg.as_object()?;
-    for f in required_fields() {
-        if !obj.contains_key(f.as_str()) {
-            return None;
-        }
-    }
-    if obj.get("schema_version")?.as_str()? != "2.0.0" || !obj.get("signature_hmac")?.is_null() {
+    has_required_fields(obj)?;
+    if !obj.get("signature_hmac")?.is_null() {
         return None;
     }
     obj.get("edge_node_id")?.as_str()?;
     uuid_v7_ms(obj.get("event_id")?.as_str()?)
 }
 
-/// Checks the message has every field `telemetry.track.v2` requires, a 96-hex-digit
-/// signature and a UUIDv7 event_id. Returns the event_id's time in Unix milliseconds.
+/// Checks the message has every field its version requires (v3, or v2 during the change), a
+/// 96-hex-digit signature and a UUIDv7 event_id. Returns the event_id's time in Unix
+/// milliseconds.
 fn well_formed(msg: &Value) -> Option<u64> {
     let obj = msg.as_object()?;
-    for f in required_fields() {
-        if !obj.contains_key(f.as_str()) {
-            return None;
-        }
-    }
-    if obj.get("schema_version")?.as_str()? != "2.0.0" {
-        return None;
-    }
+    has_required_fields(obj)?;
     let sig = obj.get("signature_hmac")?.as_str()?;
     if sig.len() != 96
         || !sig

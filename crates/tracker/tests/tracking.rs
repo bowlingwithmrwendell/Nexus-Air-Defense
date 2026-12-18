@@ -289,11 +289,22 @@ fn telemetry_v2_reports_only_what_sensors_said() {
             SIG,
         )
         .unwrap();
-    assert_eq!(v["schema_version"], "2.0.0");
-    assert!(
-        v["iff_squawk"].is_null(),
-        "no code received: null, never 0000"
-    );
+    assert_eq!(v["schema_version"], "3.0.0");
+    // FD-1: primary radar alone reports no IFF, so every IFF field is null, never a default.
+    for f in [
+        "mode1",
+        "mode2",
+        "mode3a",
+        "mode_c_fl",
+        "mode_s_address",
+        "mode4_result",
+        "mode5_summary",
+    ] {
+        assert!(
+            v["iff"][f].is_null(),
+            "{f}: not received, so null (never 0000 or a guess)"
+        );
+    }
     assert!(v["kinematics"]["altitude_baro_ft"].is_null());
     assert!(v["kinematics"]["altitude_geo_ft"].is_null());
     assert_eq!(
@@ -304,7 +315,7 @@ fn telemetry_v2_reports_only_what_sensors_said() {
     assert_eq!(v["edge_node_id"], EDGE);
 
     // Fields match the schema's: required keys, and nothing extra (additionalProperties false).
-    let schema = nexus_schemas::schema("telemetry.track.v2").unwrap();
+    let schema = nexus_schemas::schema("telemetry.track.v3").unwrap();
     let keys = |o: &serde_json::Value| {
         o.as_object()
             .unwrap()
@@ -329,6 +340,7 @@ fn telemetry_v2_reports_only_what_sensors_said() {
         keys(&v["sensor_fusion"]),
         req(&schema["properties"]["sensor_fusion"])
     );
+    assert_eq!(keys(&v["iff"]), req(&schema["properties"]["iff"]));
 }
 
 #[test]
@@ -352,7 +364,21 @@ fn telemetry_carries_the_aircraft_s_reported_squawk_altitude_and_motion() {
             SIG,
         )
         .unwrap();
-    assert_eq!(v["iff_squawk"], format!("{:04o}", a.squawk));
+    assert_eq!(v["iff"]["mode3a"], format!("{:04o}", a.squawk));
+    // FD-1: the address the radar (Mode S) or ADS-B reported, as 6 upper-case hex digits.
+    let addr = v["iff"]["mode_s_address"]
+        .as_str()
+        .expect("address reported");
+    assert!(
+        addr.len() == 6
+            && addr
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+    );
+    assert!(
+        v["iff"]["mode4_result"].is_null() && v["iff"]["mode5_summary"].is_null(),
+        "FD-3 not read yet"
+    );
     assert_eq!(v["kinematics"]["altitude_baro_ft"], a.flight_level * 100.0);
     assert!(
         v["kinematics"]["altitude_geo_ft"].is_null(),

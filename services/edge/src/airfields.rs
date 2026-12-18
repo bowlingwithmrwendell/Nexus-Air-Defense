@@ -6,7 +6,7 @@
 //!  each track ─► nearest of those within 10 NM, by position ─► "near KDFW" on its label
 //! ```
 //!
-//! Display only. The track message (telemetry.track.v2) is unchanged. The label is worked out
+//! Display only. The track message (telemetry.track.v3) is unchanged. The label is worked out
 //! from the track's position each picture, and the IATA code (R-5) is only ever shown, never
 //! used to find anything.
 

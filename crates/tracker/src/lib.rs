@@ -1,7 +1,7 @@
 //! N-2 (#204): one track per aircraft at the edge (FR-1.2, blueprint 3.1, 4.1).
 //!
 //! ```text
-//!  Measurement (N-1) ──► associate ──► Kalman update ──► Track ──► telemetry.track.v2 body
+//!  Measurement (N-1) ──► associate ──► Kalman update ──► Track ──► telemetry.track.v3 body
 //!                         │                                         (signed and encrypted in N-4)
 //!                         ├─ same 24-bit address ............ that track (radar + ADS-B → one track)
 //!                         ├─ no address: nearest track that either motion model expects
@@ -16,7 +16,7 @@
 //! report updates both; their weights follow how well each explains it. Measurements are
 //! positions: radar noise is modelled in range and azimuth and turned into east/north; ADS-B noise follows its position integrity (NIC).
 //!
-//! **Never invented (telemetry.track.v2).** A track's squawk and altitudes come only from
+//! **Never invented (telemetry.track.v3).** A track's squawk and altitudes come only from
 //! sensor reports; until one arrives they are `None` and go out as `null`.
 //!
 //! **Spoofed or faulty data (N-3, #205).** A report joined to a track by its aircraft address
@@ -745,7 +745,7 @@ impl Tracker {
         events
     }
 
-    /// The track as `telemetry.track.v2`, predicted to `now_ms`. `event_id`, `timestamp_utc`
+    /// The track as `telemetry.track.v3` (FD-1), predicted to `now_ms`. `event_id`, `timestamp_utc`
     /// and `signature_hmac` come from the caller (the edge's clock and, in N-4, its key store).
     pub fn telemetry(
         &self,
@@ -789,13 +789,23 @@ impl Tracker {
             .filter(|&&at| now_ms.saturating_sub(at) <= STALE_MS)
             .count();
         Some(json!({
-            "schema_version": "2.0.0",
+            "schema_version": "3.0.0",
             "event_id": event_id,
             "timestamp_utc": timestamp_utc,
             "edge_node_id": self.edge_node_id,
             "track_id": format!("{}-T{:05}", self.edge_node_id, t.id),
             "classification": t.classification(),
-            "iff_squawk": t.squawk,
+            // FD-1: only what the sensors reported. The Mode 3/A code and the Mode S address
+            // are read today; the other modes come with FD-2 and FD-3 and stay null until then.
+            "iff": {
+                "mode1": null,
+                "mode2": null,
+                "mode3a": t.squawk,
+                "mode_c_fl": null,
+                "mode_s_address": t.address.filter(|a| *a <= 0xFF_FFFF).map(|a| format!("{a:06X}")),
+                "mode4_result": null,
+                "mode5_summary": null,
+            },
             "kinematics": {
                 "latitude_deg": lat,
                 "longitude_deg": lon,

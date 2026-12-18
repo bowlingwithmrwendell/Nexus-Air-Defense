@@ -62,7 +62,7 @@ def test_a_track_arrives_signed_and_only_the_core_can_read_it(svc):
     got = svc.core_receive(text)
     assert got["accepted"] is True, got
     msg = got["track"]
-    assert schemas.errors("telemetry.track.v2", msg) == [], "signed message is schema-valid"
+    assert schemas.errors("telemetry.track.v3", msg) == [], "signed message is schema-valid"
     assert msg["edge_node_id"] == "EDGE-US-SW-04"
     assert len(msg["signature_hmac"]) == 96
 

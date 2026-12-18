@@ -6,7 +6,7 @@
 //! ```text
 //!  sensors ─UDP─► Feeds::check ─► Ingest ─► mode admits? ─► Tracker
 //!                                                              │ every NAD_SEND_MS
-//!                                       telemetry.track.v2 ◄───┘
+//!                                       telemetry.track.v3 ◄───┘
 //!                                              │ seal (key store, this mode's keys)
 //!               bus up ─► replay buffer first, in order ─► send ═══ mTLS NATS ═══► core
 //!               bus down ─► append to the encrypted buffer (oldest dropped only when full)

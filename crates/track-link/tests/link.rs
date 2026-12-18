@@ -77,7 +77,8 @@ fn uuid_v7(ms: u64, n: u64) -> String {
     )
 }
 
-/// A `telemetry.track.v2` message as the edge's tracker makes it, before signing.
+/// A `telemetry.track.v2` message as an edge not yet on FD-1 makes it, before signing. The core
+/// still reads version 2 during the change to version 3.
 fn track(edge: &str, ms: u64, n: u64) -> Value {
     json!({
         "schema_version": "2.0.0",
@@ -1002,4 +1003,71 @@ fn a_witness_opens_only_for_its_neighbour_once_and_while_current() {
     );
     k1.destroy(&st).unwrap();
     k2.destroy(&st).unwrap();
+}
+
+/// FD-1: the same track as `telemetry.track.v3`: the `iff` block in place of `iff_squawk`.
+fn track_v3(edge: &str, ms: u64, n: u64) -> Value {
+    let mut v = track(edge, ms, n);
+    let o = v.as_object_mut().unwrap();
+    o.remove("iff_squawk");
+    o.insert("schema_version".into(), json!("3.0.0"));
+    o.insert(
+        "iff".into(),
+        json!({"mode1": null, "mode2": null, "mode3a": "1200", "mode_c_fl": null,
+               "mode_s_address": "F0A001", "mode4_result": null, "mode5_summary": null}),
+    );
+    v
+}
+
+#[test]
+fn fd1_the_core_reads_version_3_and_version_2_but_nothing_mixed_or_unknown() {
+    let Some((_l, store)) = store() else { return };
+    let (e, k) = (edge(73), key_id());
+    let keys = LinkKeys::generate(&store, &e, &k).unwrap();
+    let mut core = Receiver::default();
+    core.trust(LinkKeys::load(&store, &e, &k).unwrap());
+    let t = now_ms();
+    let mut audits = Audits(vec![]);
+
+    // Version 3 opens, its iff block intact.
+    let v3 = track_v3(&e, t, 1);
+    let env = seal(&store, &keys, v3.clone()).unwrap().to_string();
+    let got = core
+        .open(&store, env.as_bytes(), t, &mut audits.sink())
+        .expect("a v3 track is accepted");
+    assert_eq!(got["iff"], v3["iff"]);
+    // Version 2 still opens during the change (an edge not yet updated).
+    let env = seal(&store, &keys, track(&e, t, 2)).unwrap().to_string();
+    assert!(core
+        .open(&store, env.as_bytes(), t, &mut audits.sink())
+        .is_ok());
+    assert!(audits.0.is_empty());
+
+    // Signed correctly, but not one version or the other: refused and audited.
+    let refuse = |core: &mut Receiver, msg: Value, audits: &mut Audits| {
+        let signed = sign(&store, &keys, msg).unwrap();
+        let bytes = seal_raw(&store, &e, &k, signed.to_string().as_bytes());
+        assert_eq!(
+            core.open(&store, &bytes, t, &mut audits.sink()),
+            Err(Refusal::MalformedMessage)
+        );
+        assert_eq!(audits.last_indicator(), Refusal::MalformedMessage.code());
+    };
+    let mut no_iff = track_v3(&e, t, 3);
+    no_iff.as_object_mut().unwrap().remove("iff");
+    refuse(&mut core, no_iff, &mut audits);
+    // Says version 2 but carries version 3's fields (no iff_squawk).
+    let mut mixed = track_v3(&e, t, 4);
+    mixed["schema_version"] = json!("2.0.0");
+    refuse(&mut core, mixed, &mut audits);
+    // Says version 3 but carries version 2's fields (no iff).
+    let mut mixed = track(&e, t, 5);
+    mixed["schema_version"] = json!("3.0.0");
+    refuse(&mut core, mixed, &mut audits);
+    // A version the core does not know.
+    let mut v4 = track_v3(&e, t, 6);
+    v4["schema_version"] = json!("4.0.0");
+    refuse(&mut core, v4, &mut audits);
+    assert_eq!(core.accepted(), 2);
+    keys.destroy(&store).unwrap();
 }

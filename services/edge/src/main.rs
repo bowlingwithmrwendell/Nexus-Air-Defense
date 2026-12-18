@@ -1295,7 +1295,7 @@ impl nexus_harness_control::Service for Svc {
                     "measurements": s.measurements,
                 }))
             }
-            // N-2: the edge's tracks. `track_telemetry` gives one track as telemetry.track.v2
+            // N-2: the edge's tracks. `track_telemetry` gives one track as telemetry.track.v3
             // with no signature, for inspection only; what goes to the core is `seal_track`
             // (N-4: signed and encrypted in the key store).
             // N-7: each track's filter state, exactly, to check a standby holds what its
@@ -1833,7 +1833,7 @@ mod link {
         ]
     }
 
-    /// N-2: this edge's identity in track messages (telemetry.track.v2 `edge_node_id`).
+    /// N-2: this edge's identity in track messages (telemetry.track.v3 `edge_node_id`).
     pub const EDGE_NODE_ID: &str = "EDGE-US-SW-04";
 
     /// LF-1: one datagram from the site network. Its source must be bound to the sensor the

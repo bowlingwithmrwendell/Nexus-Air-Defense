@@ -1047,7 +1047,7 @@ class ServicesTarget(Target):
         return self._need("nexus-edge", "tracking").call("tracks")
 
     def track_telemetry(self, track_id: int) -> dict:
-        """One track as telemetry.track.v2, unsigned, for inspection (signature_hmac is null)."""
+        """One track as telemetry.track.v3, unsigned, for inspection (signature_hmac is null)."""
         return self._need("nexus-edge", "tracking").call("track_telemetry", id=track_id)
 
     # ---- N-4: signed, encrypted track messages to the core -------------------------------

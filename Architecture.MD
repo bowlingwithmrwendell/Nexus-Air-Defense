@@ -46,17 +46,25 @@ Nexus Air Defense ships with the strictest access rules. Logins are never cached
 
 ## 3. Core Data Schemas
 
-### 3.1 Airspace Track Telemetry Schema (telemetry.track.v2)
+### 3.1 Airspace Track Telemetry Schema (telemetry.track.v3)
 
 ```json
 {
-  "schema_version": "2.0.0",
+  "schema_version": "3.0.0",
   "event_id": "uuid-v7",
   "timestamp_utc": "2026-11-14T12:30:00.123456Z",
   "edge_node_id": "string (e.g., EDGE-US-SW-04)",
   "track_id": "string (unique correlated track identifier)",
   "classification": "enum [FRIENDLY, NEUTRAL, UNKNOWN, HOSTILE]",
-  "iff_squawk": "string (4-digit octal or Mode-5 status) or null when no code has been received",
+  "iff": {
+    "mode1": "string (2-digit octal) or null when not received",
+    "mode2": "string (4-digit octal) or null when not received",
+    "mode3a": "string (4-digit octal) or null when not received",
+    "mode_c_fl": "int16 (flight level) or null when not received",
+    "mode_s_address": "string (24-bit hex) or null when not received",
+    "mode4_result": "enum [VALID, INVALID, NO_REPLY] or null when not interrogated",
+    "mode5_summary": "enum [AUTHENTICATED, NOT_AUTHENTICATED, NO_REPLY] or null when not interrogated"
+  },
   "kinematics": {
     "latitude_deg": "float64",
     "longitude_deg": "float64",
@@ -75,7 +83,7 @@ Nexus Air Defense ships with the strictest access rules. Logins are never cached
 }
 ```
 
-A null value means the sensors have not reported it; the system never fills it with an estimate or a default. Version 2 replaces version 1 (Product Owner, 2026-11-25).
+A null value means the sensors have not reported it; the system never fills it with an estimate or a default (for example, never "0000" for "no code"). The `iff` block carries results only: Mode 4 and Mode 5 PIN, national origin and mission code are never decoded or stored, and IFF never changes `classification` by itself. Version 3 replaces version 2 (Product Owner, 2026-12-06); version 2 is kept for the record.
 
 ### 3.2 Node Health & Telemetry Schema (system.health.v2)
 

@@ -799,8 +799,8 @@ impl Tracker {
             "edge_node_id": self.edge_node_id,
             "track_id": format!("{}-T{:05}", self.edge_node_id, t.id),
             "classification": t.classification(),
-            // FD-1, FD-2: only what the sensors reported as valid, null otherwise. Mode 5
-            // comes with FD-3 and stays null until then.
+            // FD-1, FD-2, FD-3: only what the sensors reported as valid, null otherwise. IFF
+            // is evidence only: it never sets `classification` (SP-5 Q2).
             "iff": {
                 "mode1": t.iff.mode1,
                 "mode2": t.iff.mode2,
@@ -808,7 +808,7 @@ impl Tracker {
                 "mode_c_fl": t.iff.mode_c_fl,
                 "mode_s_address": t.address.filter(|a| *a <= 0xFF_FFFF).map(|a| format!("{a:06X}")),
                 "mode4_result": t.iff.mode4_result,
-                "mode5_summary": null,
+                "mode5_summary": t.iff.mode5_summary,
             },
             "kinematics": {
                 "latitude_deg": lat,
@@ -860,6 +860,9 @@ fn absorb(t: &mut Track, m: &Measurement) {
     }
     if m.iff.mode4_result.is_some() {
         t.iff.mode4_result = m.iff.mode4_result;
+    }
+    if m.iff.mode5_summary.is_some() {
+        t.iff.mode5_summary = m.iff.mode5_summary;
     }
     if let Some(ft) = m.altitude_ft {
         if let Some((prev, at)) = t.alt_at {

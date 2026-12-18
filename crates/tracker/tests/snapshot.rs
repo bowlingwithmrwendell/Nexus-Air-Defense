@@ -41,6 +41,7 @@ fn report(
                 mode2: Some(format!("{:04o}", addr % 0o10000)),
                 mode_c_fl: Some(-10 + (addr % 300) as i32),
                 mode4_result: Some(["VALID", "INVALID", "NO_REPLY"][addr as usize % 3]),
+                mode5_summary: Some(["AUTHENTICATED", "NOT_AUTHENTICATED"][addr as usize % 2]),
             }
         } else {
             Default::default()
@@ -105,10 +106,13 @@ fn a_damaged_snapshot_is_refused_whole() {
     feed(&mut a, 0, 10);
     let snap = a.snapshot();
     assert!(Tracker::restore(b"NTRSN2rest").is_err());
-    // FD-2: a version-2 snapshot (no IFF codes) is refused, never read with the codes missing.
-    let mut v2 = snap.clone();
-    v2[..6].copy_from_slice(b"NTRSN2");
-    assert!(Tracker::restore(&v2).is_err());
+    // FD-2, FD-3: an older snapshot (without the IFF codes or the Mode 5 summary) is refused,
+    // never read with them missing.
+    for old in [b"NTRSN2", b"NTRSN3"] {
+        let mut v = snap.clone();
+        v[..6].copy_from_slice(old);
+        assert!(Tracker::restore(&v).is_err());
+    }
     assert!(
         Tracker::restore(&snap[..snap.len() - 1]).is_err(),
         "cut short"

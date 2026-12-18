@@ -99,6 +99,14 @@ def test_tracks_arrive_at_10_hz_and_keep_coming_when_isolated(edge):
     # every track is UNKNOWN, which no filter can hide (Q3). Sources are the sensors ("sac/sic").
     assert all(tr["class"] == "UNKNOWN" for tr in first["tracks"])
     assert all(tr["sources"] and set(tr["sources"]) <= {"0/1", "0/2"} for tr in first["tracks"])
+    # FD-3 (#470): each track carries its IFF for the label, as evidence. Every scenario aircraft
+    # is either civil (all null) or military (all four set); the class stays UNKNOWN either way.
+    for tr in first["tracks"]:
+        iff = tr["iff"]
+        assert set(iff) == {"mode1", "mode2", "mode4", "mode5"}, iff
+        assert all(v is None for v in iff.values()) or all(v is not None for v in iff.values()), iff
+        assert iff["mode4"] in (None, "VALID", "INVALID", "NO_REPLY")
+        assert iff["mode5"] in (None, "AUTHENTICATED", "NOT_AUTHENTICATED")
 
     t.cut_backhaul()
     deadline = time.monotonic() + 1.0

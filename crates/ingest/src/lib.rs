@@ -103,8 +103,36 @@ pub struct IffCodes {
     pub mode2: Option<String>,
     /// Mode C reply decoded from its Gillham code, as a flight level (I048/100).
     pub mode_c_fl: Option<i32>,
-    /// The Mode 4 interrogator's result: VALID, INVALID or NO_REPLY (I048/020 FOE/FRI).
+    /// The Mode 4 interrogator's result: VALID, INVALID or NO_REPLY (I048/020 FOE/FRI, checked
+    /// against the RE's M4E from FD-3: see [`mode4_result`]).
     pub mode4_result: Option<&'static str>,
+    /// FD-3: the Mode 5 summary: AUTHENTICATED or NOT_AUTHENTICATED (RE MD5/M5N SUM).
+    pub mode5_summary: Option<&'static str>,
+}
+
+/// FD-3 (#470): the Mode 4 result from I048/020 FOE/FRI and, when the radar sends it, the RE's
+/// extended result (M4E). VALID only when the extended result, if any, also says friendly: a
+/// "possibly" or "probably" friendly, or a contradiction, is not certain, so it is null like
+/// any other code that is not valid (FD-2). An unknown target or no reply stays as it is.
+///
+/// ```text
+///  I048/020 FOE/FRI   M4E                          mode4_result
+///  friendly           absent or friendly        ►  VALID
+///  friendly           possibly / probably / none ►  null (not certain)
+///  unknown target     any                        ►  INVALID
+///  no reply           any                        ►  NO_REPLY
+///  not interrogated   any                        ►  null
+/// ```
+pub fn mode4_result(
+    foe_fri: Option<nexus_asterix::cat048::Mode4>,
+    m4e: Option<nexus_asterix::cat048::Mode4Extended>,
+) -> Option<&'static str> {
+    use nexus_asterix::cat048::{Mode4, Mode4Extended};
+    match (foe_fri?, m4e) {
+        (Mode4::Friendly, None | Some(Mode4Extended::Friendly)) => Some("VALID"),
+        (Mode4::Friendly, Some(_)) => None,
+        (m, _) => Some(m.result()),
+    }
 }
 
 impl IffCodes {
@@ -124,7 +152,8 @@ impl IffCodes {
                 .mode_c
                 .filter(|c| c.validated && !c.garbled && c.low_quality == 0)
                 .and_then(|c| c.flight_level()),
-            mode4_result: iff.mode4.map(|m| m.result()),
+            mode4_result: mode4_result(iff.mode4, iff.mode4_extended),
+            mode5_summary: iff.mode5.and_then(|m| m.result()),
         }
     }
 }

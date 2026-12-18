@@ -11,10 +11,12 @@ use nexus_ingest::{IffCodes, SensorId, SensorKind};
 
 use crate::{Flag, FlagReason, Model, Track, Tracker, M4};
 
-/// Version 3 (FD-2): adds each track's IFF codes, so a standby that takes over keeps them.
-/// Version 2 (PM-7) added the turn rate. An older snapshot is refused (both hosts of a pair run
-/// the same release).
-const MAGIC: &[u8; 6] = b"NTRSN3";
+/// Version 4 (FD-3): adds each track's Mode 5 summary. Version 3 (FD-2) added the other IFF
+/// codes, version 2 (PM-7) the turn rate. An older snapshot is refused (both hosts of a pair
+/// run the same release).
+const MAGIC: &[u8; 6] = b"NTRSN4";
+/// The Mode 5 summaries a track can hold, by their byte in the snapshot.
+const MODE5_SUMMARIES: [&str; 3] = ["AUTHENTICATED", "NOT_AUTHENTICATED", "NO_REPLY"];
 /// The Mode 4 results a track can hold, by their byte in the snapshot.
 const MODE4_RESULTS: [&str; 3] = ["VALID", "INVALID", "NO_REPLY"];
 
@@ -176,6 +178,10 @@ impl Tracker {
                     .position(|x| x == r)
                     .unwrap_or(u8::MAX as usize) as u8)
             });
+            w.opt(&t.iff.mode5_summary, |w, r| {
+                let i = MODE5_SUMMARIES.iter().position(|x| x == r);
+                w.u8(i.unwrap_or(u8::MAX as usize) as u8)
+            });
             for v in t.x {
                 w.f64(v);
             }
@@ -276,6 +282,12 @@ impl Tracker {
                         .get(r.u8()? as usize)
                         .copied()
                         .ok_or_else(|| "snapshot: unknown Mode 4 result".into())
+                })?,
+                mode5_summary: r.opt(|r| {
+                    MODE5_SUMMARIES
+                        .get(r.u8()? as usize)
+                        .copied()
+                        .ok_or_else(|| "snapshot: unknown Mode 5 summary".into())
                 })?,
             };
             let x = r.x4()?;

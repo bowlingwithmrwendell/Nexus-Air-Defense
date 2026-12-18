@@ -217,14 +217,10 @@ fn fd2_a_wrong_item_length_refuses_the_record_and_its_block() {
 
 #[test]
 fn fd2_items_still_not_read_are_still_refused() {
-    // FRN 22 is I048/260 (ACAS resolution advisory), 27 the Special Purpose field and 28 the
-    // Reserved Expansion Field: not read in FD-2 (RE is FD-3), so a record carrying them is
-    // refused.
-    for (fspec, frn) in [
-        ("F1 01 01 80", 22),
-        ("F1 01 01 04", 27),
-        ("F1 01 01 02", 28),
-    ] {
+    // FRN 22 is I048/260 (ACAS resolution advisory) and 27 the Special Purpose field: not read,
+    // so a record carrying them is refused. (FRN 28, the Reserved Expansion Field, is read from
+    // FD-3 on, summary only: see fd3_mode4_mode5.rs.)
+    for (fspec, frn) in [("F1 01 01 80", 22), ("F1 01 01 04", 27)] {
         let rec = [hex(fspec), hex("19C9 070800 00 0A004000 00")].concat();
         assert_eq!(
             decode_one(rec),

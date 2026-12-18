@@ -409,6 +409,8 @@ fn military_report() -> RadarReport {
                 low_quality: 0,
             }),
             capability: None,
+            mode4_extended: None,
+            mode5: None,
         },
     }
 }
@@ -526,4 +528,60 @@ fn fd2_a_refused_iff_item_refuses_the_block_and_is_counted() {
     // its radar, so it is counted with its reason as unattributed, and nothing in it is used.
     assert_eq!(ingest.unattributed().refused.values().sum::<u64>(), 1);
     assert_eq!(ingest.counts(RADAR).unwrap().blocks_accepted, 0);
+}
+
+// ---- FD-3 (#470): the Mode 4 and Mode 5 summary --------------------------------------------
+
+#[test]
+fn fd3_the_mode4_result_is_valid_only_when_certain() {
+    use nexus_asterix::cat048::{Mode4, Mode4Extended as X};
+    use nexus_ingest::mode4_result;
+    let f = Some(Mode4::Friendly);
+    assert_eq!(mode4_result(f, None), Some("VALID"));
+    assert_eq!(mode4_result(f, Some(X::Friendly)), Some("VALID"));
+    for x in [
+        X::PossiblyFriendly,
+        X::ProbablyFriendly,
+        X::NoIdentification,
+    ] {
+        assert_eq!(
+            mode4_result(f, Some(x)),
+            None,
+            "{x:?}: not certain, so not shown as valid"
+        );
+    }
+    for x in [None, Some(X::Friendly), Some(X::PossiblyFriendly)] {
+        assert_eq!(mode4_result(Some(Mode4::Unknown), x), Some("INVALID"));
+        assert_eq!(mode4_result(Some(Mode4::NoReply), x), Some("NO_REPLY"));
+        assert_eq!(mode4_result(None, x), None, "not interrogated");
+    }
+}
+
+#[test]
+fn fd3_the_mode5_summary_reaches_the_measurement() {
+    use nexus_asterix::cat048::{Mode4Extended, Mode5Summary};
+    let summary = |id: bool, data: bool| Mode5Summary {
+        interrogated: true,
+        id_authenticated: id,
+        data_authenticated: data,
+        mode1_from_m5: false,
+        mode2_from_m5: false,
+        mode3_from_m5: false,
+        mode_c_from_m5: false,
+        new_format: true,
+    };
+    for (m5, want) in [
+        (Some(summary(true, false)), Some("AUTHENTICATED")),
+        (Some(summary(false, true)), Some("AUTHENTICATED")),
+        (Some(summary(false, false)), Some("NOT_AUTHENTICATED")),
+        (None, None),
+    ] {
+        let mut r = military_report();
+        r.iff.mode5 = m5;
+        r.iff.mode4_extended = Some(Mode4Extended::ProbablyFriendly);
+        let m = measure_one(&r);
+        assert_eq!(m.iff.mode5_summary, want);
+        // I048/020 says unknown target here: INVALID whatever M4E says.
+        assert_eq!(m.iff.mode4_result, Some("INVALID"));
+    }
 }

@@ -9,7 +9,7 @@ The edge reads radar and ADS-B in **ASTERIX**, the EUROCONTROL standard for surv
 
 | Category | Source | Edition read | Specification |
 |---|---|---|---|
-| **CAT048** | Monoradar target reports (radar) | **1.31** (2022-10-03) | EUROCONTROL-SPEC-0149-4 |
+| **CAT048** | Monoradar target reports (radar) | **1.32** (2024-07-01); was 1.31 until FD-2 | EUROCONTROL-SPEC-0149-4 |
 | **CAT021** | ADS-B target reports | **2.7** (2025-07-02) | EUROCONTROL-SPEC-0149-12 |
 
 ## Items read
@@ -26,6 +26,14 @@ The edge reads radar and ADS-B in **ASTERIX**, the EUROCONTROL standard for surv
 | 048 | 9 | I048/240 Aircraft identification | Callsign |
 | 048 | 11 | I048/161 Track number | Radar's own track number |
 | 048 | 13 | I048/200 Calculated track velocity | Ground speed, heading |
+| 048 | 3 | I048/020 first extension (FD-2) | ME, MI, **FOE/FRI** (the Mode 4 interrogator's result) |
+| 048 | 17 | I048/080 Mode-3/A code confidence (FD-2) | A low-quality pulse makes the squawk not valid |
+| 048 | 18 | I048/100 Mode-C code and confidence (FD-2) | `iff.mode_c_fl`: the Mode C reply, decoded from Gillham code |
+| 048 | 21 | I048/230 Communications / ACAS capability (FD-2) | Decoded and checked; not yet published (no field in v3) |
+| 048 | 23 | I048/055 Mode-1 code (FD-2) | `iff.mode1` |
+| 048 | 24 | I048/050 Mode-2 code (FD-2) | `iff.mode2` |
+| 048 | 25 | I048/065 Mode-1 code confidence (FD-2) | A low-quality pulse makes Mode 1 not valid |
+| 048 | 26 | I048/060 Mode-2 code confidence (FD-2) | A low-quality pulse makes Mode 2 not valid |
 | 021 | 1 | I021/010 Data source | Which ground station |
 | 021 | 2 | I021/040 Target report descriptor | Address type; **SIM** flag |
 | 021 | 3 | I021/161 Track number | |
@@ -76,10 +84,41 @@ The specifications are public EUROCONTROL documents. The code is our own, writte
 | Scenario | Same seed, same bytes; every block decodes, is marked simulated, fits a 1,400-byte packet; radar and ADS-B agree on each aircraft's position |
 | Planted bugs: 7 of 7 caught | Unsigned positions, unsupported items skipped, wrong range LSB, flight level sign, bad record skipped, SIM not set |
 
-## Open items (before N-1 reads a real feed)
+## FD-2 (#469): IFF items and the edition 1.32 re-check
 
-1. **CAT048 edition 1.32** (2024-07-01) is the latest. This spike verified edition 1.31; check the items above against 1.32 before any real radar is connected.
-2. **I048/090 flight level sign:** decoded as 14-bit two's complement. Confirm against the EUROCONTROL PDF (the structured summary used for this spike did not state the sign).
+**How it was checked.** Every CAT048 item the edge reads (the SP-2 items and the FD-2 items) was compared field by field between the open `asterix-specs` definitions of editions 1.31 and 1.32, and the layouts, FRNs, the I048/090 sign and the I048/020 length were confirmed against EUROCONTROL's own edition 1.32 PDF (`eurocontrol-cat048-part4-edition-1-32.pdf`, public download). No controlled document was sought or read.
+
+| Item | Edition 1.31 → 1.32 | What the decoder does now |
+|---|---|---|
+| I048/010, /140, /040, /070, /220, /240, /161, /200 | Layouts and lengths unchanged (1.32 adds notes to I048/070 only) | Unchanged |
+| **I048/090** | 1.32 states the flight level is **signed, LSB 1/4 FL in two's complement form** (with a note) | Already decoded as 14-bit two's complement. **Open item 2 settled: signed.** Tested at FL -10 and the extremes |
+| **I048/020** | Three extensions added (ACAS X version and PO capability; PO active and Basic Dataflash; IRM): **up to 6 octets** | A 7th octet is refused; spare bits in octets 3, 5 and 6 are refused. The new extensions are stepped over, not used |
+| I048/030 | Warning/error value 37 added (duplicate Mode 5 PIN) | Not read (refused, as before) |
+| I048/050 | Note added (alternative Mode 2 in the Reserved Expansion Field) | Read as specified; the RE is FD-3 |
+
+**From the report to the track message** (`iff` block, telemetry.track.v3):
+
+```text
+ I048/055 + /065   Mode 1   V=0, G=0, no low-quality pulse ──► iff.mode1    "73"     else null
+ I048/050 + /060   Mode 2   V=0, G=0, no low-quality pulse ──► iff.mode2    "1234"   else null
+ I048/070 + /080   Mode 3/A V=0, G=0, no low-quality pulse ──► iff.mode3a   "7000"   else null
+ I048/100          Mode C   V=0, G=0, no low-quality pulse,
+                            a valid Gillham code in -1,000 … 126,700 ft ──► iff.mode_c_fl 350 else null
+ I048/020 FOE/FRI  01 friendly ► VALID · 10 unknown ► INVALID · 11 no reply ► NO_REPLY · 00 / absent ► null
+```
+
+- A code the radar marks not validated, garbled, or with any low-quality pulse is **never shown as valid**: it is null in the message. A track keeps the last valid code until a newer valid one arrives, as it already did for the squawk.
+- Mode C is the reply **as the transponder sent it** (Gray code, decoded here, checked against a table made by a separate method). The altitude in `kinematics` still comes from I048/090.
+- ME (military emergency), MI (military identification) and I048/230 are decoded and checked, but **not published**: the v3 `iff` block has no field for them (Product Owner question in the FD-2 PR).
+- IFF never sets `classification` (SP-5 Q2). NAD never interrogates and holds no IFF key (SP-5 Q3).
+- A wrong length, a spare bit set or an unassigned value (I048/230 COM 5–7, STAT 6) refuses the record and its whole block, with a reason, counted like every other refusal.
+
+**Synthetic data.** The scenario gives about one aircraft in three seeded Modes 1, 2 and a Mode 4 result, from a second stream of the same seed (so earlier seeds' traffic is unchanged), and every aircraft a Mode C reply and Mode S capability. Every report still has SIM set.
+
+## Open items
+
+1. ~~**CAT048 edition 1.32** (2024-07-01) is the latest. This spike verified edition 1.31; check the items above against 1.32 before any real radar is connected.~~ **Closed by FD-2 (#469):** every item read is checked against 1.32; differences above.
+2. ~~**I048/090 flight level sign:** decoded as 14-bit two's complement. Confirm against the EUROCONTROL PDF (the structured summary used for this spike did not state the sign).~~ **Closed by FD-2 (#469): signed**, two's complement, as edition 1.32 states.
 
 ## Product Owner review
 

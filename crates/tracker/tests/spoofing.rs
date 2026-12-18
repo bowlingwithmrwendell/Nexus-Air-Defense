@@ -47,6 +47,7 @@ fn report(kind: SensorKind, east: f64, north: f64, t_ms: u64) -> Measurement {
         velocity: None,
         position_integrity: (kind == SensorKind::Adsb).then_some(8),
         simulated: true,
+        iff: Default::default(),
     }
 }
 

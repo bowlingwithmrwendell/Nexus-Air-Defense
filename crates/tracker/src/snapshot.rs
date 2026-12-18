@@ -7,13 +7,26 @@
 
 use std::collections::BTreeMap;
 
-use nexus_ingest::{SensorId, SensorKind};
+use nexus_ingest::{IffCodes, SensorId, SensorKind};
 
 use crate::{Flag, FlagReason, Model, Track, Tracker, M4};
 
-/// Version 2 (PM-7): adds each track's turn rate. A version-1 snapshot is refused (both hosts
-/// of a pair run the same release).
-const MAGIC: &[u8; 6] = b"NTRSN2";
+/// Version 3 (FD-2): adds each track's IFF codes, so a standby that takes over keeps them.
+/// Version 2 (PM-7) added the turn rate. An older snapshot is refused (both hosts of a pair run
+/// the same release).
+const MAGIC: &[u8; 6] = b"NTRSN3";
+/// The Mode 4 results a track can hold, by their byte in the snapshot.
+const MODE4_RESULTS: [&str; 3] = ["VALID", "INVALID", "NO_REPLY"];
+
+/// An IFF code read back must look like one the edge could have written (octal digits, the
+/// right count); anything else refuses the snapshot.
+fn octal_code(s: String, digits: usize) -> Res<String> {
+    if s.len() == digits && s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        Ok(s)
+    } else {
+        Err("snapshot: IFF code is not octal digits of the right length".into())
+    }
+}
 /// Refuse anything larger than this many tracks (protects the reader, not a design limit).
 const MAX_TRACKS: u64 = 100_000;
 
@@ -154,6 +167,15 @@ impl Tracker {
             w.opt(&t.address, |w, a| w.u32(*a));
             w.opt(&t.callsign, |w, s| w.str(s));
             w.opt(&t.squawk, |w, s| w.str(s));
+            w.opt(&t.iff.mode1, |w, s| w.str(s));
+            w.opt(&t.iff.mode2, |w, s| w.str(s));
+            w.opt(&t.iff.mode_c_fl, |w, fl| w.u32(*fl as u32));
+            w.opt(&t.iff.mode4_result, |w, r| {
+                w.u8(MODE4_RESULTS
+                    .iter()
+                    .position(|x| x == r)
+                    .unwrap_or(u8::MAX as usize) as u8)
+            });
             for v in t.x {
                 w.f64(v);
             }
@@ -238,6 +260,24 @@ impl Tracker {
             let address = r.opt(|r| r.u32())?;
             let callsign = r.opt(|r| r.str())?;
             let squawk = r.opt(|r| r.str())?;
+            let iff = IffCodes {
+                mode1: r.opt(|r| octal_code(r.str()?, 2))?,
+                mode2: r.opt(|r| octal_code(r.str()?, 4))?,
+                mode_c_fl: r.opt(|r| {
+                    let fl = r.u32()? as i32;
+                    if (-10..=1267).contains(&fl) {
+                        Ok(fl)
+                    } else {
+                        Err("snapshot: Mode C flight level out of range".into())
+                    }
+                })?,
+                mode4_result: r.opt(|r| {
+                    MODE4_RESULTS
+                        .get(r.u8()? as usize)
+                        .copied()
+                        .ok_or_else(|| "snapshot: unknown Mode 4 result".into())
+                })?,
+            };
             let x = r.x4()?;
             let p = r.m4()?;
             let mode = [r.f64()?, r.f64()?];
@@ -288,6 +328,7 @@ impl Tracker {
                     address,
                     callsign,
                     squawk,
+                    iff,
                     x,
                     p,
                     mode,

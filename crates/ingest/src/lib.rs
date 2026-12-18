@@ -87,6 +87,46 @@ pub struct Measurement {
     pub position_integrity: Option<u8>,
     /// The sensor flagged this report as simulated (I048/020 or I021/040 SIM).
     pub simulated: bool,
+    /// FD-2 (#469): the other IFF codes, radar only.
+    pub iff: IffCodes,
+}
+
+/// FD-2 (#469): IFF codes from one radar report, for the track's `iff` block
+/// (telemetry.track.v3). A code is kept only when the radar marked it validated, not garbled
+/// and with every pulse of high quality (V, G and the confidence item); otherwise it is `None`,
+/// never shown as valid and never filled in.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IffCodes {
+    /// Mode 1, two octal digits (I048/055, I048/065).
+    pub mode1: Option<String>,
+    /// Mode 2, four octal digits (I048/050, I048/060).
+    pub mode2: Option<String>,
+    /// Mode C reply decoded from its Gillham code, as a flight level (I048/100).
+    pub mode_c_fl: Option<i32>,
+    /// The Mode 4 interrogator's result: VALID, INVALID or NO_REPLY (I048/020 FOE/FRI).
+    pub mode4_result: Option<&'static str>,
+}
+
+impl IffCodes {
+    /// The codes a radar report carries, each only if usable (see the type's note).
+    pub fn of(r: &nexus_asterix::cat048::RadarReport) -> Self {
+        let iff = &r.iff;
+        IffCodes {
+            mode1: iff
+                .mode1
+                .filter(|m| m.validated && !m.garbled && iff.mode1_confidence.unwrap_or(0) == 0)
+                .map(|m| m.octal()),
+            mode2: iff
+                .mode2
+                .filter(|m| m.validated && !m.garbled && iff.mode2_confidence.unwrap_or(0) == 0)
+                .map(|m| m.octal()),
+            mode_c_fl: iff
+                .mode_c
+                .filter(|c| c.validated && !c.garbled && c.low_quality == 0)
+                .and_then(|c| c.flight_level()),
+            mode4_result: iff.mode4.map(|m| m.result()),
+        }
+    }
 }
 
 /// Why a block was refused at the edge.
@@ -389,13 +429,17 @@ fn measure(sensor: &Sensor, r: &Report, now_ms: u64) -> Measurement {
                 altitude_ft,
                 address: x.aircraft_address,
                 callsign: x.callsign.clone(),
+                // FD-2: a low-quality pulse (I048/080) makes the code as untrusted as V or G.
                 squawk: x
                     .mode3a
-                    .filter(|m| m.validated && !m.garbled)
+                    .filter(|m| {
+                        m.validated && !m.garbled && x.iff.mode3a_confidence.unwrap_or(0) == 0
+                    })
                     .map(|m| m.octal()),
                 velocity: x.velocity,
                 position_integrity: None,
                 simulated: x.simulated,
+                iff: IffCodes::of(x),
             }
         }
         Report::Adsb(x) => Measurement {
@@ -413,6 +457,7 @@ fn measure(sensor: &Sensor, r: &Report, now_ms: u64) -> Measurement {
             velocity: x.velocity,
             position_integrity: x.position_integrity,
             simulated: x.simulated,
+            iff: IffCodes::default(),
         },
     }
 }

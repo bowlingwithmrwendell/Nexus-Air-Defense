@@ -34,6 +34,17 @@ fn report(
         velocity: None,
         position_integrity: (kind == SensorKind::Adsb).then_some(8),
         simulated: true,
+        // FD-2: some radar reports carry IFF codes, so the snapshot carries them too.
+        iff: if kind == SensorKind::Radar && addr.is_multiple_of(4) {
+            nexus_ingest::IffCodes {
+                mode1: Some("31".into()),
+                mode2: Some(format!("{:04o}", addr % 0o10000)),
+                mode_c_fl: Some(-10 + (addr % 300) as i32),
+                mode4_result: Some(["VALID", "INVALID", "NO_REPLY"][addr as usize % 3]),
+            }
+        } else {
+            Default::default()
+        },
     }
 }
 
@@ -94,6 +105,10 @@ fn a_damaged_snapshot_is_refused_whole() {
     feed(&mut a, 0, 10);
     let snap = a.snapshot();
     assert!(Tracker::restore(b"NTRSN2rest").is_err());
+    // FD-2: a version-2 snapshot (no IFF codes) is refused, never read with the codes missing.
+    let mut v2 = snap.clone();
+    v2[..6].copy_from_slice(b"NTRSN2");
+    assert!(Tracker::restore(&v2).is_err());
     assert!(
         Tracker::restore(&snap[..snap.len() - 1]).is_err(),
         "cut short"
@@ -105,4 +120,34 @@ fn a_damaged_snapshot_is_refused_whole() {
     for n in 0..snap.len() {
         assert!(Tracker::restore(&snap[..n]).is_err(), "cut at {n}");
     }
+}
+
+#[test]
+fn fd2_a_restored_tracker_keeps_every_track_s_iff_codes() {
+    let mut a = Tracker::new(SITE.0, SITE.1, EDGE);
+    feed(&mut a, 0, 10);
+    let with_iff: Vec<_> = a.tracks().filter(|t| t.iff.mode1.is_some()).collect();
+    assert!(!with_iff.is_empty(), "the feed gives some tracks IFF codes");
+    let b = Tracker::restore(&a.snapshot()).unwrap();
+    for t in a.tracks() {
+        let r = b.tracks().find(|x| x.id == t.id).unwrap();
+        assert_eq!(r.iff, t.iff, "track {}", t.id);
+        assert_eq!(r.squawk, t.squawk);
+    }
+}
+
+#[test]
+fn fd2_a_snapshot_with_an_impossible_iff_code_is_refused() {
+    let mut a = Tracker::new(SITE.0, SITE.1, EDGE);
+    feed(&mut a, 0, 3);
+    let snap = a.snapshot();
+    // Find the first stored Mode 1 code ("31", length-prefixed) and make it non-octal.
+    let at = snap
+        .windows(6)
+        .position(|w| w == [0, 0, 0, 2, b'3', b'1'])
+        .expect("a Mode 1 code in the snapshot");
+    let mut bad = snap.clone();
+    bad[at + 4] = b'9';
+    assert!(Tracker::restore(&bad).is_err(), "not octal");
+    assert!(Tracker::restore(&snap).is_ok());
 }

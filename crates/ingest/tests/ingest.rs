@@ -87,6 +87,7 @@ fn slant_range_is_corrected_with_height() {
         callsign: None,
         track_number: None,
         velocity: None,
+        iff: Default::default(),
     };
     let mut ingest = Ingest::new(sensors(), 0);
     let m = &ingest
@@ -358,4 +359,171 @@ fn a_re_homed_sensor_is_added_once_and_a_conflicting_one_is_refused() {
     assert_eq!(ingest.is_silent(other), None);
     assert!(ingest.tick(60_000).iter().all(|e| !matches!(e,
         SensorEvent::Silent { sensor, .. } if *sensor == other)));
+}
+
+// ---- FD-2 (#469): IFF codes from the radar --------------------------------------------------
+
+fn military_report() -> RadarReport {
+    use nexus_asterix::cat048::{gillham, Mode1, Mode2, Mode3A, Mode4, ModeC, RadarIff};
+    RadarReport {
+        sac: 0,
+        sic: 1,
+        time_of_day_s: 1.0,
+        detection_type: 3,
+        simulated: true,
+        range_nm: 10.0,
+        azimuth_deg: 0.0,
+        mode3a: Some(Mode3A {
+            code: 0o4321,
+            validated: true,
+            garbled: false,
+        }),
+        flight_level: Some((250.0, true, false)),
+        aircraft_address: Some(0xF0_0007),
+        callsign: None,
+        track_number: None,
+        velocity: None,
+        iff: RadarIff {
+            military_emergency: false,
+            military_identification: true,
+            mode4: Some(Mode4::Unknown),
+            mode1: Some(Mode1 {
+                code: 0b11010, // A = 6, B = 2
+                validated: true,
+                garbled: false,
+                smoothed: false,
+            }),
+            mode1_confidence: Some(0),
+            mode2: Some(Mode2 {
+                code: 0o5670,
+                validated: true,
+                garbled: false,
+                smoothed: true,
+            }),
+            mode2_confidence: Some(0),
+            mode3a_confidence: Some(0),
+            mode_c: Some(ModeC {
+                gray: gillham::encode(251).unwrap(),
+                validated: true,
+                garbled: false,
+                low_quality: 0,
+            }),
+            capability: None,
+        },
+    }
+}
+
+fn measure_one(r: &RadarReport) -> nexus_ingest::Measurement {
+    let mut ingest = Ingest::new(sensors(), 0);
+    ingest
+        .block(&encode_block(48, &[r.encode().unwrap()]), 0)
+        .unwrap()
+        .remove(0)
+}
+
+#[test]
+fn fd2_valid_iff_codes_reach_the_measurement() {
+    let m = measure_one(&military_report());
+    assert_eq!(m.squawk.as_deref(), Some("4321"));
+    assert_eq!(m.iff.mode1.as_deref(), Some("62"));
+    assert_eq!(
+        m.iff.mode2.as_deref(),
+        Some("5670"),
+        "a smoothed code is still a code"
+    );
+    assert_eq!(
+        m.iff.mode_c_fl,
+        Some(251),
+        "Mode C as the transponder sent it, not I048/090"
+    );
+    assert_eq!(
+        m.altitude_ft,
+        Some(25_000.0),
+        "I048/090 still gives the altitude"
+    );
+    assert_eq!(m.iff.mode4_result, Some("INVALID"));
+}
+
+#[test]
+fn fd2_a_code_not_validated_garbled_or_with_a_weak_pulse_is_never_shown_as_valid() {
+    use nexus_asterix::cat048::Mode4;
+    let base = military_report();
+    let mut cases: Vec<(&str, RadarReport)> = Vec::new();
+    let mut r = base.clone();
+    r.iff.mode1.as_mut().unwrap().validated = false;
+    r.iff.mode2.as_mut().unwrap().validated = false;
+    r.iff.mode_c.as_mut().unwrap().validated = false;
+    r.mode3a.as_mut().unwrap().validated = false;
+    cases.push(("not validated (V)", r));
+    let mut r = base.clone();
+    r.iff.mode1.as_mut().unwrap().garbled = true;
+    r.iff.mode2.as_mut().unwrap().garbled = true;
+    r.iff.mode_c.as_mut().unwrap().garbled = true;
+    r.mode3a.as_mut().unwrap().garbled = true;
+    cases.push(("garbled (G)", r));
+    let mut r = base.clone();
+    r.iff.mode1_confidence = Some(0b00100);
+    r.iff.mode2_confidence = Some(0x800);
+    r.iff.mode_c.as_mut().unwrap().low_quality = 0x001;
+    r.iff.mode3a_confidence = Some(0x010);
+    cases.push(("one low-quality pulse (I048/065, /060, /100, /080)", r));
+    for (why, r) in cases {
+        let m = measure_one(&r);
+        assert_eq!(
+            (m.iff.mode1, m.iff.mode2, m.iff.mode_c_fl, m.squawk),
+            (None, None, None, None),
+            "{why}: carried as not valid, so null"
+        );
+        assert_eq!(
+            m.iff.mode4_result,
+            Some("INVALID"),
+            "{why}: Mode 4 unaffected"
+        );
+    }
+
+    // Not received at all: null, never a default.
+    let mut r = base.clone();
+    r.iff = Default::default();
+    r.mode3a = None;
+    let m = measure_one(&r);
+    assert_eq!(m.iff, nexus_ingest::IffCodes::default());
+    assert_eq!(m.squawk, None);
+
+    // A Mode C reply that is not a Gillham code (C1 C2 C4 all set) is not a flight level.
+    let mut r = base.clone();
+    r.iff.mode_c.as_mut().unwrap().gray = 0xA80;
+    assert_eq!(measure_one(&r).iff.mode_c_fl, None);
+
+    // Each Mode 4 result, and "not interrogated".
+    for (m4, want) in [
+        (Some(Mode4::Friendly), Some("VALID")),
+        (Some(Mode4::NoReply), Some("NO_REPLY")),
+        (None, None),
+    ] {
+        let mut r = base.clone();
+        r.iff.mode4 = m4;
+        assert_eq!(measure_one(&r).iff.mode4_result, want);
+    }
+}
+
+#[test]
+fn fd2_a_refused_iff_item_refuses_the_block_and_is_counted() {
+    let mut ingest = Ingest::new(sensors(), 0);
+    // I048/050 (FRN 24) with its spare bit set.
+    let rec = [
+        vec![0xF1, 0x01, 0x01, 0x20, 0x00, 0x01, 0x00, 0x00, 0x80, 0x00],
+        vec![0x0A, 0x00, 0x40, 0x00, 0x12, 0x34],
+    ]
+    .concat();
+    let refused = ingest.block(&encode_block(48, &[rec]), 0);
+    assert_eq!(
+        refused,
+        Err(Refusal::Decode(Refused::InvalidValue(
+            "I048/050 spare bit set"
+        )))
+    );
+    // Like every decode refusal (N-1): a block the decoder refused cannot be trusted to name
+    // its radar, so it is counted with its reason as unattributed, and nothing in it is used.
+    assert_eq!(ingest.unattributed().refused.values().sum::<u64>(), 1);
+    assert_eq!(ingest.counts(RADAR).unwrap().blocks_accepted, 0);
 }

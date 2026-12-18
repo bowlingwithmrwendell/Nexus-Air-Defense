@@ -66,3 +66,58 @@ pub async fn connect_cluster(
         .connect(addrs)
         .await
 }
+
+/// How long [`subscribe_ready`] waits for the server's round trip.
+pub const SUBSCRIBE_READY_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Why [`subscribe_ready`] failed.
+#[derive(Debug)]
+pub enum SubscribeError {
+    /// The client could not send the subscription or the probe.
+    Client(String),
+    /// The server did not confirm within [`SUBSCRIBE_READY_LIMIT`].
+    NotConfirmed,
+}
+
+impl std::fmt::Display for SubscribeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Client(e) => write!(f, "subscribe failed: {e}"),
+            Self::NotConfirmed => write!(f, "server did not confirm the subscription in time"),
+        }
+    }
+}
+
+impl std::error::Error for SubscribeError {}
+
+/// Subscribes to `subject` and returns only once the **server** has registered the
+/// subscription, so a message another connection publishes after this returns is delivered.
+///
+/// Bug #408: `subscribe()` then `flush()` only empties this client's write buffer. Under load
+/// the server took another connection's publishes before this one's `SUB` and dropped them, as
+/// it had no subscriber yet. Here the client then subscribes to a private inbox and publishes
+/// one empty probe to it: the server handles one connection's commands in order, so hearing
+/// the probe back proves the first subscription is in place. The probe never goes to
+/// `subject`, so no other subscriber sees it.
+pub async fn subscribe_ready(
+    client: &async_nats::Client,
+    subject: impl async_nats::subject::ToSubject,
+) -> Result<async_nats::Subscriber, SubscribeError> {
+    use futures_util::StreamExt;
+    let err = |e: &dyn std::fmt::Display| SubscribeError::Client(e.to_string());
+    let sub = client.subscribe(subject).await.map_err(|e| err(&e))?;
+    let inbox = client.new_inbox();
+    let mut probe = client.subscribe(inbox.clone()).await.map_err(|e| err(&e))?;
+    client
+        .publish(inbox, Default::default())
+        .await
+        .map_err(|e| err(&e))?;
+    client.flush().await.map_err(|e| err(&e))?;
+    match tokio::time::timeout(SUBSCRIBE_READY_LIMIT, probe.next()).await {
+        Ok(Some(_)) => {
+            let _ = probe.unsubscribe().await;
+            Ok(sub)
+        }
+        _ => Err(SubscribeError::NotConfirmed),
+    }
+}

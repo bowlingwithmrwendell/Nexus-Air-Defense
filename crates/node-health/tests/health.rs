@@ -389,8 +389,10 @@ fn over_the_bus_after_a_cut() {
     let received: Vec<Vec<u8>> = tokio::runtime::Runtime::new().unwrap().block_on(async {
         let core = nexus_bus::connect(&url, &files[1]).await.unwrap();
         let edge = nexus_bus::connect(&url, &files[2]).await.unwrap();
-        let mut sub = core.subscribe(subj.clone()).await.unwrap();
-        core.flush().await.unwrap();
+        // Bug #408: returns once the server has the subscription (flush alone does not).
+        let mut sub = nexus_bus::subscribe_ready(&core, subj.clone())
+            .await
+            .unwrap();
         let mut out = Outbox::new(HEALTH_INTERVAL, ISOLATION_WINDOW);
         let mut linked = true;
         for s in 0..6 {

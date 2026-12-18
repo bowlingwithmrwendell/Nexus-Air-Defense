@@ -336,8 +336,10 @@ fn over_the_security_link() {
     let received: Vec<Vec<u8>> = tokio::runtime::Runtime::new().unwrap().block_on(async {
         let core = nexus_bus::connect(&url, &files[1]).await.unwrap();
         let edge = nexus_bus::connect(&url, &files[2]).await.unwrap();
-        let mut sub = edge.subscribe(AERO_SUBJECT).await.unwrap();
-        edge.flush().await.unwrap();
+        // Bug #408: returns once the server has the subscription (flush alone does not).
+        let mut sub = nexus_bus::subscribe_ready(&edge, AERO_SUBJECT)
+            .await
+            .unwrap();
         wait_for_interest(&core, &mut sub, AERO_SUBJECT).await;
         for m in [&wire, &tampered, &wire] {
             core.publish(AERO_SUBJECT, m.clone().into()).await.unwrap();
@@ -483,8 +485,8 @@ fn the_core_resends_until_each_edge_confirms_and_names_the_one_that_never_does()
             let (url, tls, public) = (url.clone(), edge_tls.clone(), public(&key));
             async move {
                 let c = nexus_bus::connect(&url, &tls).await.unwrap();
-                let mut sub = c.subscribe(AERO_SUBJECT).await.unwrap();
-                c.flush().await.unwrap();
+                // Bug #408: returns once the server has the subscription (flush alone does not).
+                let mut sub = nexus_bus::subscribe_ready(&c, AERO_SUBJECT).await.unwrap();
                 let guard = Arc::new(Mutex::new(AeroGuard::new(id, &public).unwrap()));
                 let applied = Arc::new(Mutex::new(0u32));
                 let (g, a) = (guard.clone(), applied.clone());
@@ -507,8 +509,10 @@ fn the_core_resends_until_each_edge_confirms_and_names_the_one_that_never_does()
             }
         };
         let core = nexus_bus::connect(&url, &core_tls).await.unwrap();
-        let mut acks = core.subscribe("security.aero.ack.*").await.unwrap();
-        core.flush().await.unwrap();
+        // Bug #408: returns once the server has the subscription (flush alone does not).
+        let mut acks = nexus_bus::subscribe_ready(&core, "security.aero.ack.*")
+            .await
+            .unwrap();
         let a_applied = edge("EDGE-A").await;
         tokio::time::sleep(Duration::from_millis(100)).await; // A's subscription reaches the server
 

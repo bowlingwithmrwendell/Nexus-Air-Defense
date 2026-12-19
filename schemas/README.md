@@ -10,6 +10,7 @@ The blueprint data schemas (`Architecture.MD` section 3) and the aerodrome refer
 | `system.health.v1.json` | 3.2 Node health | health stream, failover decisions |
 | `security.audit.v1.json` | 3.3 Security audit event | WORM security log |
 | `aero.reference.v1.json` | FR-1.4 Aeronautical reference data (ADR-005) | `nasr-bundle` (R-1) → signed import (R-2) → edges (R-3) |
+| `release.manifest.v1.json` | 1 Source control and CI/CD: the signed release manifest (RL-1, #475; SP-6) | release build (`nad-release`) → 2-of-3 officer signatures → import (RL-2) |
 
 - **Rust services** embed these files at build time through `crates/schemas` (`include_str!`).
 - **Test harness** reads them from disk through `test-harness/nexus_harness/schemas`.

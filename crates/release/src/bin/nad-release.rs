@@ -8,6 +8,18 @@
 //! nad-release seal     <manifest.json> <sig-file>...                nadrel1 wire on stdout
 //! nad-release verify   <release.wire> <keys.wire> <root.pub-hex> [<dir>]
 //!                                                                   exit 0 accepted; 1 refused (indicator printed)
+//!
+//! RL-7 (#481), at the key ceremony and after it:
+//! nad-release generate-key <key-label>                              new P-256 key made inside the key store; prints its public key
+//! nad-release public-key <key-label>                                SEC1 public key (hex) of a key-store key
+//! nad-release key-list <version> <expires> <root-label> <id>=<officer>=<pubhex>... [--po <id>=<person>=<pubhex>]
+//!                                                                   root signs the list in its key store: keys wire
+//! nad-release rotate   <held-keys.wire> <new-keys.wire> <root.pub-hex>
+//!                                                                   exit 0 if the new list is exactly the next version
+//! nad-release approve-floor <manifest.json> <po-key-label>          Product Owner approval wire (nadpo1)
+//! nad-release check-floor <release.wire> <keys.wire> <root.pub-hex> <held-floor> [<approval.wire>]
+//! nad-release warnings <keys.wire> <root.pub-hex> [<release.wire>...]
+//!                                                                   ADR-019 ladder: one line per warning due
 //! ```
 //!
 //! `sign` reads the key store from `NAD_PKCS11_MODULE` / `NAD_TOKEN_LABEL` and the officer's PIN
@@ -31,6 +43,15 @@ fn main() -> ExitCode {
         Some("verify") if args.len() == 4 || args.len() == 5 => {
             verify_cmd(&args[1], &args[2], &args[3], args.get(4))
         }
+        Some("generate-key") if args.len() == 2 => generate_key_cmd(&args[1]),
+        Some("public-key") if args.len() == 2 => public_key_cmd(&args[1]),
+        Some("key-list") if args.len() >= 6 => key_list_cmd(&args[1..]),
+        Some("rotate") if args.len() == 4 => rotate_cmd(&args[1], &args[2], &args[3]),
+        Some("approve-floor") if args.len() == 3 => approve_floor_cmd(&args[1], &args[2]),
+        Some("check-floor") if args.len() == 5 || args.len() == 6 => {
+            check_floor_cmd(&args[1], &args[2], &args[3], &args[4], args.get(5))
+        }
+        Some("warnings") if args.len() >= 3 => warnings_cmd(&args[1], &args[2], &args[3..]),
         _ => Err((2, usage())),
     };
     match result {
@@ -50,6 +71,12 @@ type Out = Result<String, (u8, String)>;
 fn usage() -> String {
     "usage: nad-release compare|manifest|sign|seal|verify … (see the crate's bin documentation)"
         .into()
+}
+
+fn root_key(root_hex: &str) -> Result<p256::ecdsa::VerifyingKey, (u8, String)> {
+    unhex(root_hex.trim())
+        .and_then(|b| public_key(&b))
+        .ok_or((2, "root public key is not P-256 hex".to_string()))
 }
 
 fn read(path: &str) -> Result<Vec<u8>, (u8, String)> {
@@ -124,16 +151,22 @@ fn manifest(args: &[String]) -> Out {
     Ok(String::from_utf8(m.to_bytes()).expect("JSON is UTF-8"))
 }
 
+fn key_store(who: &str) -> Result<KeyStore, (u8, String)> {
+    let cfg = KeyStoreConfig::from_env().map_err(ks_fail)?;
+    let pin = pin_from_env("SOFTHSM_USER_PIN").map_err(ks_fail)?;
+    KeyStore::open(&cfg, &pin, who, &mut |event| eprintln!("{event}")).map_err(ks_fail)
+}
+
+fn ks_fail(e: nexus_keystore::KeyStoreError) -> (u8, String) {
+    (2, format!("key store: {e} ({})", e.code()))
+}
+
 fn sign_cmd(manifest_path: &str, key_id: &str, key_label: &str) -> Out {
     let bytes = read(manifest_path)?;
     // An officer signs only a manifest that a verifier would accept.
     Manifest::parse(&bytes).map_err(|e| (1, format!("manifest refused, not signed: {e}")))?;
-    let fail = |e: nexus_keystore::KeyStoreError| (2, format!("key store: {e} ({})", e.code()));
-    let cfg = KeyStoreConfig::from_env().map_err(fail)?;
-    let pin = pin_from_env("SOFTHSM_USER_PIN").map_err(fail)?;
-    let store =
-        KeyStore::open(&cfg, &pin, key_id, &mut |event| eprintln!("{event}")).map_err(fail)?;
-    let key = store.signing_key(key_label).map_err(fail)?;
+    let store = key_store(key_id)?;
+    let key = store.signing_key(key_label).map_err(ks_fail)?;
     let sig = sign(
         &KeyStoreSigner {
             store: &store,
@@ -161,9 +194,7 @@ fn seal_cmd(manifest_path: &str, sig_files: &[String]) -> Out {
 
 fn verify_cmd(wire: &str, keys: &str, root_hex: &str, dir: Option<&String>) -> Out {
     let now = SystemTime::now();
-    let root = unhex(root_hex.trim())
-        .and_then(|b| public_key(&b))
-        .ok_or((2, "root public key is not P-256 hex".to_string()))?;
+    let root = root_key(root_hex)?;
     let list = KeyList::open(read(keys)?.trim_ascii(), &root, now)
         .map_err(|r| (1, format!("REFUSED {r}")))?;
     let m =
@@ -185,4 +216,165 @@ fn verify_cmd(wire: &str, keys: &str, root_hex: &str, dir: Option<&String>) -> O
             ""
         }
     ))
+}
+
+/// At the ceremony: the key is made inside the store, sensitive and non-extractable (E-2).
+/// An existing label is never overwritten.
+fn generate_key_cmd(label: &str) -> Out {
+    let store = key_store(label)?;
+    if store.signing_key(label).is_ok() {
+        return Err((
+            1,
+            format!("a key labelled {label:?} already exists; nothing generated"),
+        ));
+    }
+    store.generate_signing_key(label).map_err(ks_fail)?;
+    drop(store);
+    public_key_cmd(label)
+}
+
+fn public_key_cmd(label: &str) -> Out {
+    let store = key_store(label)?;
+    let key = store.signing_key(label).map_err(ks_fail)?;
+    let raw = store.public_key(&key).map_err(ks_fail)?;
+    let point = public_key(&raw).ok_or((2, "key store key is not P-256".to_string()))?;
+    Ok(nexus_revocation::hex(&point.to_sec1_bytes()))
+}
+
+type Entry = (String, String, Vec<u8>);
+
+fn entry(spec: &str) -> Result<Entry, (u8, String)> {
+    let mut p = spec.splitn(3, '=');
+    match (p.next(), p.next(), p.next().and_then(unhex)) {
+        (Some(id), Some(who), Some(pk)) if public_key(&pk).is_some() => {
+            Ok((id.into(), who.into(), pk))
+        }
+        _ => Err((
+            2,
+            format!("{spec}: expected <id>=<person>=<P-256 public key hex>"),
+        )),
+    }
+}
+
+/// At the key ceremony: the root, in its offline key store, signs the list of release keys.
+fn key_list_cmd(args: &[String]) -> Out {
+    let version: u64 = args[0]
+        .parse()
+        .map_err(|_| (2, "version must be a number".to_string()))?;
+    let expires =
+        parse_utc(&args[1]).ok_or((2, "expires must be YYYY-MM-DDTHH:MM:SSZ".to_string()))?;
+    let root_label = &args[2];
+    let mut officers = Vec::new();
+    let mut owner = None;
+    let mut rest = args[3..].iter();
+    while let Some(a) = rest.next() {
+        if a == "--po" {
+            owner = Some(entry(
+                rest.next().ok_or((2, "--po needs a value".to_string()))?,
+            )?);
+        } else {
+            officers.push(entry(a)?);
+        }
+    }
+    let refs: Vec<(&str, &str, &[u8])> = officers
+        .iter()
+        .map(|(i, o, k)| (i.as_str(), o.as_str(), k.as_slice()))
+        .collect();
+    let po = owner
+        .as_ref()
+        .map(|(i, o, k)| (i.as_str(), o.as_str(), k.as_slice()));
+    let body = key_list_body_with_owner(version, expires, &refs, po);
+    let store = key_store(root_label)?;
+    let key = store.signing_key(root_label).map_err(ks_fail)?;
+    let sig = store.sign(&key, &body).map_err(ks_fail)?;
+    let wire = seal_key_list(&body, &sig);
+    // Check what was just made exactly as every node will, before anyone carries it out.
+    let root_pub = public_key(&store.public_key(&key).map_err(ks_fail)?)
+        .ok_or((2, "root key is not P-256".to_string()))?;
+    KeyList::open(&wire, &root_pub, SystemTime::now()).map_err(|r| (1, format!("REFUSED {r}")))?;
+    Ok(String::from_utf8(wire).expect("ASCII"))
+}
+
+fn rotate_cmd(held: &str, new: &str, root_hex: &str) -> Out {
+    let now = SystemTime::now();
+    let root = root_key(root_hex)?;
+    let held = KeyList::open(read(held)?.trim_ascii(), &root, now)
+        .map_err(|r| (1, format!("REFUSED held list: {r}")))?;
+    let next = held
+        .rotate(read(new)?.trim_ascii(), &root, now)
+        .map_err(|r| (1, format!("REFUSED {r}")))?;
+    Ok(format!(
+        "ACCEPTED key list v{} replaces v{} ({} release keys)",
+        next.version,
+        held.version,
+        next.keys.len()
+    ))
+}
+
+fn approve_floor_cmd(manifest_path: &str, po_label: &str) -> Out {
+    let m = Manifest::parse(&read(manifest_path)?)
+        .map_err(|e| (1, format!("manifest refused, not approved: {e}")))?;
+    let store = key_store(po_label)?;
+    let key = store.signing_key(po_label).map_err(ks_fail)?;
+    let wire = keys::approve_floor(
+        &KeyStoreSigner {
+            store: &store,
+            key: &key,
+        },
+        &m,
+    )
+    .map_err(|e| (2, e))?;
+    Ok(String::from_utf8(wire).expect("ASCII"))
+}
+
+fn check_floor_cmd(
+    wire: &str,
+    keys_path: &str,
+    root_hex: &str,
+    held_floor: &str,
+    approval: Option<&String>,
+) -> Out {
+    let now = SystemTime::now();
+    let list = KeyList::open(read(keys_path)?.trim_ascii(), &root_key(root_hex)?, now)
+        .map_err(|r| (1, format!("REFUSED {r}")))?;
+    let m =
+        verify(read(wire)?.trim_ascii(), &list, now).map_err(|r| (1, format!("REFUSED {r}")))?;
+    let held = Version::parse(held_floor).ok_or((2, "held floor must be X.Y.Z".to_string()))?;
+    let approval = approval.map(|p| read(p)).transpose()?;
+    keys::check_floor(&m, held, approval.as_deref().map(<[u8]>::trim_ascii), &list)
+        .map_err(|r| (1, format!("REFUSED {r}")))?;
+    Ok(if keys::raises_floor(&m, held) {
+        format!(
+            "ACCEPTED: release {} raises the floor {held} -> {}, approved by the Product Owner",
+            m.version, m.floor
+        )
+    } else {
+        format!(
+            "ACCEPTED: release {} keeps the floor at or below {held}; no approval needed",
+            m.version
+        )
+    })
+}
+
+fn warnings_cmd(keys_path: &str, root_hex: &str, releases: &[String]) -> Out {
+    let now = SystemTime::now();
+    let list = KeyList::open(read(keys_path)?.trim_ascii(), &root_key(root_hex)?, now)
+        .map_err(|r| (1, format!("REFUSED {r}")))?;
+    let mut manifests = Vec::new();
+    for r in releases {
+        manifests.push(
+            verify(read(r)?.trim_ascii(), &list, now)
+                .map_err(|e| (1, format!("REFUSED {r}: {e}")))?,
+        );
+    }
+    let refs: Vec<&Manifest> = manifests.iter().collect();
+    let w = keys::expiry_warnings(&list, &refs, now);
+    Ok(if w.is_empty() {
+        "No expiry warnings: key list and manifests have more than 21 days left".into()
+    } else {
+        w.iter()
+            .map(keys::ExpiryWarning::message)
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
 }

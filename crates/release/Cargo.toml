@@ -11,6 +11,9 @@ publish.workspace = true
 nexus-revocation = { path = "../revocation" }
 # E-2 (#59): release officers sign in their own key store; nothing here holds a private key.
 nexus-keystore = { path = "../keystore" }
+# RL-7: the ADR-019 warning ladder (21 / 14 / 7 / 2 days) and the C-3 tiers, reused so release
+# keys, manifests and certificates warn on the same days.
+nexus-cert-renewal = { path = "../cert-renewal" }
 serde_json.workspace = true
 time.workspace = true
 # All already in the tree (A-5a, A-6, R-2): signature checks and hashing. No new dependency (R-6).

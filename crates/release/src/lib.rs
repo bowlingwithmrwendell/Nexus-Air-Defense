@@ -26,8 +26,8 @@
 //! * **Every bundle carries its sources:** the manifest must list `Cargo.lock` and the
 //!   vendored-source archive [`VENDOR_ARCHIVE`] (Q9).
 //!
-//! RL-7 (#481) adds the key ceremony, key rotation and the expiry warning ladder on top of
-//! [`KeyList`]; RL-2 (#476) adds the two-person import at the core and the version and floor
+//! RL-7 (#481) adds the key ceremony, key rotation, the expiry warning ladder and the
+//! Product Owner's approval for raising the floor: see [`keys`]. RL-2 (#476) adds the two-person import at the core and the version and floor
 //! checks against what the core already holds.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,6 +41,9 @@ use p256::ecdsa::{Signature, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use time::{Date, Month};
+
+/// RL-7 (#481): key list rotation, the expiry warning ladder, Product Owner floor approval.
+pub mod keys;
 
 /// Wire prefix of a signed release manifest: `nadrel1.<hex manifest>.<key id>:<hex sig>…`.
 pub const RELEASE_PREFIX: &str = "nadrel1";
@@ -404,6 +407,9 @@ pub struct KeyList {
     /// Unix seconds; after this the list approves nothing.
     pub expires: u64,
     pub keys: Vec<ReleaseKey>,
+    /// The Product Owner's key, which approves raising the floor (RL-7, SP-6 Q7). Never one of
+    /// the release officers: approving a no-rollback release is a separate person's call.
+    pub product_owner: Option<ReleaseKey>,
 }
 
 /// Why a key list is refused.
@@ -449,17 +455,48 @@ pub fn public_key(bytes: &[u8]) -> Option<VerifyingKey> {
 
 /// The key list body the root signs. Keys are given as `(id, officer, SEC1 public key)`.
 pub fn key_list_body(version: u64, expires: u64, keys: &[(&str, &str, &[u8])]) -> Vec<u8> {
-    let keys: Vec<Value> = keys
-        .iter()
-        .map(|(id, officer, pk)| json!({"id": id, "officer": officer, "public_key": hex(pk)}))
-        .collect();
-    serde_json::to_vec(&json!({
+    key_list_body_with_owner(version, expires, keys, None)
+}
+
+/// [`key_list_body`] with the Product Owner's key `(id, person, SEC1 public key)` (RL-7).
+pub fn key_list_body_with_owner(
+    version: u64,
+    expires: u64,
+    keys: &[(&str, &str, &[u8])],
+    owner: Option<(&str, &str, &[u8])>,
+) -> Vec<u8> {
+    let entry = |(id, officer, pk): &(&str, &str, &[u8])| json!({"id": id, "officer": officer, "public_key": hex(pk)});
+    let mut body = json!({
         "type": KEY_LIST_TYPE,
         "version": version,
         "expires": format_utc(expires),
-        "keys": keys,
-    }))
-    .expect("key list serialises")
+        "keys": keys.iter().map(entry).collect::<Vec<_>>(),
+    });
+    if let Some(o) = owner {
+        body["product_owner"] = entry(&o);
+    }
+    serde_json::to_vec(&body).expect("key list serialises")
+}
+
+fn key_entry(k: &Value) -> Result<ReleaseKey, KeyListRefusal> {
+    let id = k["id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.contains([':', '.']))
+        .ok_or(KeyListRefusal::Malformed("keys.id"))?;
+    let officer = k["officer"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(KeyListRefusal::Malformed("keys.officer"))?;
+    let key = k["public_key"]
+        .as_str()
+        .and_then(unhex)
+        .and_then(|b| public_key(&b))
+        .ok_or(KeyListRefusal::Malformed("keys.public_key"))?;
+    Ok(ReleaseKey {
+        id: id.to_string(),
+        officer: officer.to_string(),
+        key,
+    })
 }
 
 /// Wraps a root signature (64-byte `r || s` over the body) around a key list body.
@@ -490,31 +527,29 @@ impl KeyList {
         let (mut ids, mut officers) = (BTreeSet::new(), BTreeSet::new());
         let mut keys = Vec::new();
         for k in list {
-            let id = k["id"]
-                .as_str()
-                .filter(|s| !s.is_empty() && !s.contains([':', '.']))
-                .ok_or(KeyListRefusal::Malformed("keys.id"))?;
-            let officer = k["officer"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or(KeyListRefusal::Malformed("keys.officer"))?;
-            let key = k["public_key"]
-                .as_str()
-                .and_then(unhex)
-                .and_then(|b| public_key(&b))
-                .ok_or(KeyListRefusal::Malformed("keys.public_key"))?;
-            if !ids.insert(id.to_string()) {
-                return Err(KeyListRefusal::Duplicate(id.to_string()));
+            let key = key_entry(k)?;
+            if !ids.insert(key.id.clone()) {
+                return Err(KeyListRefusal::Duplicate(key.id));
             }
-            if !officers.insert(officer.to_string()) {
-                return Err(KeyListRefusal::Duplicate(officer.to_string()));
+            if !officers.insert(key.officer.clone()) {
+                return Err(KeyListRefusal::Duplicate(key.officer));
             }
-            keys.push(ReleaseKey {
-                id: id.to_string(),
-                officer: officer.to_string(),
-                key,
-            });
+            keys.push(key);
         }
+        let product_owner = match v.get("product_owner") {
+            None => None,
+            Some(o) => {
+                let po = key_entry(o)?;
+                // The Product Owner is a separate person from every release officer.
+                if !ids.insert(po.id.clone()) {
+                    return Err(KeyListRefusal::Duplicate(po.id));
+                }
+                if officers.contains(&po.officer) {
+                    return Err(KeyListRefusal::Duplicate(po.officer));
+                }
+                Some(po)
+            }
+        };
         if keys.len() < THRESHOLD {
             return Err(KeyListRefusal::TooFewKeys);
         }
@@ -525,6 +560,7 @@ impl KeyList {
             version,
             expires,
             keys,
+            product_owner,
         })
     }
 

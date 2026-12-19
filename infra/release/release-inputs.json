@@ -1,0 +1,13 @@
+{
+  "note": "Release inputs for nad-release manifest (RL-1, #475). binaries become the A-10 allowlist. pcr_baseline is the development baseline: the software TPM (swtpm) used by the E-6 posture tests, which has no measured boot, so PCR 0 and 7 read all zeros. It is replaced by the fielded hardware's measured baseline before a release goes to an operational site (RL-3).",
+  "binaries": ["nexus-edge", "nexus-core"],
+  "pcr_baseline": {
+    "algorithm": "sha256",
+    "pcrs": {
+      "0": "0000000000000000000000000000000000000000000000000000000000000000",
+      "7": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "replication_frame_version": 1,
+  "schemas": ["telemetry.track.v3", "telemetry.track.v2", "system.health.v2", "security.audit.v1", "aero.reference.v1"]
+}

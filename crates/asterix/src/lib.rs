@@ -6,6 +6,7 @@
 //! |---|---|---|
 //! | CAT048 | Monoradar target reports (radar) | 1.32 |
 //! | CAT021 | ADS-B target reports | 2.7 |
+//! | CAT034 | Monoradar service messages (radar status, FD-4) | 1.29 |
 //!
 //! ```text
 //!  data block:  CAT (1) │ LEN (2, whole block) │ record │ record │ …
@@ -24,6 +25,8 @@
 //! seeded scenarios. No real sensor data is used anywhere (G-2 R-3).
 
 pub mod cat021;
+/// FD-4 (#471): radar service messages, read separately from target reports.
+pub mod cat034;
 pub mod cat048;
 pub mod geo;
 pub mod scenario;

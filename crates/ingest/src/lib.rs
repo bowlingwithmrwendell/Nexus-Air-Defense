@@ -22,6 +22,8 @@
 pub mod feed;
 /// LF-2 (#301): is each feed on time and full?
 pub mod health;
+/// FD-4 (#471): per-sensor `sensor.health.v1` from CAT034 and LF-2.
+pub mod sensor_health;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -227,6 +229,8 @@ pub enum SensorEvent {
 pub struct Counts {
     pub blocks_accepted: u64,
     pub reports_accepted: u64,
+    /// FD-4: CAT034 service messages accepted (radar status; not target reports).
+    pub service_messages_accepted: u64,
     /// Refused blocks by reason code.
     pub refused: BTreeMap<&'static str, u64>,
 }
@@ -391,6 +395,55 @@ impl Ingest {
         state.counts.blocks_accepted += 1;
         state.counts.reports_accepted += out.len() as u64;
         Ok(out)
+    }
+
+    /// FD-4 (#471): take one CAT034 service-message block (radar status) that arrived at
+    /// `now_ms`. The same checks as a target-report block: the decoder accepts every record, one
+    /// sensor per block, a registered sensor, and that sensor is a **radar** (an ADS-B station
+    /// sending CAT034 is refused as the wrong category). A service message is not a target
+    /// report, so it does not count as the feed being alive for N-1's silence check.
+    pub fn service_block(
+        &mut self,
+        bytes: &[u8],
+        _now_ms: u64,
+    ) -> Result<Vec<nexus_asterix::cat034::ServiceMessage>, Refusal> {
+        let msgs = match nexus_asterix::cat034::decode_block(bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                let refusal = Refusal::Decode(e);
+                *self.unattributed.refused.entry(refusal.code()).or_default() += 1;
+                return Err(refusal);
+            }
+        };
+        let id = SensorId {
+            sac: msgs[0].sac,
+            sic: msgs[0].sic,
+        };
+        if msgs.iter().any(|m| (m.sac, m.sic) != (id.sac, id.sic)) {
+            let refusal = Refusal::MixedSensors;
+            *self.unattributed.refused.entry(refusal.code()).or_default() += 1;
+            return Err(refusal);
+        }
+        let Some(state) = self.sensors.get_mut(&id) else {
+            let refusal = Refusal::UnknownSensor(id);
+            *self.unattributed.refused.entry(refusal.code()).or_default() += 1;
+            return Err(refusal);
+        };
+        if state.sensor.kind != SensorKind::Radar {
+            let refusal = Refusal::WrongCategory {
+                sensor: id,
+                category: 34,
+            };
+            *state.counts.refused.entry(refusal.code()).or_default() += 1;
+            return Err(refusal);
+        }
+        state.counts.service_messages_accepted += msgs.len() as u64;
+        Ok(msgs)
+    }
+
+    /// A registered sensor's configuration.
+    pub fn sensor(&self, id: SensorId) -> Option<&Sensor> {
+        self.sensors.get(&id).map(|s| &s.sensor)
     }
 
     /// Check for sensors that went silent or came back. Call at least every 100 ms.

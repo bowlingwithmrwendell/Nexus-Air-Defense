@@ -1059,6 +1059,8 @@ name = "nexus-ingest"
 version = "0.1.0"
 dependencies = [
  "nexus-asterix",
+ "nexus-schemas",
+ "serde_json",
 ]
 
 [[package]]

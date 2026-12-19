@@ -228,6 +228,15 @@ impl FeedHealth {
         out
     }
 
+    /// FD-4: one sensor's figures now and its open problems, for `sensor.health.v1`. `None`
+    /// before its first block.
+    pub fn current(&mut self, sensor: SensorId, now_ms: u64) -> Option<(Figures, Vec<Problem>)> {
+        let t = self.t;
+        let f = self.feeds.get_mut(&sensor)?;
+        let fig = Self::figures(f, now_ms, &t);
+        Some((fig, f.open.clone()))
+    }
+
     /// Every sensor's figures and open problems, for the console (no side effects on the
     /// baseline beyond what `check` does).
     pub fn snapshot(&self) -> Vec<(SensorId, Vec<Problem>, Option<f64>, usize)> {

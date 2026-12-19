@@ -8,3 +8,9 @@ publish.workspace = true
 
 [dependencies]
 nexus-asterix = { path = "../asterix" }
+# FD-4: builds the sensor.health.v1 message and its C-3 alert events (already in the tree).
+serde_json.workspace = true
+
+[dev-dependencies]
+# FD-4: the sensor.health.v1 test reads the one schema file.
+nexus-schemas.workspace = true

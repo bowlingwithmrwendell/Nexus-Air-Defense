@@ -24,6 +24,9 @@
 //! * **Nothing secret in a log or message.** Refusal audits carry the claimed edge, the reason
 //!   and nothing from the payload.
 
+/// FD-4 (#471): sensor health on `nad.sensor.<edge>`, sealed with the same link keys.
+pub mod sensor;
+
 use nexus_node_mode::Mode;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;

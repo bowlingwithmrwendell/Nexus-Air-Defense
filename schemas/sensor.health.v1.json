@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "sensor.health.v1",
+  "title": "Sensor Health (FR-1.1, FR-4.2; FD-4)",
+  "description": "One sensor's health, per sensor and not per node (SP-5 Q4): the radar's own service messages (CAT034: rotation, NOGO, overloads, jamming strobes) and LF-2's feed figures (late, thin). Published by the edge on nad.sensor.<edge>, sealed with the edge's N-4 link keys. system.health stays per node and unchanged; the FR-2.2 predictor and the failover rule do not read this message.",
+  "type": "object",
+  "required": ["schema_version", "message_id", "timestamp_utc", "edge_id", "sensor", "status", "radar", "feed"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": "1.0.0"},
+    "message_id": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", "description": "UUIDv7; the core refuses one it has already accepted"},
+    "timestamp_utc": {"type": "string", "format": "date-time"},
+    "edge_id": {"type": "string", "minLength": 1, "description": "Must match the envelope's edge and the bus subject, or the core refuses it as EDGE_MISMATCH (ADR-014)"},
+    "sensor": {
+      "type": "object",
+      "required": ["sac", "sic", "name", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "sac": {"type": "integer", "minimum": 0, "maximum": 255},
+        "sic": {"type": "integer", "minimum": 0, "maximum": 255},
+        "name": {"type": "string"},
+        "kind": {"enum": ["RADAR", "ADSB"]}
+      }
+    },
+    "status": {"enum": ["OK", "CAUTION", "WARNING"], "description": "WARNING: NOGO or antenna stopped. CAUTION: overload, jamming strobe in the last minute, feed late, thin or silent"},
+    "radar": {
+      "description": "From CAT034; null for an ADS-B station",
+      "anyOf": [
+        {"type": "null"},
+        {
+          "type": "object",
+          "required": ["release", "turning", "rotation_period_s", "last_north_marker_age_ms", "overloads", "monitoring_disconnected", "jamming_strobes", "message_counts"],
+          "additionalProperties": false,
+          "properties": {
+            "release": {"enum": ["RELEASED", "NOGO", null], "description": "I034/050 COM NOGO; null until the radar has reported it"},
+            "turning": {"type": ["boolean", "null"], "description": "false after no north marker for 3 antenna turns; null before the first north marker"},
+            "rotation_period_s": {"type": ["number", "null"], "exclusiveMinimum": 0, "description": "I034/041"},
+            "last_north_marker_age_ms": {"type": ["integer", "null"], "minimum": 0},
+            "overloads": {"type": "array", "items": {"enum": ["RDP", "TRANSMISSION", "PSR", "SSR", "MODE_S"]}, "uniqueItems": true},
+            "monitoring_disconnected": {"type": ["boolean", "null"]},
+            "jamming_strobes": {
+              "type": "array",
+              "description": "Strobes reported in the last 60 s (I034/000 types 4, 6, 7 with the I034/100 window)",
+              "items": {
+                "type": "object",
+                "required": ["channel", "age_ms", "time_of_day_s", "azimuth_start_deg", "azimuth_end_deg", "range_start_nm", "range_end_nm"],
+                "additionalProperties": false,
+                "properties": {
+                  "channel": {"enum": ["PSR", "SSR", "MODE_S"]},
+                  "age_ms": {"type": "integer", "minimum": 0},
+                  "time_of_day_s": {"type": ["number", "null"], "minimum": 0, "exclusiveMaximum": 86400},
+                  "azimuth_start_deg": {"type": ["number", "null"], "minimum": 0, "exclusiveMaximum": 360},
+                  "azimuth_end_deg": {"type": ["number", "null"], "minimum": 0, "exclusiveMaximum": 360},
+                  "range_start_nm": {"type": ["number", "null"], "minimum": 0},
+                  "range_end_nm": {"type": ["number", "null"], "minimum": 0}
+                }
+              }
+            },
+            "message_counts": {
+              "type": "array",
+              "description": "I034/070, as the radar counted them",
+              "items": {
+                "type": "object",
+                "required": ["type", "count"],
+                "additionalProperties": false,
+                "properties": {"type": {"type": "integer", "minimum": 0, "maximum": 31}, "count": {"type": "integer", "minimum": 0, "maximum": 2047}}
+              }
+            }
+          }
+        }
+      ]
+    },
+    "feed": {
+      "type": "object",
+      "description": "LF-2 (late, thin) and N-1 (silent) for this sensor's data feed",
+      "required": ["reports_per_s", "baseline_per_s", "longest_gap_ms", "delay_ms", "late", "thin", "silent"],
+      "additionalProperties": false,
+      "properties": {
+        "reports_per_s": {"type": "number", "minimum": 0},
+        "baseline_per_s": {"type": "number", "minimum": 0},
+        "longest_gap_ms": {"type": "integer", "minimum": 0},
+        "delay_ms": {"type": ["number", "null"], "description": "Median arrival delay over the last 10 s"},
+        "late": {"type": "boolean"},
+        "thin": {"type": "boolean"},
+        "silent": {"type": "boolean"}
+      }
+    }
+  }
+}

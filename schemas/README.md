@@ -10,6 +10,7 @@ The blueprint data schemas (`Architecture.MD` section 3) and the aerodrome refer
 | `system.health.v1.json` | 3.2 Node health | health stream, failover decisions |
 | `security.audit.v1.json` | 3.3 Security audit event | WORM security log |
 | `aero.reference.v1.json` | FR-1.4 Aeronautical reference data (ADR-005) | `nasr-bundle` (R-1) → signed import (R-2) → edges (R-3) |
+| `sensor.health.v1.json` | FR-1.1, FR-4.2: one sensor's health, CAT034 radar status and LF-2 feed figures (FD-4, #471; SP-5 Q4) | edge → core on `nad.sensor.<edge>`, N-4 sealed; never read by the FR-2.2 predictor |
 
 - **Rust services** embed these files at build time through `crates/schemas` (`include_str!`).
 - **Test harness** reads them from disk through `test-harness/nexus_harness/schemas`.

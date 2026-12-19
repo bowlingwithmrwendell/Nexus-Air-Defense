@@ -26,8 +26,11 @@ pub const SECURITY_AUDIT_V1: &str = include_str!("../../../schemas/security.audi
 /// `aero.reference.v1` — one FAA NASR cycle of US aerodromes (FR-1.4, ADR-005; R-1).
 pub const AERO_REFERENCE_V1: &str = include_str!("../../../schemas/aero.reference.v1.json");
 
+/// `release.manifest.v1` — one signed release: files, hashes, allowlist, rollback floor (RL-1, #475).
+pub const RELEASE_MANIFEST_V1: &str = include_str!("../../../schemas/release.manifest.v1.json");
+
 /// Every schema as `(id, raw JSON)`.
-pub const ALL: [(&str, &str); 7] = [
+pub const ALL: [(&str, &str); 8] = [
     ("telemetry.track.v1", TELEMETRY_TRACK_V1),
     ("telemetry.track.v2", TELEMETRY_TRACK_V2),
     ("telemetry.track.v3", TELEMETRY_TRACK_V3),
@@ -35,6 +38,7 @@ pub const ALL: [(&str, &str); 7] = [
     ("system.health.v2", SYSTEM_HEALTH_V2),
     ("security.audit.v1", SECURITY_AUDIT_V1),
     ("aero.reference.v1", AERO_REFERENCE_V1),
+    ("release.manifest.v1", RELEASE_MANIFEST_V1),
 ];
 
 /// Parse a schema by id. Returns `None` for an unknown id.

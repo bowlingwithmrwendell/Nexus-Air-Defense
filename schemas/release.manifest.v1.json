@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "release.manifest.v1",
+  "title": "Signed Release Manifest (blueprint 1, RL-1)",
+  "description": "What one release is: its files and their hashes, what may run, and how far back it may roll. Built outside the air gap from two identical builds, then signed by 2 of 3 release officers in their key stores (SP-6 Q1, Q2, Q8). The signatures wrap these exact bytes (nadrel1 wire form); the manifest never changes after it is signed.",
+  "type": "object",
+  "required": ["schema_version", "version", "floor", "rollback_to", "commit", "expires", "artefacts", "binary_allowlist", "pcr_baseline", "replication_frame_version", "schemas"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": "1.0.0"},
+    "version": {"type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$", "description": "This release; must be higher than the one a site holds (no rollback attack)"},
+    "floor": {"type": "string", "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$", "description": "Lowest release a node may ever run again after installing this one; at most version"},
+    "rollback_to": {
+      "type": ["string", "null"],
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+      "description": "The one release a node may roll back to: at least floor, below version. null for a no-rollback release (Product Owner approval, Q7)"
+    },
+    "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$", "description": "Git commit the tag points to"},
+    "expires": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$", "description": "UTC; after this no new install may start. Running software is never stopped (SP-6 F12)"},
+    "artefacts": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Every file of the bundle. Must include Cargo.lock and vendor.tar (the vendored sources, Q9)",
+      "allOf": [
+        {"contains": {"type": "object", "properties": {"name": {"const": "Cargo.lock"}}}},
+        {"contains": {"type": "object", "properties": {"name": {"const": "vendor.tar"}}}}
+      ],
+      "items": {
+        "type": "object",
+        "required": ["name", "size", "sha256"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string", "pattern": "^[^/\\\\]+$", "description": "File name, no path; unique in the bundle"},
+          "size": {"type": "integer", "minimum": 0},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      }
+    },
+    "binary_allowlist": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "SHA-256 of each program a node may run (A-10 containment); each must be an artefact's hash",
+      "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    },
+    "pcr_baseline": {
+      "type": "object",
+      "description": "Known-good boot measurements for this release (E-6 posture), the nexus_posture::Baseline JSON form",
+      "required": ["algorithm", "pcrs"],
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": {"const": "sha256"},
+        "pcrs": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"pattern": "^([0-9]|1[0-9]|2[0-3])$"},
+          "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      }
+    },
+    "replication_frame_version": {"type": "integer", "minimum": 1, "description": "Replication frame format this release writes (N-7); readable both ways with the release before (Q6)"},
+    "schemas": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Data schemas this release speaks, e.g. telemetry.track.v3"}
+  }
+}

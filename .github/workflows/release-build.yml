@@ -1,0 +1,155 @@
+# Nexus Air Defense — release build (RL-1, #475; SP-6 Q8, Q9)
+#
+# Builds a release twice, on two separate runners in two different directories, from the same
+# tag and the same vendored sources with --locked --offline. Every artefact must have the same
+# SHA-256 in both builds; any difference means NO RELEASE, and the report names the file.
+# The output is an UNSIGNED bundle: release.manifest.v1.json + the artefacts. Release officers
+# sign it offline, 2 of 3, each in their own key store (see docs/release/release-build.md).
+# Nothing here signs: CI never holds a release key.
+#
+# Runs only on a version tag or by hand, never on every PR (free Actions minutes, budget rule).
+
+name: release-build
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version X.Y.Z (default: the tag name without the v)"
+        required: false
+      floor:
+        description: "Rollback floor X.Y.Z (default: rollback_to, or the version itself)"
+        required: false
+      rollback_to:
+        description: "The one release nodes may roll back to (empty: no rollback; needs PO approval, RL-7)"
+        required: false
+      expires_days:
+        description: "Days until the manifest stops allowing new installs"
+        required: false
+        default: "90"
+
+permissions:
+  contents: read
+
+env:
+  # One fixed toolchain for both builds (reproducible builds need the same compiler).
+  RUST_TOOLCHAIN: "1.97.0"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The programs that ship. Production features only: never the harness channel (F-5).
+  RELEASE_PACKAGES: "-p nexus-edge -p nexus-core"
+  RELEASE_BINARIES: "nexus-edge nexus-core"
+
+jobs:
+  vendor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - name: Vendor every dependency at the locked versions (Q9)
+        run: |
+          cargo vendor --locked --versioned-dirs vendor > vendor-config.toml
+          # Same bytes every time: sorted names, fixed times and owners.
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner --format=gnu -cf vendor.tar vendor
+          sha256sum vendor.tar Cargo.lock
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sources
+          path: |
+            vendor.tar
+            vendor-config.toml
+            Cargo.lock
+          retention-days: 7
+
+  build:
+    needs: vendor
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      # Both builds must finish so the comparison can name what differs.
+      fail-fast: false
+      matrix:
+        builder: [a, b]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Each build in a different directory: paths must not leak into the binaries.
+          path: src-${{ matrix.builder }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: sources
+          path: sources
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - name: Use only the vendored sources
+        working-directory: src-${{ matrix.builder }}
+        run: |
+          cmp ../sources/Cargo.lock Cargo.lock
+          tar -xf ../sources/vendor.tar
+          mkdir -p .cargo
+          cp ../sources/vendor-config.toml .cargo/config.toml
+      - name: Release build (--locked --offline)
+        working-directory: src-${{ matrix.builder }}
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export RUSTFLAGS="--remap-path-prefix=$PWD=/nad --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME/.rustup=/rustup"
+          cargo build --release --locked --offline $RELEASE_PACKAGES --target-dir "$RUNNER_TEMP/target-${{ matrix.builder }}"
+      - name: Collect the artefacts
+        run: |
+          mkdir -p out
+          for b in $RELEASE_BINARIES; do cp "$RUNNER_TEMP/target-${{ matrix.builder }}/release/$b" out/; done
+          cp sources/vendor.tar sources/Cargo.lock out/
+          sha256sum out/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.builder }}
+          path: out/
+          retention-days: 7
+
+  compare:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: build-a, path: build-a}
+      - uses: actions/download-artifact@v4
+        with: {name: build-b, path: build-b}
+      - uses: actions/download-artifact@v4
+        with: {name: sources, path: sources}
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal && rustup default "$RUST_TOOLCHAIN"
+      - name: Build nad-release from the vendored sources
+        run: |
+          tar -xf sources/vendor.tar
+          mkdir -p .cargo && cp sources/vendor-config.toml .cargo/config.toml
+          cargo build --locked --offline -p nexus-release --bin nad-release
+      - name: Both builds must match bit for bit (Q8; a mismatch means NO RELEASE)
+        run: target/debug/nad-release compare build-a build-b | tee compare.txt
+      - name: Unsigned manifest
+        env:
+          IN_VERSION: ${{ inputs.version }}
+          IN_FLOOR: ${{ inputs.floor }}
+          IN_ROLLBACK: ${{ inputs.rollback_to }}
+          IN_DAYS: ${{ inputs.expires_days || '90' }}
+        run: |
+          version="${IN_VERSION:-${GITHUB_REF_NAME#v}}"
+          expires="$(date -u -d "+${IN_DAYS} days" +%Y-%m-%dT%H:%M:%SZ)"
+          args=()
+          [ -n "$IN_FLOOR" ] && args+=(--floor "$IN_FLOOR")
+          [ -n "$IN_ROLLBACK" ] && args+=(--rollback-to "$IN_ROLLBACK")
+          target/debug/nad-release manifest infra/release/release-inputs.json build-a \
+            "$version" "$GITHUB_SHA" "$expires" "${args[@]}" > build-a/release.manifest.v1.json
+          cat build-a/release.manifest.v1.json
+          cp compare.txt build-a/build-comparison.txt
+      - name: Keep the unsigned bundle for the release officers
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-unsigned
+          path: build-a/
+          retention-days: 30

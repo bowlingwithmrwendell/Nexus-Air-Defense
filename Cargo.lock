@@ -1135,6 +1135,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-release"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "nexus-keystore",
+ "nexus-revocation",
+ "p256",
+ "serde_json",
+ "sha2 0.10.9",
+ "time",
+]
+
+[[package]]
 name = "nexus-revocation"
 version = "0.1.0"
 dependencies = [
